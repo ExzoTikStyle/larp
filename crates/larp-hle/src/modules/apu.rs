@@ -322,7 +322,7 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
-                Some(Stream { decoder: Some(d), converter: None, .. }) => {
+                Some(Stream { decoder: Some(d), converter: None }) => {
                     process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
                 }
                 Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
@@ -383,8 +383,8 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
     );
 }
 
-/// An active stream: its Opus decoder (decoding kinds) and its converter
-/// (converting kinds).
+/// An active stream: its Opus decoder (decoding kinds) and sample-rate
+/// converter (converting kinds).
 struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
@@ -436,37 +436,42 @@ impl Stream {
         let (input, input_length) = (command.input, command.input_length);
         let (output, output_length) = (command.output, command.output_length);
         (result.input, result.input_length, result.output) = (input, input_length, output);
-        if input.is_null() || output.is_null() {
+        let flush = command.id.options & FLUSH != 0;
+        if output.is_null() || (input.is_null() && !(flush && input_length == 0)) {
             result.error = E_INVALIDARG;
             return;
         }
-        // SAFETY: the title's input in its connection memory.
-        let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-        match &mut self.decoder {
-            Some(decoder) => {
-                let Some(kept) = decode_into_scratch(
-                    decoder,
-                    bytes,
-                    pcm,
-                    command.first_frame,
-                    command.frame_count as usize,
-                ) else {
-                    result.error = BAD_PACKET;
-                    return;
-                };
-                converter.input.extend_from_slice(kept);
-            }
-            None => {
-                let chunks = bytes.as_chunks::<4>().0;
-                let count = chunks.len() / channels;
-                converter.input.reserve(count * channels);
-                if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                    for i in 0..count {
-                        converter.input.push(f32::from_le_bytes(chunks[i]));
-                        converter.input.push(f32::from_le_bytes(chunks[count + i]));
+        if !(input_length == 0 && flush) {
+            // SAFETY: the title's input in its connection memory.
+            let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+            match &mut self.decoder {
+                Some(decoder) => {
+                    let Some(kept) = decode_into_scratch(
+                        decoder,
+                        bytes,
+                        pcm,
+                        command.first_frame,
+                        command.frame_count as usize,
+                    ) else {
+                        result.error = BAD_PACKET;
+                        return;
+                    };
+                    converter.input.extend_from_slice(kept);
+                }
+                None => {
+                    let chunks = bytes.as_chunks::<4>().0;
+                    let count = chunks.len() / channels;
+                    converter.input.reserve(count * channels);
+                    if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                        for i in 0..count {
+                            converter.input.push(f32::from_le_bytes(chunks[i]));
+                            converter.input.push(f32::from_le_bytes(chunks[count + i]));
+                        }
+                    } else {
+                        converter
+                            .input
+                            .extend(chunks[..count * channels].iter().map(|b| f32::from_le_bytes(*b)));
                     }
-                } else {
-                    converter.input.extend(chunks[..count * channels].iter().map(|b| f32::from_le_bytes(*b)));
                 }
             }
         }
@@ -477,7 +482,6 @@ impl Stream {
         let chunk = connection.chunk;
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
-        let flush = command.id.options & FLUSH != 0;
         let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
@@ -524,13 +528,33 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 /// The pitches the converter takes (1/8 to 8/1).
 const PITCHES: std::ops::RangeInclusive<f32> = 0.125..=8.0;
 
+/// 4-tap Catmull-Rom cubic Hermite interpolation (`a = -0.5`) at fractional
+/// offset `t` in `[0, 1)`. Returns `y1` bit-identically at `t == 0.0` and
+/// preserves constant and linear signals exactly.
+#[inline]
+fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    if t == 0.0 {
+        return y1;
+    }
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
 /// A stream's sample-rate converter: `pitch` input frames per output frame,
-/// read between neighbouring input frames (linear), the pitch moving toward
+/// interpolated via 4-tap Catmull-Rom cubic Hermite across neighbouring frames
+/// (carrying 1 frame of history across calls), with `pitch` ramping toward
 /// each command's target by its ramp rate per output frame.
 struct Converter {
     channels: usize,
     start_pitch: f32,
     pitch: f32,
+    /// Last consumed input frame (up to 2 channels) for seamless left-tap
+    /// continuity across `run` calls.
+    prev: [f32; 2],
+    has_prev: bool,
     /// Input frames not used up yet (interleaved, starting at `input_head`),
     /// and where in them the next output frame is read.
     input: Vec<f32>,
@@ -542,20 +566,28 @@ struct Converter {
 
 impl Converter {
     fn new(channels: usize, start_pitch: f32) -> Converter {
-        let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
+        let start_pitch = if start_pitch.is_finite() {
+            start_pitch.clamp(*PITCHES.start(), *PITCHES.end())
+        } else {
+            1.0
+        };
         Converter {
             channels,
             start_pitch,
             pitch: start_pitch,
-            input: Vec::new(),
+            prev: [0.0; 2],
+            has_prev: false,
+            input: Vec::with_capacity(2 * 960 * channels),
             input_head: 0,
             pos: 0.0,
-            output: VecDeque::new(),
+            output: VecDeque::with_capacity(2048 * channels),
         }
     }
 
     fn reset(&mut self) {
         self.pitch = self.start_pitch;
+        self.prev = [0.0; 2];
+        self.has_prev = false;
         self.input.clear();
         self.input_head = 0;
         self.pos = 0.0;
@@ -567,20 +599,36 @@ impl Converter {
     }
 
     /// Converts as far as the input reaches (an output frame needs the
-    /// input frame after its position); the input frames used up.
-    // shortcut: linear interpolation, not the hardware's filter.
+    /// input frame after its position); returns the input frames used up.
     fn run(&mut self, target: f32, ramp: f32) -> usize {
         let channels = self.channels;
         let active = &self.input[self.input_head..];
         let frames = active.len() / channels;
-        let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
-        let ramp = ramp.abs();
+        let target = if target.is_finite() {
+            target.clamp(*PITCHES.start(), *PITCHES.end())
+        } else {
+            self.pitch
+        };
+        let ramp = if ramp.is_finite() { ramp.abs() } else { 0.0 };
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
             for c in 0..channels {
-                let (a, b) = (active[i * channels + c], active[(i + 1) * channels + c]);
-                self.output.push_back(a + (b - a) * t);
+                let y1 = active[i * channels + c];
+                let y2 = active[(i + 1) * channels + c];
+                let y0 = if i > 0 {
+                    active[(i - 1) * channels + c]
+                } else if self.has_prev && c < self.prev.len() {
+                    self.prev[c]
+                } else {
+                    2.0 * y1 - y2
+                };
+                let y3 = if i + 2 < frames {
+                    active[(i + 2) * channels + c]
+                } else {
+                    2.0 * y2 - y1
+                };
+                self.output.push_back(catmull_rom(y0, y1, y2, y3, t));
             }
             self.pos += f64::from(self.pitch);
             // No ramp: straight to the target.
@@ -593,6 +641,12 @@ impl Converter {
             };
         }
         let used = (self.pos as usize).min(frames);
+        if used > 0 {
+            let last = self.input_head + (used - 1) * channels;
+            let keep = channels.min(self.prev.len());
+            self.prev[..keep].copy_from_slice(&self.input[last..last + keep]);
+            self.has_prev = true;
+        }
         self.input_head += used * channels;
         self.pos -= used as f64;
         self.compact_input();
@@ -807,6 +861,162 @@ mod tests {
         assert_eq!(c.pitch, 1.5);
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
+    }
+
+    #[test]
+    fn catmull_rom_src_impulse_dc_and_chunk_continuity() {
+        // Impulse response at half-sample spacing (pitch = 0.5).
+        let mut c = Converter::new(1, 0.5);
+        c.input.extend([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        c.run(0.5, 0.0);
+        let expected_half_impulse = [
+            0.0, 0.0, 0.0, -0.0625, 0.0, 0.5625, 1.0, 0.5625, 0.0, -0.0625, 0.0, 0.0, 0.0, 0.0,
+        ];
+        assert_eq!(c.output.len(), expected_half_impulse.len());
+        for (i, (&got, &want)) in c.output.iter().zip(&expected_half_impulse).enumerate() {
+            assert!((got - want).abs() < 1e-6, "impulse[{i}]: got {got}, want {want}");
+        }
+
+        // DC preservation across non-integer pitches.
+        for pitch in [0.37f32, 0.73, 1.37] {
+            let mut dc = Converter::new(1, pitch);
+            dc.input.extend(std::iter::repeat_n(0.75f32, 64));
+            dc.run(pitch, 0.0);
+            assert!(!dc.output.is_empty());
+            for (i, &s) in dc.output.iter().enumerate() {
+                assert!((s - 0.75).abs() < 1e-6, "pitch={pitch} dc[{i}]={s}");
+            }
+        }
+
+        // Chunked linear ramp continuity at fractional pitch (tests `prev` history carry).
+        let mut chunked = Converter::new(1, 0.75);
+        for chunk in 0..4 {
+            chunked.input.extend((0..10).map(|k| (chunk * 10 + k) as f32));
+            chunked.run(0.75, 0.0);
+        }
+        for (i, &s) in chunked.output.iter().enumerate() {
+            let expected = i as f32 * 0.75;
+            assert!((s - expected).abs() < 1e-5, "chunked[{i}]: got {s}, want {expected}");
+        }
+    }
+
+    #[test]
+    fn src_sine_frequency_accuracy_and_sweep_ramp() {
+        // Pure sine at 2 kHz and 6 kHz @ 48 kHz resampled by pitch 0.73 and 1.37:
+        // Catmull-Rom achieves high SNR and beats linear interpolation cleanly.
+        for (freq_hz, pitch, min_snr_db) in [
+            (2_000.0f64, 0.73f32, 50.0f64),
+            (6_000.0f64, 0.73f32, 35.0f64),
+            (2_000.0f64, 1.37f32, 50.0f64),
+        ] {
+            let mut c = Converter::new(1, pitch);
+            let n_in = 1024usize;
+            let omega = std::f64::consts::TAU * freq_hz / 48_000.0;
+            // Feed in two chunks to also exercise cross-chunk history continuity.
+            c.input.extend((0..512).map(|k| (omega * k as f64).sin() as f32));
+            c.run(pitch, 0.0);
+            c.input.extend((512..n_in).map(|k| (omega * k as f64).sin() as f32));
+            c.run(pitch, 0.0);
+
+            let out: Vec<f32> = c.output.into_iter().collect();
+            let mut sig = 0.0f64;
+            let mut err = 0.0f64;
+            // Skip 4 boundary samples on each side, evaluate interior steady state.
+            for (idx, &got) in out.iter().enumerate().skip(4).take(out.len().saturating_sub(8)) {
+                let t_in = idx as f64 * f64::from(pitch);
+                let want = (omega * t_in).sin();
+                sig += want * want;
+                err += (f64::from(got) - want).powi(2);
+            }
+            let snr_db = 10.0 * (sig / err.max(1e-18)).log10();
+            assert!(
+                snr_db >= min_snr_db,
+                "freq={freq_hz}Hz pitch={pitch}: SNR {snr_db:.2} dB < {min_snr_db} dB"
+            );
+        }
+
+        // Chirp sweep (200 Hz -> 8 kHz) driven through XApuEnqueueCommand(CONVERT_PCM)
+        // with pitch ramp 0.5 -> 1.5 across multiple chunks: finite, bounded, smooth ramp.
+        let (handle, base) = connect(CONVERT_PCM, 256, 0);
+        let start = activate(0, 1, 0.5);
+        let start_err = run(handle, (&raw const start).cast()).error;
+        assert_eq!(start_err, S_OK);
+        let mut total_out = 0usize;
+        let mut last_pitch = 0.5f32;
+        let chunk_in = 480usize;
+        for blk in 0..8 {
+            let mut buf = [0f32; 480];
+            for (k, s) in buf.iter_mut().enumerate() {
+                let n = (blk * chunk_in + k) as f64;
+                let t = n / (8.0 * chunk_in as f64);
+                let phase = std::f64::consts::TAU * (200.0 + 3900.0 * t) * (n / 48_000.0);
+                *s = phase.sin() as f32;
+            }
+            // SAFETY: inside connection memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.as_ptr().cast::<u8>(), base, buf.len() * 4);
+            }
+            let cmd = Process {
+                id: id(PROCESS, 0),
+                pitch_ramp: 0.0005,
+                target_pitch: 1.5,
+                first_frame: 0,
+                frame_count: chunk_in as u32,
+                input_length: (chunk_in * 4) as u32,
+                input: base,
+                output_length: 256 * 4,
+                output: base.wrapping_add(0x1_0000),
+            };
+            let res = run(handle, (&raw const cmd).cast());
+            let err = res.error;
+            assert_eq!(err, S_OK);
+            assert!(res.pitch >= last_pitch && res.pitch <= 1.5);
+            last_pitch = res.pitch;
+            if res.frames > 0 {
+                // SAFETY: inside connection memory.
+                let out = unsafe {
+                    std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), res.frames as usize)
+                };
+                assert!(out.iter().all(|s| s.is_finite() && s.abs() < 1.25));
+                total_out += res.frames as usize;
+            }
+        }
+        assert!(last_pitch > 1.0 && total_out > 0);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn decode_convert_opus_flushes_with_empty_input() {
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        let (handle, base) = connect(DECODE_CONVERT_OPUS, 512, 0);
+        let start = activate(0, 1, 1.0);
+        let start_err = run(handle, (&raw const start).cast()).error;
+        assert_eq!(start_err, S_OK);
+        // SAFETY: inside connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+        let mut cmd = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: u32::MAX,
+            input_length: n as u32,
+            input: base,
+            output_length: 512 * 4,
+            output: base.wrapping_add(0x1_0000),
+        };
+        let first = run(handle, (&raw const cmd).cast());
+        assert_eq!((first.error, first.frames), (S_OK, 512));
+        cmd.id.options = FLUSH;
+        cmd.input_length = 0;
+        let flushed = run(handle, (&raw const cmd).cast());
+        assert_eq!((flushed.error, flushed.frames), (S_OK, 447));
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {

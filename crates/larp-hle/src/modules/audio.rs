@@ -45,8 +45,10 @@ pub fn timing_probe() {
     });
 }
 
-const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const ACP_E_ALREADY_ALLOCATED: HRESULT = 0x8AC8_0001_u32 as i32;
+const ACP_E_NOT_ALLOCATED: HRESULT = 0x8AC8_0002_u32 as i32;
+const ACP_E_NOT_CONNECTED: HRESULT = 0x8AC8_000A_u32 as i32;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -320,6 +322,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
+    let non_cached = if non_cached == 0 { 1 << 20 } else { non_cached };
     let mut heap = lock(&HEAP);
     if heap.created {
         return ALREADY_ALLOCATED;
@@ -378,11 +381,17 @@ pub extern "system" fn ApuAlloc(
     align: u32,
     flags: u32,
 ) -> HRESULT {
-    if out.is_null() || size == 0 || align < 4 || !align.is_power_of_two() {
+    const CACHED: u32 = 1;
+    const NON_CACHED: u32 = 2;
+    if out.is_null()
+        || size == 0
+        || align < 4
+        || !align.is_power_of_two()
+        || !matches!(flags, CACHED | NON_CACHED)
+    {
         return E_INVALIDARG;
     }
-    const NON_CACHED: u32 = 2;
-    let (ptr, address) = match heap_alloc(size as usize, align as usize, flags & NON_CACHED != 0) {
+    let (ptr, address) = match heap_alloc(size as usize, align as usize, flags == NON_CACHED) {
         Ok(block) => block,
         Err(refusal) => {
             refusal.report();
@@ -469,9 +478,9 @@ pub struct ShapeContexts {
     apu: [u32; 6],
 }
 
-/// Bytes per context: rate conversion, DMA and XMA as fmod clears them;
-/// the others (not seen yet) get a generous upper bound.
-const CONTEXT_BYTES: [usize; 6] = [32, 256, 256, 16, 64, 256];
+/// Bytes per context (`sizeof(SHAPE_*_CONTEXT)` in GDK headers:
+/// SRC=32, EQ/Comp=160, Filt/Vol=32, DMA=16, XMA=64, PCM=32).
+const CONTEXT_BYTES: [usize; 6] = [32, 160, 32, 16, 64, 32];
 
 static CONTEXTS: Mutex<Option<[usize; 6]>> = Mutex::new(None);
 
@@ -481,7 +490,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     }
     let mut allocated = lock(&CONTEXTS);
     if allocated.is_some() {
-        return E_FAIL;
+        return ACP_E_ALREADY_ALLOCATED;
     }
     // SAFETY: the title passes its request; packed fields are copied out.
     let counts = unsafe { std::ptr::addr_of!((*contexts).counts).read_unaligned() };
@@ -491,7 +500,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         if counts[i] == 0 {
             continue;
         }
-        let (ptr, apu) = match heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256, false) {
+        let (ptr, apu) = match heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256, true) {
             Ok(block) => block,
             Err(refusal) => {
                 arrays.iter().for_each(|&p| heap_free(p.cast()));
@@ -521,7 +530,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
-        None => E_FAIL,
+        None => ACP_E_NOT_ALLOCATED,
     }
 }
 
@@ -561,12 +570,18 @@ const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
 const DISABLE_XMA: u32 = 7;
 const DISABLE_XMAS: u32 = 8;
+const UPDATE_XMA_CONTEXT: u32 = 14;
 const ADVANCE_XMA_READ: u32 = 18;
+const UPDATE_XMA_READ_BUFFER: u32 = 19;
+const UPDATE_ALL_CONTEXTS: u32 = 20;
+const UPDATE_XMA_CONTEXTS: u32 = 27;
 
 const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
-/// Error status: the input ran out.
+/// Error status: the input ran out (`SHAPE_XMA_ERROR_STATUS_READ_BUFFER_INVALID_VALIDBUFFER_CURRBUF_IS_0`).
 const INPUT_INVALID: u32 = 4;
+/// Error status: frame crosses boundary into an invalid read buffer (`SHAPE_XMA_ERROR_STATUS_FRAME_CROSSES_BOUNDARY_INTO_INVALID_READ_BUFFER_VALIDBUFFER_CURRBUF_IS_0`).
+const CROSS_BOUNDARY_INVALID: u32 = 8;
 
 /// The overlap buffer's layout: a tag, the channel count, a byte unused,
 /// each of two channels' last block length, then half a frame per channel,
@@ -816,6 +831,7 @@ impl Xma {
         let words = {
             let mut ring = lock(&slot.ring);
             context.set_field(2, 26, 6, 0);
+            context.set_field(3, 26, 6, 0);
             *ring = Taken::default();
             context.snapshot(&ring)
         };
@@ -892,7 +908,8 @@ impl Xma {
         };
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
-        let mut taken = lock(&self.slots[index as usize].ring);
+        let slot = &self.slots[index as usize];
+        let mut taken = lock(&slot.ring);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
@@ -903,7 +920,177 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
+        let _ = slot
+            .state
+            .compare_exchange(SLOT_DRAINED, SLOT_ACTIVE, Ordering::AcqRel, Ordering::Relaxed);
         drop(taken);
+        wake_decoder();
+    }
+
+    /// Applies masked field updates from a 64-byte `SHAPE_XMA_CONTEXT` in
+    /// the APU heap (`ACP_COMMAND_TYPE_UPDATE_XMA_CONTEXT`).
+    fn update_context(&self, index: u32, mask: u32, context_data_apu: u32) {
+        const FIELDS: &[(u32, usize, u32)] = &[
+            (0x0000_0001, 0, 0x0000_0fff), // sizeRead0
+            (0x0000_0002, 1, 0x0000_0fff), // sizeRead1
+            (0x0000_0004, 0, 0x000f_f000), // numLoops
+            (0x0000_0008, 0, 0x0030_0000), // validBuffer
+            (0x0000_0010, 0, 0x0010_0000), // validBuffer0
+            (0x0000_0020, 0, 0x0020_0000), // validBuffer1
+            (0x0000_0040, 0, 0x07c0_0000), // sizeWrite
+            (0x0000_0080, 1, 0x0000_3000), // loopSubframeEnd
+            (0x0000_0100, 1, 0x000e_0000), // loopSubframeSkip
+            (0x0000_0200, 1, 0x00f0_0000), // numSubframesToDecode
+            (0x0000_0400, 1, 0x0700_0000), // numSubframesToSkip
+            (0x0000_0800, 1, 0x1800_0000), // sampleRate
+            (0x0000_1000, 1, 0x2000_0000), // numChannels
+            (0x0000_2000, 1, 0x8000_0000), // validWrite
+            (0x0000_4000, 2, 0x03ff_ffff), // offsetRead
+            (0x0000_8000, 3, 0x03ff_ffff), // loopStartOffset
+            (0x0001_0000, 4, 0x03ff_ffff), // loopEndOffset
+            (0x0002_0000, 4, 0x7c00_0000), // packetMetaData
+            (0x0004_0000, 4, 0x8000_0000), // currentBuffer
+            (0x0008_0000, 5, 0xffff_ffff), // ptrRead0
+            (0x0010_0000, 6, 0xffff_ffff), // ptrRead1
+            (0x0020_0000, 7, 0xffff_ffff), // ptrWrite
+            (0x0040_0000, 8, 0xffff_ffff), // ptrOverlapAdd
+            (0x0080_0000, 9, 0x0000_001f), // writeBufferOffsetRead
+            (0x0100_0000, 0, 0xf800_0000), // offsetWrite
+        ];
+        let Some(context) = self.context(index) else {
+            return;
+        };
+        let Some(src_bytes) = heap_bytes(context_data_apu, 64) else {
+            return;
+        };
+        let mut word_masks = [0u32; 10];
+        for &(flag, word, bits) in FIELDS {
+            if mask & flag != 0 {
+                word_masks[word] |= bits;
+            }
+        }
+        let src: [u32; 10] = std::array::from_fn(|w| {
+            u32::from_le_bytes(src_bytes[w * 4..w * 4 + 4].try_into().unwrap())
+        });
+        {
+            let slot = &self.slots[index as usize];
+            let _ring = lock(&slot.ring);
+            for (w, &bits) in word_masks.iter().enumerate() {
+                if bits == u32::MAX {
+                    context.set(w, src[w]);
+                } else if bits != 0 {
+                    context.set(w, (context.get(w) & !bits) | (src[w] & bits));
+                }
+            }
+            let _ = slot
+                .state
+                .compare_exchange(SLOT_DRAINED, SLOT_ACTIVE, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        wake_decoder();
+    }
+
+    /// Updates an XMA context's input buffer 0 or 1 and marks it valid
+    /// (`ACP_COMMAND_TYPE_UPDATE_XMA_READ_BUFFER`).
+    fn update_read_buffer(
+        &self,
+        index: u32,
+        buffer_index: u32,
+        buffer_size: u32,
+        change_size: u32,
+        change_address: u32,
+        buffer_address: u32,
+    ) {
+        let Some(context) = self.context(index) else {
+            return;
+        };
+        if buffer_index > 1 {
+            return;
+        }
+        {
+            let slot = &self.slots[index as usize];
+            let _ring = lock(&slot.ring);
+            if buffer_index == 0 {
+                if change_size != 0 {
+                    context.set_field(0, 0, 12, buffer_size);
+                }
+                if change_address != 0 {
+                    context.set(5, buffer_address);
+                }
+            } else {
+                if change_size != 0 {
+                    context.set_field(1, 0, 12, buffer_size);
+                }
+                if change_address != 0 {
+                    context.set(6, buffer_address);
+                }
+            }
+            context.set_field(0, 20 + buffer_index, 1, 1);
+            let _ = slot
+                .state
+                .compare_exchange(SLOT_DRAINED, SLOT_ACTIVE, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        wake_decoder();
+    }
+
+    /// Batch-updates XMA contexts from `ACP_COMMAND_UPDATE_XMA_CONTEXT_ENTRY`
+    /// records (`ACP_COMMAND_TYPE_UPDATE_XMA_CONTEXTS` / `UPDATE_ALL_CONTEXTS`).
+    fn update_contexts(
+        &self,
+        entry_count: u32,
+        entries_apu: u32,
+        index_count: u32,
+        indices_apu: u32,
+    ) {
+        const ENTRY_BYTES: usize = 20;
+        if entry_count == 0 || entries_apu == 0 {
+            return;
+        }
+        let Some(entries) = heap_bytes(entries_apu, entry_count as usize * ENTRY_BYTES) else {
+            return;
+        };
+        let indices: Option<&[u8]> = if index_count > 0 {
+            let Some(bytes) = heap_bytes(indices_apu, index_count as usize * 2) else {
+                return;
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+        let count = if index_count > 0 { index_count } else { entry_count } as usize;
+        for i in 0..count {
+            let entry_idx = match indices {
+                Some(idx_bytes) => {
+                    u16::from_le_bytes([idx_bytes[i * 2], idx_bytes[i * 2 + 1]]) as usize
+                }
+                None => i,
+            };
+            if entry_idx >= entry_count as usize {
+                continue;
+            }
+            let e = &entries[entry_idx * ENTRY_BYTES..(entry_idx + 1) * ENTRY_BYTES];
+            let index = u32::from_le_bytes(e[0..4].try_into().unwrap());
+            let Some(context) = self.context(index) else {
+                continue;
+            };
+            let ptr0 = u32::from_le_bytes(e[4..8].try_into().unwrap());
+            let ptr1 = u32::from_le_bytes(e[8..12].try_into().unwrap());
+            let size0 = u32::from(u16::from_le_bytes([e[12], e[13]]));
+            let size1 = u32::from(u16::from_le_bytes([e[14], e[15]]));
+            let read_offset = u32::from(u16::from_le_bytes([e[16], e[17]]));
+            let valid_or = u32::from(u16::from_le_bytes([e[18], e[19]])) & 0x3;
+            let slot = &self.slots[index as usize];
+            let _ring = lock(&slot.ring);
+            context.set(5, ptr0);
+            context.set(6, ptr1);
+            context.set_field(0, 0, 12, size0);
+            context.set_field(1, 0, 12, size1);
+            context.set_field(9, 0, 5, read_offset);
+            let cur_valid = context.field(0, 20, 2);
+            context.set_field(0, 20, 2, cur_valid | valid_or);
+            let _ = slot
+                .state
+                .compare_exchange(SLOT_DRAINED, SLOT_ACTIVE, Ordering::AcqRel, Ordering::Relaxed);
+        }
         wake_decoder();
     }
 
@@ -981,7 +1168,7 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
+    let address = (decoding.get(7) & !0x3f) as usize + write as usize * BLOCK_BYTES;
     let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
         return false;
     };
@@ -1019,6 +1206,65 @@ fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
     if write == context.field(9, 0, 5) % size {
         context.set_field(1, 31, 1, 0);
     }
+}
+
+/// Finds the bit offset of the first XMA frame in `data`, skipping any leading
+/// continuation packets (`FrameCount == 0`) along the stream's skip chain.
+fn first_frame_offset(data: &[u8]) -> Option<usize> {
+    const PACKET_BITS: usize = xma::PACKET_BYTES * 8;
+    let mut pkt = 0usize;
+    while let Some(p) = xma::packet(data, pkt) {
+        if p.frames > 0 {
+            let bit = pkt * PACKET_BITS + 32 + p.first_frame_bit as usize;
+            return (bit < data.len() * 8).then_some(bit);
+        }
+        pkt += 1 + p.skip as usize;
+    }
+    None
+}
+
+/// Reads an unsigned big-endian `n`-bit value (`n <= 16`) at `bit` in `data`.
+fn read_bits_be(data: &[u8], bit: usize, n: usize) -> Option<u32> {
+    if bit.checked_add(n)? > data.len() * 8 {
+        return None;
+    }
+    let mut v = 0u32;
+    for i in 0..n {
+        let p = bit + i;
+        let b = (data[p / 8] >> (7 - p % 8)) & 1;
+        v = (v << 1) | u32::from(b);
+    }
+    Some(v)
+}
+
+/// Checks whether `at` is one of the complete frames declared to start inside
+/// its packet header (`FrameCount` / `FrameOffsetInBits`).
+fn is_declared_frame_start(data: &[u8], at: usize) -> bool {
+    const PACKET_BITS: usize = xma::PACKET_BYTES * 8;
+    let pkt = at / PACKET_BITS;
+    let Some(p) = xma::packet(data, pkt) else {
+        return false;
+    };
+    if p.frames == 0 {
+        return false;
+    }
+    let mut pos = pkt * PACKET_BITS + 32 + p.first_frame_bit as usize;
+    for _ in 0..p.frames {
+        if pos == at {
+            return true;
+        }
+        if pos > at {
+            return false;
+        }
+        let Some(len) = read_bits_be(data, pos, 15) else {
+            return false;
+        };
+        if len <= 15 || len == 0x7fff {
+            return false;
+        }
+        pos += len as usize;
+    }
+    false
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -1062,22 +1308,76 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
-    let (address, packets) = match current {
-        0 => (context.get(5), context.field(0, 0, 12)),
-        _ => (context.get(6), context.field(1, 0, 12)),
+    if context.field(2, 26, 5) == CROSS_BOUNDARY_INVALID && valid == 0b11 {
+        context.set_field(2, 26, 6, 0);
+    }
+    let input_buf = |buf: u32| -> (u32, u32) {
+        match buf {
+            0 => (context.get(5), context.field(0, 0, 12)),
+            _ => (context.get(6), context.field(1, 0, 12)),
+        }
     };
+    let (address, packets) = input_buf(current);
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
-        at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        let Some(first) = first_frame_offset(data) else {
+            context.set_field(0, 20 + current, 1, 0);
+            return true;
+        };
+        at = first;
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
-        // This input is used up.
-        context.set_field(0, 20 + current, 1, 0);
-        return true;
+    let mut crossed_from_bits: Option<usize> = None;
+    let mut span_end_bits = data.len() * 8;
+    let frame = match xma::read_frame_into(data, at, &mut voice.frame_buf) {
+        Some(frame) => frame,
+        None => {
+            if at < data.len() * 8
+                && is_declared_frame_start(data, at)
+                && !matches!(read_bits_be(data, at, 15), Some(len) if len <= 15 || len == 0x7fff)
+            {
+                let other = 1 - current;
+                if valid & (1 << other) == 0 {
+                    // Frame crosses out of `current` while `other` is invalid:
+                    // wait with `current` and `offsetRead` intact (`errorStatus = 8`).
+                    context.set_field(2, 26, 5, CROSS_BOUNDARY_INVALID);
+                    context.set_field(2, 31, 1, 1);
+                    return false;
+                }
+                let (other_addr, other_pkts) = input_buf(other);
+                let Some(other_data) =
+                    heap_bytes(other_addr & !0x7ff, other_pkts as usize * xma::PACKET_BYTES)
+                else {
+                    context.set_field(0, 20 + current, 1, 0);
+                    return true;
+                };
+                let pkt_idx = at / (xma::PACKET_BYTES * 8);
+                let base_bits = pkt_idx * (xma::PACKET_BYTES * 8);
+                let tail = &data[pkt_idx * xma::PACKET_BYTES..];
+                let mut stitched = Vec::with_capacity(tail.len() + other_data.len());
+                stitched.extend_from_slice(tail);
+                stitched.extend_from_slice(other_data);
+                let local_at = at - base_bits;
+                let Some(mut frame) =
+                    xma::read_frame_into(&stitched, local_at, &mut voice.frame_buf)
+                else {
+                    context.set_field(0, 20 + current, 1, 0);
+                    return true;
+                };
+                frame.start += base_bits;
+                frame.next = frame.next.map(|n| n + base_bits);
+                crossed_from_bits = Some(data.len() * 8);
+                span_end_bits = data.len() * 8 + other_data.len() * 8;
+                frame
+            } else {
+                // This input is used up.
+                context.set_field(0, 20 + current, 1, 0);
+                return true;
+            }
+        }
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
     voice.scratch.clear();
@@ -1098,6 +1398,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
     let ends_loop = loop_end != 0
+        && loop_end < span_end_bits
         && (frame.start == loop_end
             || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
     let looping = loops > 0 && ends_loop;
@@ -1118,11 +1419,22 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
-    }
-    if next == 0 {
+        context.set_field(2, 0, 26, next as u32);
+    } else if let Some(buf_bits) = crossed_from_bits {
+        let other = 1 - current;
         context.set_field(0, 20 + current, 1, 0);
+        context.set_field(4, 31, 1, other);
+        let next_in_other = next.saturating_sub(buf_bits);
+        if next_in_other == 0 {
+            context.set_field(0, 20 + other, 1, 0);
+        }
+        context.set_field(2, 0, 26, next_in_other as u32);
+    } else {
+        if next == 0 {
+            context.set_field(0, 20 + current, 1, 0);
+        }
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     true
 }
 
@@ -1276,6 +1588,41 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
             }
         }
         ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        UPDATE_XMA_CONTEXT => {
+            xma.update_context(
+                word(0).unwrap_or(u32::MAX),
+                word(1).unwrap_or(0),
+                word(2).unwrap_or(0),
+            );
+        }
+        UPDATE_XMA_READ_BUFFER => {
+            xma.update_read_buffer(
+                word(0).unwrap_or(u32::MAX),
+                word(1).unwrap_or(u32::MAX),
+                word(2).unwrap_or(0),
+                word(3).unwrap_or(0),
+                word(4).unwrap_or(0),
+                word(5).unwrap_or(0),
+            );
+        }
+        UPDATE_XMA_CONTEXTS => {
+            xma.update_contexts(
+                word(0).unwrap_or(0),
+                word(1).unwrap_or(0),
+                word(2).unwrap_or(0),
+                word(3).unwrap_or(0),
+            );
+        }
+        UPDATE_ALL_CONTEXTS => {
+            // `ACP_COMMAND_UPDATE_ALL_CONTEXTS` (`acphal.h:316-349`):
+            // 7 entryCounts (words 0..6), 7 entries (7..13), 7 indexCounts (14..20), 7 indices (21..27).
+            xma.update_contexts(
+                word(6).unwrap_or(0),
+                word(13).unwrap_or(0),
+                word(20).unwrap_or(0),
+                word(27).unwrap_or(0),
+            );
+        }
         _ => return false,
     }
     true
@@ -1413,7 +1760,7 @@ extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRES
 extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
     let mut state = state(this);
     if !state.connected {
-        return E_FAIL;
+        return ACP_E_NOT_CONNECTED;
     }
     state.post(DISCONNECTED, &[]);
     state.connected = false;
@@ -1473,13 +1820,14 @@ extern "system" fn submit(
 }
 
 extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
+    if out.is_null() {
+        return false;
+    }
     let Some(message) = state(this).messages.pop_front() else {
         return false;
     };
-    if !out.is_null() {
-        // SAFETY: the title passes room for one message.
-        unsafe { out.write_unaligned(message) };
-    }
+    // SAFETY: the title passes room for one message.
+    unsafe { out.write_unaligned(message) };
     true
 }
 
@@ -1590,6 +1938,8 @@ mod tests {
         ApuFree(ptr);
         assert_eq!(ApuMapVirtualAddress(ptr), 0);
         assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x100, 6, 1), E_INVALIDARG);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x100, 16, 0), E_INVALIDARG);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x100, 16, 3), E_INVALIDARG);
     }
 
     /// The context arrays and the heap exist once per process: tests that
@@ -2433,6 +2783,249 @@ mod tests {
             assert_eq!(i16::from_le_bytes(*chunk), (i as i16 - 64) * 10);
         }
         ApuFree(output);
+    }
+
+    #[test]
+    fn shape_context_sizes_and_acp_error_codes_match_gdk() {
+        let _serial = lock(&CONTEXT_TESTS);
+        assert_eq!(AcpHalReleaseShapeContexts(), ACP_E_NOT_ALLOCATED);
+        let mut request = ShapeContexts {
+            counts: [4, 2, 3, 5, 1, 6],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), ACP_E_ALREADY_ALLOCATED);
+        // Check exact GDK sizeof(SHAPE_*_CONTEXT) allocations inside the APU heap.
+        for (i, expected) in [32usize, 160, 32, 16, 64, 32].iter().enumerate() {
+            assert!(heap_bytes(request.apu[i], request.counts[i] as usize * expected).is_some());
+        }
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: just created.
+        let m = unsafe { (*acp).vtable };
+        assert_eq!((m.disconnect)(acp), ACP_E_NOT_CONNECTED);
+        assert!(!(m.pop_message)(acp, std::ptr::null_mut()));
+        (m.release)(acp);
+    }
+
+    #[test]
+    fn xma_update_commands_update_context_fields_per_gdk() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 2, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: just created.
+        let m = unsafe { (*acp).vtable };
+        assert_eq!((m.connect)(acp, 64, 64), S_OK);
+
+        // Allocate a staging SHAPE_XMA_CONTEXT + entry array in the APU heap.
+        let (mut stage, mut stage_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut stage, &mut stage_apu, 64, 64, 1), S_OK);
+        let src = Context(stage.cast());
+        src.set(0, 7 | (3 << 12) | (0b10 << 20) | (8 << 22) | (2 << 27));
+        src.set(1, 5 | (2 << 12) | (3 << 17) | (4 << 20) | (1 << 24) | (2 << 27) | (1 << 29) | (1 << 31));
+        src.set(2, 0x1234);
+        src.set(3, 0x2345);
+        src.set(4, 0x3456 | (0x15 << 26) | (1 << 31));
+        src.set(5, 0x1111_0000);
+        src.set(6, 0x2222_0000);
+        src.set(7, 0x3333_0000);
+        src.set(8, 0x4444_0000);
+        src.set(9, 5);
+
+        // 1) ACP_COMMAND_TYPE_UPDATE_XMA_CONTEXT (14) with full mask (0x01ff_ffff).
+        let cmd14 = [0u32, 0x01ff_ffff, stage_apu];
+        assert_eq!(
+            (m.submit)(acp, UPDATE_XMA_CONTEXT, 0, u32::MAX, cmd14.as_ptr().cast(), 0),
+            S_OK
+        );
+        let w = observed_context(0);
+        assert_eq!(w.field(0, 0, 12), 7);
+        assert_eq!(w.field(0, 12, 8), 3);
+        assert_eq!(w.field(0, 20, 2), 0b10);
+        assert_eq!(w.field(0, 22, 5), 8);
+        assert_eq!(w.field(0, 27, 5), 2);
+        assert_eq!(w.field(1, 0, 12), 5);
+        assert_eq!(w.field(1, 12, 2), 2);
+        assert_eq!(w.field(1, 17, 3), 3);
+        assert_eq!(w.field(1, 20, 4), 4);
+        assert_eq!(w.field(1, 24, 3), 1);
+        assert_eq!(w.channels(), 2);
+        assert_eq!(w.rate(), 44_100);
+        assert_eq!(w.field(1, 31, 1), 1);
+        assert_eq!(w.field(2, 0, 26), 0x1234);
+        assert_eq!(w.field(3, 0, 26), 0x2345);
+        assert_eq!(w.field(4, 0, 26), 0x3456);
+        assert_eq!(w.field(4, 26, 5), 0x15);
+        assert_eq!(w.field(4, 31, 1), 1);
+        assert_eq!(w.get(5), 0x1111_0000);
+        assert_eq!(w.get(6), 0x2222_0000);
+        assert_eq!(w.get(7), 0x3333_0000);
+        assert_eq!(w.get(8), 0x4444_0000);
+        assert_eq!(w.field(9, 0, 5), 5);
+
+        // 2) ACP_COMMAND_TYPE_UPDATE_XMA_READ_BUFFER (19): updates buffer 0 and sets valid bit 0.
+        let cmd19 = [0u32, 0, 12, 1, 1, 0x5555_0800];
+        assert_eq!(
+            (m.submit)(acp, UPDATE_XMA_READ_BUFFER, 0, u32::MAX, cmd19.as_ptr().cast(), 0),
+            S_OK
+        );
+        let w = observed_context(0);
+        assert_eq!(w.field(0, 0, 12), 12);
+        assert_eq!(w.get(5), 0x5555_0800);
+        assert_eq!(w.field(0, 20, 2), 0b11);
+
+        // 3) ACP_COMMAND_TYPE_UPDATE_XMA_CONTEXTS (27) with indirect index.
+        let (mut entries_ptr, mut entries_apu) = (std::ptr::null_mut(), 0);
+        let (mut idx_ptr, mut idx_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut entries_ptr, &mut entries_apu, 40, 16, 1), S_OK);
+        assert_eq!(ApuAlloc(&mut idx_ptr, &mut idx_apu, 4, 4, 1), S_OK);
+        let mut entry = [0u8; 20];
+        entry[0..4].copy_from_slice(&1u32.to_le_bytes()); // contextIndex = 1
+        entry[4..8].copy_from_slice(&0xAAAA_0000u32.to_le_bytes());
+        entry[8..12].copy_from_slice(&0xBBBB_0000u32.to_le_bytes());
+        entry[12..14].copy_from_slice(&9u16.to_le_bytes());
+        entry[14..16].copy_from_slice(&11u16.to_le_bytes());
+        entry[16..18].copy_from_slice(&7u16.to_le_bytes());
+        entry[18..20].copy_from_slice(&0b01u16.to_le_bytes());
+        // SAFETY: allocated 40 bytes and 4 bytes in APU heap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(entry.as_ptr(), entries_ptr.cast::<u8>().add(20), 20);
+            idx_ptr.cast::<u16>().write(1);
+        }
+        set_context_field(1, 0, 20, 2, 0b10); // OR'd with 0b01 -> 0b11
+        let cmd27 = [2u32, entries_apu, 1, idx_apu];
+        assert_eq!(
+            (m.submit)(acp, UPDATE_XMA_CONTEXTS, 0, u32::MAX, cmd27.as_ptr().cast(), 0),
+            S_OK
+        );
+        let w1 = observed_context(1);
+        assert_eq!(w1.get(5), 0xAAAA_0000);
+        assert_eq!(w1.get(6), 0xBBBB_0000);
+        assert_eq!(w1.field(0, 0, 12), 9);
+        assert_eq!(w1.field(1, 0, 12), 11);
+        assert_eq!(w1.field(9, 0, 5), 7);
+        assert_eq!(w1.field(0, 20, 2), 0b11);
+
+        ApuFree(stage);
+        ApuFree(entries_ptr);
+        ApuFree(idx_ptr);
+        (m.release)(acp);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn xma_cross_buffer_frame_waits_on_invalid_second_buffer_and_decodes_when_valid() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let put_bits = |buf: &mut [u8], at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                buf[p / 8] = (buf[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+
+        // Construct a frame that starts near the end of buffer 0 (1 packet) and spans
+        // across into packet 0 of buffer 1 (1 packet), followed by another frame in buffer 1.
+        let mut buf0 = vec![0xffu8; xma::PACKET_BYTES];
+        let mut buf1 = vec![0xffu8; xma::PACKET_BYTES];
+        let start_in_buf0 = xma::PACKET_BYTES * 8 - 16; // 16 bits left in buf0
+        let first_in_buf0 = start_in_buf0 - 32;
+        let span_len = 31usize;
+        let tail_bits_in_buf1 = span_len - 16; // 15 bits in buf1 after its 32-bit header
+        // Buf0: 1 frame starting at first_in_buf0, length 31 (crosses 15 bits into buf1).
+        put_bits(&mut buf0, 0, (1 << 26) | ((first_in_buf0 as u32) << 11), 32);
+        put_bits(&mut buf0, start_in_buf0, span_len as u32, 15);
+        put_bits(&mut buf0, start_in_buf0 + 15, 1, 1); // bit 0 of 0b10 in buf0
+        // Buf1: header says 1 frame starting after tail_bits_in_buf1.
+        put_bits(&mut buf1, 0, (1 << 26) | ((tail_bits_in_buf1 as u32) << 11), 32);
+        put_bits(&mut buf1, 32, 0, 15); // bit 1 of 0b10 + 14 zero bits in buf1
+        let second_in_buf1 = 32 + tail_bits_in_buf1;
+        put_bits(&mut buf1, second_in_buf1, 31, 15);
+        put_bits(&mut buf1, second_in_buf1 + 15, 0b10, 2);
+        put_bits(&mut buf1, second_in_buf1 + 17, 0, 14);
+
+        let (mut in0, mut in0_apu) = (std::ptr::null_mut(), 0);
+        let (mut in1, mut in1_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut in0, &mut in0_apu, xma::PACKET_BYTES as u32, 0x800, 1), S_OK);
+        assert_eq!(ApuAlloc(&mut in1, &mut in1_apu, xma::PACKET_BYTES as u32, 0x800, 1), S_OK);
+        // SAFETY: allocated 2048 bytes each.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf0.as_ptr(), in0.cast(), xma::PACKET_BYTES);
+            std::ptr::copy_nonoverlapping(buf1.as_ptr(), in1.cast(), xma::PACKET_BYTES);
+        }
+
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Only buffer 0 valid initially; loopEndOffset set past buf0 to verify bounds check.
+        context.set(0, 1 | (1 << 20) | (4 << 22));
+        context.set(1, 1 | (1 << 31) | (3 << 27));
+        context.set(2, 0);
+        context.set(4, 100_000);
+        context.set(5, in0_apu);
+        context.set(6, in1_apu);
+
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            scratch: Vec::new(),
+            frame_buf: Vec::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        let ring = Mutex::new(Taken::default());
+        let mut decoding = DecoderContext::new(context, &ring);
+
+        // Buffer 1 is invalid: must set errorStatus=8 (CROSS_BOUNDARY_INVALID) and wait.
+        assert!(!decode(&mut decoding, &mut voice));
+        assert_eq!(context.field(2, 26, 5), CROSS_BOUNDARY_INVALID);
+        assert_eq!(context.field(2, 31, 1), 1);
+        assert_eq!(context.field(0, 20, 2), 0b01, "buffer 0 must stay valid");
+        assert_eq!(voice.pcm.len(), 0);
+
+        // Now mark buffer 1 valid and decode again: must clear error, decode spanning frame,
+        // advance currentBuffer to 1, and position offsetRead at `second_in_buf1`.
+        {
+            let _ring = lock(&ring);
+            context.set_field(0, 21, 1, 1);
+        }
+        let mut decoding = DecoderContext::new(context, &ring);
+        assert!(decode(&mut decoding, &mut voice));
+        assert_eq!(context.field(2, 26, 6), 0);
+        assert_eq!(context.field(0, 20, 2), 0b10, "buffer 0 consumed, buffer 1 still valid");
+        assert_eq!(context.field(4, 31, 1), 1, "switched to buffer 1");
+        assert_eq!(context.field(2, 0, 26) as usize, second_in_buf1);
+        assert_eq!(voice.pcm.len(), xma::FRAME_SAMPLES);
+
+        // Next decode consumes the second frame in buffer 1 cleanly.
+        assert!(decode(&mut decoding, &mut voice));
+        assert_eq!(voice.pcm.len(), 2 * xma::FRAME_SAMPLES);
+        assert_eq!(context.field(0, 20, 2), 0);
+
+        ApuFree(in0);
+        ApuFree(in1);
+
+        // Continuation packet with FrameCount=0 and FrameOffsetInBits=0x7FFF must be skipped
+        // instead of jumping to bit 32 + 0x7FFF.
+        let mut cont = vec![0xffu8; 2 * xma::PACKET_BYTES];
+        put_bits(&mut cont, 0, 0x7fff << 11, 32);
+        put_bits(&mut cont, xma::PACKET_BYTES * 8, (1u32 << 26) | (64 << 11), 32);
+        assert_eq!(first_frame_offset(&cont), Some(xma::PACKET_BYTES * 8 + 32 + 64));
     }
 }
 

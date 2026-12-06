@@ -52,6 +52,8 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
+/// XMem flag bit requesting 2 MiB virtual address alignment (`XMEM_2MB_ALIGN`).
+const XMEM_2MB_ALIGN: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// With `MEM_RELEASE`: joins placeholders that lie side by side (not in
@@ -146,7 +148,7 @@ pub extern "system" fn XMemVirtualAlloc(
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M || flags & XMEM_2MB_ALIGN != 0 {
             2 * MIB
         } else {
             0
@@ -349,8 +351,15 @@ pub extern "system" fn XMemVirtualQuery(
     1
 }
 
-// `XMemAlloc` attributes: alignment as log2 (5 bits at 24, 4 bytes and up
-// from 2), then the memory type, then bit 33: a 32-bit address.
+// `XMemAlloc` attributes (`XALLOC_ATTRIBUTES` in `xmem.h`):
+//   bits  0..14: ObjectType (14 bits)
+//   bits 14..16: PageSize (2 bits: 0=4KB, 1=64KB, 2=2MB)
+//   bits 16..24: AllocatorId (8 bits)
+//   bits 24..29: Alignment as log2 (5 bits, >= 2 for 4+ bytes)
+//   bits 29..33: MemoryType (4 bits)
+//   bit  33:     Address32BitMapping (1 bit)
+const PAGESIZE_SHIFT: u64 = 14;
+const XALLOC_PAGESIZE_2MB: u64 = 2;
 const ALIGNMENT_SHIFT: u64 = 24;
 const ALLOC_32BIT: u64 = 1 << 33;
 /// Our block header: the block's size and alignment, just below the
@@ -366,11 +375,29 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
-/// The allocation and free routines the title's exe exports as
-/// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
+static RUNTIME_HOOKS_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RUNTIME_HOOKS: Mutex<[usize; 2]> = Mutex::new([0; 2]);
+
+/// Registers runtime hooks for [`XMemAlloc`] and [`XMemFree`]
+/// (`XMemSetAllocationHooks` in `xmem.h`).
+pub extern "system" fn XMemSetAllocationHooks(
+    alloc_routine: *const c_void,
+    free_routine: *const c_void,
+) {
+    let mut slot = RUNTIME_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = [alloc_routine as usize, free_routine as usize];
+    RUNTIME_HOOKS_SET.store(true, Ordering::Release);
+}
+
+/// The allocation and free routines set via [`XMemSetAllocationHooks`] or
+/// exported by the title's exe as `__XMemAllocationHooks__`: `XMemAlloc` and
 /// `XMemFree` call them, for the title's own calls and its middleware's;
 /// the `…Default` exports do not.
 fn hooks() -> [usize; 2] {
+    if RUNTIME_HOOKS_SET.load(Ordering::Acquire) {
+        return *RUNTIME_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    }
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {
         Some(&at) => at,
@@ -424,11 +451,17 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
+        let align_bits = (attributes >> ALIGNMENT_SHIFT) & 0x1f;
+        let page_size = (attributes >> PAGESIZE_SHIFT) & 0x3;
+        let mut flags = GRAPHICS | ADDRESS_32BIT;
+        if align_bits > 0x10 || page_size == XALLOC_PAGESIZE_2MB {
+            flags |= XMEM_2MB_ALIGN;
+        }
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
-            size,
+            size.max(1),
             MEM_RESERVE | MEM_COMMIT,
-            GRAPHICS | ADDRESS_32BIT,
+            flags,
             PAGE_READWRITE,
         );
     }
@@ -1482,8 +1515,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     }
 }
 
-/// The oldest layout we know; newer titles pass other flag values (Minecraft
-/// 0x20000001) and read the same leading fields.
+/// The oldest layout we know; newer GDK titles pass `XMEM_WORKING_SET_*`
+/// flags with bit 29 set (`0x2000_0000`, e.g. `XMEM_WORKING_SET_TITLE =
+/// 0x2000_0001`) using the 120-byte [`WorkingSetGdk`] layout.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct WorkingSet {
@@ -1501,12 +1535,39 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// Full GDK `XMEM_WORKING_SET_STATISTICS` (`xmem.h`, 120 bytes) written when
+/// `WorkingSetFlags` includes the GDK `0x2000_0000` flag prefix.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct WorkingSetGdk {
+    pub title_limit: usize,
+    pub title_used: usize,
+    pub tools_limit: usize,
+    pub tools_used: usize,
+    pub stack_used: u32,
+    pub physical_pages: u32,
+    pub gpu_optimal_limit: usize,
+    pub gpu_optimal_used: usize,
+    pub tools_gpu_optimal_limit: usize,
+    pub tools_gpu_optimal_used: usize,
+    pub kernel_pool_used: u32,
+    pub kernel_pool_limit: u32,
+    pub direct_storage_used: u32,
+    pub frame_preserve_buffer_size: u32,
+    pub game_used_peak: usize,
+    pub gpu_page_table_size: u32,
+    pub cpu_page_table_size: u32,
+    pub reserved1: [usize; 2],
+}
+
+const WORKING_SET_GDK_FLAG: u32 = 0x2000_0000;
+
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
@@ -1517,12 +1578,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
-    let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
-        gpu_optimal_limit: gpu_optimal,
-        ..Default::default()
-    };
+    let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
+    let title_used = counters.PagefileUsage;
     // What the title is told, logged at the first asking and at every
     // 1,024th: "used" is all the process has committed, the layer's own
     // memory and the card's included (27 GB in one run's gameplay against a
@@ -1536,14 +1593,32 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if asked.is_multiple_of(1024) {
         tracing::debug!(
             asked = asked + 1,
-            which = _which,
-            limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
+            which,
+            limit_mb = title_limit >> 20,
+            used_mb = title_used >> 20,
             "title memory: the title asked how much it uses"
         );
     }
-    // SAFETY: checked non-null; the title passes room for the structure.
-    unsafe { out.write(stats) };
+    if which & WORKING_SET_GDK_FLAG != 0 {
+        let stats = WorkingSetGdk {
+            title_limit,
+            title_used,
+            gpu_optimal_limit: gpu_optimal,
+            game_used_peak: counters.PeakPagefileUsage,
+            ..Default::default()
+        };
+        // SAFETY: caller passed GDK `XMEM_WORKING_SET_*` flags with room for `WorkingSetGdk`.
+        unsafe { out.cast::<WorkingSetGdk>().write(stats) };
+    } else {
+        let stats = WorkingSet {
+            title_limit,
+            title_used,
+            gpu_optimal_limit: gpu_optimal,
+            ..Default::default()
+        };
+        // SAFETY: checked non-null; legacy caller passes room for `WorkingSet`.
+        unsafe { out.write(stats) };
+    }
     1
 }
 
@@ -1578,6 +1653,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),
             hle_export!(XMemFreeDefault),
+            hle_export!(XMemSetAllocationHooks),
             hle_export!(XMemIsToolsMemAvailable),
             hle_export!(XMemAllocatePhysicalPages),
             hle_export!(XMemFreePhysicalPages),
@@ -1588,5 +1664,218 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const fn make_xalloc_attributes(
+        allocator_id: u64,
+        object_type: u64,
+        memory_type: u64,
+        page_size: u64,
+        alignment: u64,
+        address_32bit: u64,
+    ) -> u64 {
+        (object_type & 0x3fff)
+            | ((page_size & 0x3) << 14)
+            | ((allocator_id & 0xff) << 16)
+            | ((alignment & 0x1f) << 24)
+            | ((memory_type & 0xf) << 29)
+            | ((address_32bit & 0x1) << 33)
+    }
+
+    #[test]
+    fn layouts_match_gdk_xmem_h() {
+        assert_layout!(BasicInformation, 64, {
+            host: 0,
+            flags: 48,
+            tag_code: 56,
+            tag: 60,
+        });
+        assert_layout!(WorkingSet, 80, {
+            title_limit: 0,
+            title_used: 8,
+            tools_limit: 16,
+            tools_used: 24,
+            stack_used: 32,
+            physical_pages: 36,
+            gpu_optimal_limit: 40,
+            gpu_optimal_used: 48,
+            tools_gpu_optimal_limit: 56,
+            tools_gpu_optimal_used: 64,
+            kernel_pool_used: 72,
+            kernel_pool_limit: 76,
+        });
+        assert_layout!(WorkingSetGdk, 120, {
+            title_limit: 0,
+            title_used: 8,
+            tools_limit: 16,
+            tools_used: 24,
+            stack_used: 32,
+            physical_pages: 36,
+            gpu_optimal_limit: 40,
+            gpu_optimal_used: 48,
+            tools_gpu_optimal_limit: 56,
+            tools_gpu_optimal_used: 64,
+            kernel_pool_used: 72,
+            kernel_pool_limit: 76,
+            direct_storage_used: 80,
+            frame_preserve_buffer_size: 84,
+            game_used_peak: 88,
+            gpu_page_table_size: 96,
+            cpu_page_table_size: 100,
+            reserved1: 104,
+        });
+    }
+
+    #[test]
+    fn xalloc_attributes_alignments_and_32bit_allocs_work() {
+        // Test standard alignments up to 512 KiB (XALLOC_ALIGNMENT_512K = 0x13).
+        for align_bits in [0u64, 2, 4, 8, 12, 16, 0x13] {
+            let attrs = make_xalloc_attributes(129, 0x2a, 0, 0, align_bits, 0);
+            let ptr = XMemAllocDefault(256, attrs);
+            assert!(!ptr.is_null(), "align_bits={align_bits}");
+            let expected_align = 1usize << align_bits.max(4);
+            assert_eq!(
+                (ptr as usize) % expected_align,
+                0,
+                "align_bits={align_bits} expected {expected_align:#x}, got {ptr:p}"
+            );
+            // SAFETY: allocated with `XMemAllocDefault(256, attrs)`.
+            unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0xA5, 256) };
+            XMemFreeDefault(ptr, attrs);
+        }
+
+        // 32-bit mapping with 256 KiB alignment (> 64 KiB granularity) and 2 MiB page size.
+        let attrs_32_256k = make_xalloc_attributes(128, 1, 3, 0, 0x12, 1);
+        let ptr_32 = XMemAllocDefault(4096, attrs_32_256k);
+        assert!(!ptr_32.is_null());
+        assert!(ptr_32 as usize <= u32::MAX as usize, "expected <4GiB, got {ptr_32:p}");
+        assert_eq!((ptr_32 as usize) % (256 * 1024), 0, "expected 256K alignment");
+        XMemFreeDefault(ptr_32, attrs_32_256k);
+
+        let attrs_32_2mb = make_xalloc_attributes(128, 1, 3, 2, 0, 1);
+        let ptr_32_2m = XMemAllocDefault(4096, attrs_32_2mb);
+        assert!(!ptr_32_2m.is_null());
+        assert!(ptr_32_2m as usize <= u32::MAX as usize);
+        assert_eq!((ptr_32_2m as usize) % (2 * MIB), 0, "expected 2MB alignment");
+        XMemFreeDefault(ptr_32_2m, attrs_32_2mb);
+    }
+
+    #[test]
+    fn xmem_virtual_alloc_honors_2mb_align_and_address_bits() {
+        // XMEM_GRAPHICS | XMEM_2MB_ALIGN without MEM_2MB_PAGES.
+        let ptr = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            64 * 1024,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS | XMEM_2MB_ALIGN,
+            PAGE_READWRITE,
+        );
+        assert!(!ptr.is_null());
+        assert_eq!((ptr as usize) % (2 * MIB), 0, "XMEM_2MB_ALIGN must align to 2 MiB");
+        assert!(ptr as usize >= (1usize << 32));
+        assert!((ptr as usize) < (1usize << 40));
+
+        // XMemVirtualQuery returns 64-byte BasicInformation with GRAPHICS flag on committed memory.
+        let mut info: BasicInformation = unsafe { std::mem::zeroed() };
+        assert_ne!(XMemVirtualQuery(unsafe { GetCurrentProcess() }, ptr, &mut info), 0);
+        assert_eq!(info.flags, GRAPHICS);
+        // SAFETY: allocated by XMemVirtualAlloc above.
+        unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+
+        // XMEM_43BIT_ADDRESS (0x4000) + XMEM_2MB_ALIGN (0x40) with MEM_64K_PAGES placeholder.
+        let ph = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * MIB,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS | XMEM_2MB_ALIGN | 0x4000,
+            PAGE_NOACCESS,
+        );
+        assert!(!ph.is_null());
+        assert_eq!((ph as usize) % (2 * MIB), 0);
+        assert!((ph as usize) < (1usize << 43));
+        // SAFETY: placeholder reserved above.
+        unsafe { VirtualFree(ph, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn xmem_set_allocation_hooks_routes_alloc_and_free() {
+        static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+        static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FREE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "system" fn custom_alloc(size: usize, attrs: u64) -> *mut c_void {
+            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            XMemAllocDefault(size, attrs)
+        }
+        extern "system" fn custom_free(ptr: *mut c_void, attrs: u64) {
+            FREE_CALLS.fetch_add(1, Ordering::Relaxed);
+            XMemFreeDefault(ptr, attrs);
+        }
+
+        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetHooks;
+        impl Drop for ResetHooks {
+            fn drop(&mut self) {
+                let mut slot = RUNTIME_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = [0; 2];
+                RUNTIME_HOOKS_SET.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetHooks;
+
+        ALLOC_CALLS.store(0, Ordering::Relaxed);
+        FREE_CALLS.store(0, Ordering::Relaxed);
+        XMemSetAllocationHooks(custom_alloc as *const c_void, custom_free as *const c_void);
+
+        let attrs = make_xalloc_attributes(10, 5, 0, 0, 4, 0);
+        let p = XMemAlloc(128, attrs);
+        assert!(!p.is_null());
+        assert_eq!(ALLOC_CALLS.load(Ordering::Relaxed), 1);
+        XMemFree(p, attrs);
+        assert_eq!(FREE_CALLS.load(Ordering::Relaxed), 1);
+
+        // Clearing hooks falls back to XMemAllocDefault / XMemFreeDefault.
+        XMemSetAllocationHooks(std::ptr::null(), std::ptr::null());
+        let p2 = XMemAlloc(64, attrs);
+        assert!(!p2.is_null());
+        XMemFree(p2, attrs);
+        assert_eq!(ALLOC_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(FREE_CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn xmem_working_set_respects_legacy_and_gdk_buffer_sizes() {
+        // Legacy caller (no 0x2000_0000 bit): must not write past 80 bytes.
+        #[repr(C)]
+        struct GuardedLegacy {
+            stats: WorkingSet,
+            canary: [u64; 5],
+        }
+        let mut legacy = GuardedLegacy {
+            stats: WorkingSet::default(),
+            canary: [0xDEAD_BEEF_CAFE_BABE; 5],
+        };
+        assert_ne!(XMemGetWorkingSetStatistics(0x1, &mut legacy.stats), 0);
+        assert!(legacy.stats.title_limit > 0);
+        assert_eq!(legacy.canary, [0xDEAD_BEEF_CAFE_BABE; 5]);
+
+        // GDK caller (0x2000_0001 = XMEM_WORKING_SET_TITLE): fills full 120-byte struct.
+        let mut gdk = WorkingSetGdk {
+            reserved1: [0x1234, 0x5678],
+            ..Default::default()
+        };
+        assert_ne!(
+            XMemGetWorkingSetStatistics(0x2000_0001, (&raw mut gdk).cast()),
+            0
+        );
+        assert!(gdk.title_limit > 0);
+        assert!(gdk.game_used_peak >= gdk.title_used);
+        assert_eq!(gdk.reserved1, [0, 0]);
     }
 }
