@@ -1492,4 +1492,194 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    /// SOP2 `op sdst, src0, src1`.
+    const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
+        (0b10u32 << 30) | (op as u32 & 0x7F) << 23 | (sdst as u32 & 0x7F) << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    /// VOP2 `op vdst, src0, vsrc1`.
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32 & 0x3F) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// VOP3 `op vdst, src0, src1, src2`.
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            (0x35u32 << 26) | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (src0 as u32 & 0x1FF) | ((src1 as u32 & 0x1FF) << 9) | ((src2 as u32 & 0x1FF) << 18),
+        ]
+    }
+
+    /// Native DXIL `IMin`/`IMax`/`UMin`/`UMax` lowering for vector and scalar
+    /// min/max/min3/max3/med3 instructions matches RDNA2 bit for bit (including SCC).
+    #[test]
+    fn native_dxil_int_minmax_and_med3_match_rdna2() {
+        let edges: [u32; 7] = [i32::MIN as u32, i32::MAX as u32, u32::MAX, 0, 1, 0x8000_0001, 0x7FFF_FFFE];
+        let mut pairs = Vec::new();
+        for &a in &edges {
+            for &b in &edges {
+                pairs.push([a, b, 0, 0]);
+            }
+        }
+        let bin2_ops: &[(u8, &str, fn(u32, u32) -> u32)] = &[
+            (0x11, "v_min_i32", |a, b| (a as i32).min(b as i32) as u32),
+            (0x12, "v_max_i32", |a, b| (a as i32).max(b as i32) as u32),
+            (0x13, "v_min_u32", |a, b| a.min(b)),
+            (0x14, "v_max_u32", |a, b| a.max(b)),
+        ];
+        for &(op, name, model) in bin2_ops {
+            let shader = build_valu_cs(&[vop2(op, 0, vgpr(1), 2)]);
+            run_cases(&shader, &pairs, |backend, [a, b, ..], got| {
+                let want = model(a, b);
+                assert_eq!(got, want, "{backend} {name}({a:#010x}, {b:#010x}): got {got:#010x}, want {want:#010x}");
+            });
+        }
+        // s_min_i32: verify both the scalar min result and its SCC (`src0 < src1`).
+        let smin_val = build_valu_cs(&[sop2(0x06, 16, 0, 1), vop1(0x001, 0, sgpr(16))]);
+        run_cases(&smin_val, &pairs, |backend, [a, b, ..], got| {
+            let want = (a as i32).min(b as i32) as u32;
+            assert_eq!(got, want, "{backend} s_min_i32 val({a:#010x}, {b:#010x})");
+        });
+        let smin_scc = build_valu_cs(&[sop2(0x06, 16, 0, 1), sop2(0x0A, 17, 129, 128), vop1(0x001, 0, sgpr(17))]);
+        run_cases(&smin_scc, &pairs, |backend, [a, b, ..], got| {
+            let want = u32::from((a as i32) < (b as i32));
+            assert_eq!(got, want, "{backend} s_min_i32 scc({a:#010x}, {b:#010x})");
+        });
+
+        let triples = [
+            [i32::MIN as u32, i32::MAX as u32, 0],
+            [i32::MAX as u32, 0x8000_0001, 0x7FFF_FFFE],
+            [u32::MAX, 0, 1],
+            [0x8000_0001, 1, u32::MAX],
+            [42, 42, 7],
+            [0x7FFF_FFFE, 0x7FFF_FFFE, 0x7FFF_FFFE],
+        ];
+        let med_cases: Vec<[u32; 4]> = triples.iter().map(|&[a, b, c]| [a, b, c, 0]).collect();
+        let med3_ops: &[(u16, &str, fn(u32, u32, u32) -> u32)] = &[
+            (0x152, "v_min3_i32", |a, b, c| (a as i32).min(b as i32).min(c as i32) as u32),
+            (0x153, "v_min3_u32", |a, b, c| a.min(b).min(c)),
+            (0x155, "v_max3_i32", |a, b, c| (a as i32).max(b as i32).max(c as i32) as u32),
+            (0x156, "v_max3_u32", |a, b, c| a.max(b).max(c)),
+            (0x158, "v_med3_i32", |a, b, c| {
+                let mut arr = [a as i32, b as i32, c as i32];
+                arr.sort_unstable();
+                arr[1] as u32
+            }),
+            (0x159, "v_med3_u32", |a, b, c| a.min(b).max(a.max(b).min(c))),
+        ];
+        for &(op, name, model) in med3_ops {
+            let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), vgpr(3)));
+            run_cases(&shader, &med_cases, |backend, [a, b, c, ..], got| {
+                let want = model(a, b, c);
+                assert_eq!(
+                    got, want,
+                    "{backend} {name}({a:#010x}, {b:#010x}, {c:#010x}): got {got:#010x}, want {want:#010x}"
+                );
+            });
+        }
+    }
+
+    /// Native DXIL `Ubfe`/`Ibfe` (both dynamic and constant `(off, w)`),
+    /// constant `s_bfe_u32`/`s_bfe_i32`, and masked 24-bit `v_mul_u32_u24` /
+    /// `v_mad_u32_u24` match RDNA2 across boundary bit widths and upper-byte inputs.
+    #[test]
+    fn native_dxil_bfe_and_u24_match_rdna2() {
+        let model_bfe = |a: u32, off: u32, w: u32, signed: bool| -> u32 {
+            let off = off & 31;
+            let w = w & 31;
+            if w == 0 {
+                0
+            } else if off + w < 32 {
+                if signed {
+                    (((a << (32 - w - off)) as i32) >> (32 - w)) as u32
+                } else {
+                    (a << (32 - w - off)) >> (32 - w)
+                }
+            } else if signed {
+                ((a as i32) >> off) as u32
+            } else {
+                a >> off
+            }
+        };
+        let vals = [0x8000_0001u32, 0xFEDC_BA98, 0x7FFF_FFFF, 0x0000_0000, 0x1234_5678];
+        let params: [(u32, u32); 9] = [
+            (0, 0),
+            (4, 0),
+            (0, 31),
+            (4, 8),
+            (20, 20),
+            (31, 1),
+            (31, 31),
+            (1, 31),
+            (16, 16),
+        ];
+        // Dynamic v_bfe_u32 / v_bfe_i32
+        let mut dyn_cases = Vec::new();
+        for &a in &vals {
+            for &(off, w) in &params {
+                dyn_cases.push([a, off, w, 0]);
+                // Also pass unmasked >31 off/w to confirm `& 31` wrapping.
+                dyn_cases.push([a, off | 0xE0, w | 0xC0, 0]);
+            }
+        }
+        for (op, name, signed) in [(0x148u16, "v_bfe_u32", false), (0x149u16, "v_bfe_i32", true)] {
+            let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), vgpr(3)));
+            run_cases(&shader, &dyn_cases, |backend, [a, off, w, ..], got| {
+                let want = model_bfe(a, off, w, signed);
+                assert_eq!(got, want, "{backend} dyn {name}({a:#010x}, {off}, {w}): got {got:#010x}, want {want:#010x}");
+            });
+        }
+        // Constant inline v_bfe_u32 / v_bfe_i32 covering inline 0..=31 codes (128 + n)
+        let const_cases: Vec<[u32; 4]> = vals.iter().map(|&a| [a, 0, 0, 0]).collect();
+        for &(off, w) in &params {
+            for (op, name, signed) in [(0x148u16, "v_bfe_u32", false), (0x149u16, "v_bfe_i32", true)] {
+                let shader = build_valu_cs(&vop3(op, 0, vgpr(1), 128 + off as u16, 128 + w as u16));
+                run_cases(&shader, &const_cases, |backend, [a, ..], got| {
+                    let want = model_bfe(a, off, w, signed);
+                    assert_eq!(got, want, "{backend} const {name}({a:#010x}, {off}, {w}): got {got:#010x}, want {want:#010x}");
+                });
+            }
+        }
+        // Constant literal s_bfe_u32 / s_bfe_i32 (width bits 16..22, including 32 and 64)
+        for &(off, w) in &[(0u32, 0u32), (0, 32), (0, 64), (16, 32), (4, 8), (31, 1)] {
+            let imm = (off & 31) | ((w & 0x7F) << 16);
+            for (op, name, signed) in [(0x27u8, "s_bfe_u32", false), (0x28u8, "s_bfe_i32", true)] {
+                let body = [sop2(op, 16, 0, 0xFF), imm, vop1(0x001, 0, sgpr(16))];
+                let shader = build_valu_cs(&body);
+                run_cases(&shader, &const_cases, |backend, [a, ..], got| {
+                    let want = if (w & 0x7F) == 0 {
+                        0
+                    } else if (off & 31) == 0 && (w & 0x7F) >= 32 {
+                        a
+                    } else {
+                        model_bfe(a, off, w.min(31), signed)
+                    };
+                    // When w >= 32 and off > 0, off + w >= 32 always holds.
+                    let want = if (w & 0x7F) >= 32 && (off & 31) > 0 {
+                        if signed { ((a as i32) >> (off & 31)) as u32 } else { a >> (off & 31) }
+                    } else {
+                        want
+                    };
+                    assert_eq!(got, want, "{backend} {name}({a:#010x}, off={off}, w={w}): got {got:#010x}, want {want:#010x}");
+                });
+            }
+        }
+        // v_mul_u32_u24 & v_mad_u32_u24 with non-zero top 8 bits
+        let u24_cases = [
+            [0xFF00_0003u32, 0xAA00_0005, 0x1234_5678, 0],
+            [0x80FF_FFFF, 0x01FF_FFFF, 0xFFFF_FFFF, 0],
+            [0xFF00_0000, 0xFF12_3456, 7, 0],
+        ];
+        let mul_u24 = build_valu_cs(&[vop2(0x0B, 0, vgpr(1), 2)]);
+        run_cases(&mul_u24, &u24_cases, |backend, [a, b, ..], got| {
+            let want = (a & 0x00FF_FFFF).wrapping_mul(b & 0x00FF_FFFF);
+            assert_eq!(got, want, "{backend} v_mul_u32_u24({a:#010x}, {b:#010x})");
+        });
+        let mad_u24 = build_valu_cs(&vop3(0x143, 0, vgpr(1), vgpr(2), vgpr(3)));
+        run_cases(&mad_u24, &u24_cases, |backend, [a, b, d, ..], got| {
+            let want = (a & 0x00FF_FFFF).wrapping_mul(b & 0x00FF_FFFF).wrapping_add(d);
+            assert_eq!(got, want, "{backend} v_mad_u32_u24({a:#010x}, {b:#010x}, {d:#010x})");
+        });
+    }
 }

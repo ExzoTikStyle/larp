@@ -112,7 +112,30 @@ struct InstSet {
 }
 
 #[inline]
-fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
+fn is_commuting_int_bin_call(funcs: &[Func], consts: &[(Ty, Const)], f: u32, args: &[V]) -> bool {
+    let Some(func) = funcs.get(f as usize) else {
+        return false;
+    };
+    if func.name != "dx.op.binary.i32" || args.len() != 3 {
+        return false;
+    }
+    let V::Const(ci) = args[0] else {
+        return false;
+    };
+    let Some((_, Const::Int(op))) = consts.get(ci as usize) else {
+        return false;
+    };
+    matches!(op, 37..=40)
+}
+
+#[inline]
+fn inst_key_hash(
+    insts: &[Inst],
+    types: &[TypeDef],
+    funcs: &[Func],
+    consts: &[(Ty, Const)],
+    i: u32,
+) -> Option<u64> {
     let inst = &insts[i as usize];
     let mut h = FxHasher::default();
     match &inst.op {
@@ -155,8 +178,14 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
             h.add(5);
             h.add(u64::from(*f));
             h.add(args.len() as u64);
-            for a in args {
-                a.hash(&mut h);
+            if is_commuting_int_bin_call(funcs, consts, *f, args) && args[2] < args[1] {
+                args[0].hash(&mut h);
+                args[2].hash(&mut h);
+                args[1].hash(&mut h);
+            } else {
+                for a in args {
+                    a.hash(&mut h);
+                }
             }
         }
         Op::Gep(ty, p, idx) => {
@@ -178,7 +207,14 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
 }
 
 #[inline]
-fn inst_key_eq(insts: &[Inst], types: &[TypeDef], a_idx: u32, b_idx: u32) -> bool {
+fn inst_key_eq(
+    insts: &[Inst],
+    types: &[TypeDef],
+    funcs: &[Func],
+    consts: &[(Ty, Const)],
+    a_idx: u32,
+    b_idx: u32,
+) -> bool {
     let ia = &insts[a_idx as usize];
     let ib = &insts[b_idx as usize];
     match (&ia.op, &ib.op) {
@@ -198,7 +234,18 @@ fn inst_key_eq(insts: &[Inst], types: &[TypeDef], a_idx: u32, b_idx: u32) -> boo
         (Op::Cmp(p1, x1, y1), Op::Cmp(p2, x2, y2)) => p1 == p2 && x1 == x2 && y1 == y2,
         (Op::Select(c1, t1, f1), Op::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
         (Op::Extract(x1, n1), Op::Extract(x2, n2)) => x1 == x2 && n1 == n2,
-        (Op::Call(f1, args1), Op::Call(f2, args2)) => f1 == f2 && args1 == args2,
+        (Op::Call(f1, args1), Op::Call(f2, args2)) => {
+            if f1 != f2 || args1.len() != args2.len() {
+                return false;
+            }
+            if is_commuting_int_bin_call(funcs, consts, *f1, args1) {
+                let (a1, b1) = if args1[2] < args1[1] { (args1[2], args1[1]) } else { (args1[1], args1[2]) };
+                let (a2, b2) = if args2[2] < args2[1] { (args2[2], args2[1]) } else { (args2[1], args2[2]) };
+                args1[0] == args2[0] && a1 == a2 && b1 == b2
+            } else {
+                args1 == args2
+            }
+        }
         (Op::Gep(ty1, p1, idx1), Op::Gep(ty2, p2, idx2)) => {
             ty1 == ty2 && p1 == p2 && idx1 == idx2
         }
@@ -225,8 +272,15 @@ impl InstSet {
         self.slots = next;
     }
 
-    fn get_or_insert(&mut self, insts: &[Inst], types: &[TypeDef], i: u32) -> Lookup {
-        let Some(hash) = inst_key_hash(insts, types, i) else {
+    fn get_or_insert(
+        &mut self,
+        insts: &[Inst],
+        types: &[TypeDef],
+        funcs: &[Func],
+        consts: &[(Ty, Const)],
+        i: u32,
+    ) -> Lookup {
+        let Some(hash) = inst_key_hash(insts, types, funcs, consts, i) else {
             return Lookup::Unkeyable;
         };
         if !self.slots.is_empty() {
@@ -242,7 +296,7 @@ impl InstSet {
                     }
                     break;
                 }
-                if h == hash && inst_key_eq(insts, types, cur, i) {
+                if h == hash && inst_key_eq(insts, types, funcs, consts, cur, i) {
                     return Lookup::Hit(V::Inst(cur));
                 }
                 idx = (idx + 1) & mask;
@@ -836,6 +890,83 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) => {
+                let (is_bin, is_tert) = {
+                    let name = self.funcs[f as usize].name.as_str();
+                    (
+                        name == "dx.op.binary.i32" && args.len() == 3,
+                        name == "dx.op.tertiary.i32" && args.len() == 4,
+                    )
+                };
+                if is_bin {
+                    let (op_v, a, b) = (args[0], args[1], args[2]);
+                    let (_, op) = self.int_k(op_v)?;
+                    if !matches!(op, 37..=40) {
+                        return None;
+                    }
+                    if a == b {
+                        return Some(a);
+                    }
+                    let (ka, kb) = (
+                        self.int_k(a).map(|k| k.1 as u32),
+                        self.int_k(b).map(|k| k.1 as u32),
+                    );
+                    if let (Some(x), Some(y)) = (ka, kb) {
+                        let r = match op {
+                            37 => (x as i32).max(y as i32) as u32,
+                            38 => (x as i32).min(y as i32) as u32,
+                            39 => x.max(y),
+                            _ => x.min(y),
+                        };
+                        return Some(self.i32(r));
+                    }
+                    let (abs, dyn_v) = match (ka, kb) {
+                        (Some(k), None) => (k, b),
+                        (None, Some(k)) => (k, a),
+                        _ => return None,
+                    };
+                    let smin = i32::MIN as u32;
+                    let smax = i32::MAX as u32;
+                    match (op, abs) {
+                        (37, k) if k == smax => Some(self.i32(smax)),
+                        (37, k) if k == smin => Some(dyn_v),
+                        (38, k) if k == smin => Some(self.i32(smin)),
+                        (38, k) if k == smax => Some(dyn_v),
+                        (39, u32::MAX) => Some(self.i32(u32::MAX)),
+                        (39, 0) => Some(dyn_v),
+                        (40, 0) => Some(self.i32(0)),
+                        (40, u32::MAX) => Some(dyn_v),
+                        _ => None,
+                    }
+                } else if is_tert {
+                    let (op_v, w, off, val) = (args[0], args[1], args[2], args[3]);
+                    let (_, op) = self.int_k(op_v)?;
+                    if !matches!(op, 51 | 52) {
+                        return None;
+                    }
+                    let (kw, ko, kv) = (
+                        self.int_k(w).map(|k| (k.1 as u32) & 31),
+                        self.int_k(off).map(|k| (k.1 as u32) & 31),
+                        self.int_k(val).map(|k| k.1 as u32),
+                    );
+                    if kw == Some(0) {
+                        return Some(self.i32(0));
+                    }
+                    if let (Some(wk), Some(ok), Some(v)) = (kw, ko, kv)
+                        && wk <= 32 - ok
+                    {
+                        let r = if op == 51 {
+                            (((v << (32 - wk - ok)) as i32) >> (32 - wk)) as u32
+                        } else {
+                            (v << (32 - wk - ok)) >> (32 - wk)
+                        };
+                        return Some(self.i32(r));
+                    }
+                    None
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -1114,7 +1245,7 @@ impl Module {
                     _ => false,
                 };
                 if unchanging {
-                    match known.get_or_insert(&self.insts, &self.types, i) {
+                    match known.get_or_insert(&self.insts, &self.types, &self.funcs, &self.consts, i) {
                         Lookup::Hit(first) => {
                             repl[i as usize] = Some(first);
                             changed = true;
@@ -1128,7 +1259,8 @@ impl Module {
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
+                    && let Lookup::Hit(first) =
+                        read.get_or_insert(&self.insts, &self.types, &self.funcs, &self.consts, i)
                 {
                     repl[i as usize] = Some(first);
                     changed = true;
@@ -1548,7 +1680,7 @@ mod tests {
             } else {
                 let idx = (next() as usize % insts.len()) as u32;
                 let rk = ref_key(&insts, &types, idx);
-                match (set.get_or_insert(&insts, &types, idx), rk) {
+                match (set.get_or_insert(&insts, &types, &[], &[], idx), rk) {
                     (Lookup::Unkeyable, None) => {}
                     (Lookup::Hit(got), Some(key)) => {
                         assert_eq!(ref_map.get(&key).copied(), Some(got));
@@ -1774,11 +1906,100 @@ mod tests {
             let b1 = m1.write();
             let b2 = m2.write();
             assert_eq!(b1, b2, "non-deterministic output on seed {seed}");
-            assert!(b1.starts_with(b"BC\xC0\xDE"));
-            // Unused helper function & unused constant table must be dropped.
-            assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
-            assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
+        assert!(b1.starts_with(b"BC\xC0\xDE"));
+        // Unused helper function & unused constant table must be dropped.
+        assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
+        assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn bfe_fold_masks_width_and_offset_to_five_bits_and_commutes_binary_i32_gvn() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(f_bind_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_store_ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_store_ty);
+        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(f_bin_ty);
+        let f_bin = m.function("dx.op.binary.i32", f_bin_ty, Some(Attr::ReadNone), false);
+        let f_tert_ty = m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+        m.ptr(f_tert_ty);
+        let f_tert = m.function("dx.op.tertiary.i32", f_tert_ty, Some(Attr::ReadNone), false);
+
+        let b = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c32 = m.i32(32);
+        let c37 = m.i32(37); // IMax
+        let c51 = m.i32(51); // Ibfe
+        let c52 = m.i32(52); // Ubfe
+        let c_val = m.i32(0x1234_5678);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let c139 = m.i32(139);
+        let c140 = m.i32(140);
+        let c216 = m.i32(216);
+        let c217 = m.i32(217);
+        let i8_1 = m.i8(1);
+        let mask15 = m.i8(15);
+        let no = m.bool(false);
+        let space = m.i32(ROOT_CBV_SPACE);
+        let bind = m.aggregate(bind_ty, &[c0, c0, space, i8_1]);
+        let props = m.aggregate(props_ty, &[c11, c0]);
+        let raw_h = m.call(b, f_bind, vec![c217, bind, c0, no]);
+        let h = m.call(b, f_ann, vec![c216, raw_h, props]);
+        let undef = m.undef(i32t);
+        let r = m.call(b, f_load, vec![c139, h, c0, undef, mask15, c4]);
+        let x = m.extract(b, r, 0);
+        let y = m.extract(b, r, 1);
+        // width=32 masks to 0 in DXIL hardware -> Ubfe(32, 0, val) == 0 and Ibfe(32, 0, val) == 0
+        let ub = m.call(b, f_tert, vec![c52, c32, c0, c_val]);
+        let ib = m.call(b, f_tert, vec![c51, c32, c0, c_val]);
+        // Commutative IMax(x, y) and IMax(y, x) collapse to one call
+        let m1 = m.call(b, f_bin, vec![c37, x, y]);
+        let m2 = m.call(b, f_bin, vec![c37, y, x]);
+        let out0 = m.bin(b, Bin::Add, ub, ib);
+        let out1 = m.bin(b, Bin::Add, m1, m2);
+        m.call(b, f_store, vec![c140, h, c0, undef, out0, out1, c1, c1, mask15, c4]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let (V::Func(f_bin_id), V::Func(f_tert_id)) = (f_bin, f_tert) else {
+            panic!("expected function values");
+        };
+        let bin_calls = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if f == f_bin_id))
+            .count();
+        let tert_calls = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if f == f_tert_id))
+            .count();
+        assert_eq!(tert_calls, 0, "Ubfe(32,0,v) and Ibfe(32,0,v) should fold to 0");
+        assert_eq!(bin_calls, 1, "IMax(x, y) and IMax(y, x) should GVN via InstSet");
     }
 
     #[test]
