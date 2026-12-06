@@ -125,6 +125,20 @@ mod gpu {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// SOP2 `op sdst, ssrc0, ssrc1`.
+    const fn sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0x8000_0000
+            | (op as u32 & 0x7F) << 23
+            | (sdst as u32 & 0x7F) << 16
+            | (ssrc1 as u32) << 8
+            | ssrc0 as u32
+    }
+
+    /// SOPC `op ssrc0, ssrc1`.
+    const fn sopc(op: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0xBF00_0000 | (op as u32 & 0x7F) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
+    }
+
     /// SOP1 `s_mov_b32 sdst, src0`.
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
@@ -1491,5 +1505,130 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
+    /// `v_fmac_f16` / `v_mac_f16` apply bit 2 of `v.abs` and `v.neg` to the
+    /// implicit destination accumulator and write only the selected half.
+    #[test]
+    fn v_fmac_f16_applies_accumulator_abs_and_neg_modifiers() {
+        let v_fmac_f16 = |opsel: u8, abs: u8, neg: u8| -> [u32; 2] {
+            let w0 = (0x35u32 << 26)
+                | (0x136u32 << 16)
+                | (u32::from(opsel & 0xF) << 11)
+                | (u32::from(abs & 7) << 8);
+            let w1 = (u32::from(neg & 7) << 29) | vgpr(1) as u32 | ((vgpr(2) as u32) << 9);
+            [w0, w1]
+        };
+        let prog = |opsel, abs, neg| {
+            let mut body = vec![vop1(0x001, 0, vgpr(3))]; // v_mov_b32 v0, v3 (initial acc)
+            body.extend(v_fmac_f16(opsel, abs, neg));
+            build_valu_cs(&body)
+        };
+        // a = 2.0h (0x4000), b = 3.0h (0x4200) -> a*b = 6.0h.
+        let cases = [
+            // (opsel, abs, neg, initial v3, expected v0)
+            (0u8, 0u8, 0b100u8, 0x1234_4500u32, 0x1234_3C00u32), // 6 + (-5.0) = +1.0h; hi preserved
+            (0, 0b100, 0, 0x0000_C500, 0x0000_4980),             // 6 + |-5.0| = +11.0h
+            (0, 0b100, 0b100, 0x0000_C500, 0x0000_3C00),         // 6 + (-|-5.0|) = +1.0h
+            (0, 0b100, 0b100, 0x0000_4500, 0x0000_3C00),         // 6 + (-|+5.0|) = +1.0h
+            (0b1000, 0, 0b100, 0x4500_1234, 0x3C00_1234),        // hi half: 6 + (-5.0) = 1.0h; lo kept
+        ];
+        for (opsel, abs, neg, acc, want) in cases {
+            let shader = prog(opsel, abs, neg);
+            let input = [0x4000, 0x4200, acc, 0];
+            run_cases(&shader, &[input], |backend, _, got| {
+                assert_eq!(
+                    got, want,
+                    "{backend}: opsel={opsel:#x} abs={abs:#b} neg={neg:#b} acc={acc:#010x}: got {got:#010x}, want {want:#010x}"
+                );
+            });
+        }
+    }
+
+    /// `v_fmac_f32` / `v_mac_f32` / `v_mac_legacy_f32` apply bit 2 of `v.abs`
+    /// and `v.neg` to the implicit destination accumulator in VOP3 form.
+    #[test]
+    fn v_fmac_f32_applies_accumulator_abs_and_neg_modifiers() {
+        let v_fmac_f32 = |abs: u8, neg: u8| -> [u32; 2] {
+            let w0 = (0x35u32 << 26) | (0x12bu32 << 16) | (u32::from(abs & 7) << 8);
+            let w1 = (u32::from(neg & 7) << 29) | vgpr(1) as u32 | ((vgpr(2) as u32) << 9);
+            [w0, w1]
+        };
+        let prog = |abs, neg| {
+            let mut body = vec![vop1(0x001, 0, vgpr(3))]; // v_mov_b32 v0, v3 (initial acc)
+            body.extend(v_fmac_f32(abs, neg));
+            build_valu_cs(&body)
+        };
+        // a = 2.0f32, b = 3.0f32 -> a * b = 6.0f32.
+        let cases = [
+            // (abs, neg, initial acc, expected result)
+            (0u8, 0b100u8, 5.0f32, 1.0f32),    // 6 + (-5.0) = +1.0
+            (0b100, 0, -5.0f32, 11.0f32),     // 6 + |-5.0| = +11.0
+            (0b100, 0b100, -5.0f32, 1.0f32),  // 6 + (-|-5.0|) = +1.0
+            (0b100, 0b100, 5.0f32, 1.0f32),   // 6 + (-|+5.0|) = +1.0
+        ];
+        for (abs, neg, acc, want) in cases {
+            let shader = prog(abs, neg);
+            let input = [2.0f32.to_bits(), 3.0f32.to_bits(), acc.to_bits(), 0];
+            let want_bits = want.to_bits();
+            run_cases(&shader, &[input], |backend, _, got| {
+                assert_eq!(
+                    got, want_bits,
+                    "{backend}: abs={abs:#b} neg={neg:#b} acc={acc}: got {:#010x}, want {want_bits:#010x}",
+                    got
+                );
+            });
+        }
+    }
+
+    /// Typed `d16` accesses on a `ResourceHeap` descriptor selected via
+    /// `s_cselect_b32` (`Source::Select`) still read `SLOT_STRIDES` and preserve
+    /// exact bits for integer formats.
+    #[test]
+    fn d16_integer_view_through_select_keeps_its_bits() {
+        use super::super::{VIEW_INTEGER, VIEW_SIGNED};
+        let program = |access: [u32; 2], out: [u32; 2]| {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(s_load_dwordx4(16, 6));
+            // s_cmp_lg_u32 s3, 0 -> SCC = 1 when slot != 0; select s[12:15] over s[16:19].
+            body.push(sopc(0x07, 3, 0x80));
+            for k in 0..4u8 {
+                body.push(sop2(0x0A, 20 + k, 12 + k, 16 + k));
+            }
+            body.extend(access);
+            body.extend(out);
+            build_cs(&body, true)
+        };
+        let store = mubuf(0x87, 1, 5, 20, true, 0);
+        let stores = [mubuf(0x0C, 0, 0, 8, false, 64), mubuf(0x0C, 0, 0, 8, false, 68)];
+        let load = mubuf(0x83, 6, 5, 20, true, 0);
+        let loads = [6, 7].map(|r| [vop1(0x001, 0, vgpr(r)), vop1(0x001, 0, vgpr(r))]);
+        let views = [
+            (DXGI_FORMAT_R16G16B16A16_UINT, 8 | VIEW_INTEGER, [0xBEEF_1234u32, 0x8001_7FFF]),
+            (DXGI_FORMAT_R16G16B16A16_SINT, 8 | VIEW_INTEGER | VIEW_SIGNED, [0xBEEF_1234, 0x8001_7FFF]),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, [0x4000_3C00, 0x3555_C200]),
+        ];
+        let mut wrong = Vec::new();
+        for (format, stride, data) in views {
+            for k in 0..2 {
+                for (what, slot, access, out, read) in [
+                    ("stored", 1u32, store, stores[k], None),
+                    ("loaded", 2, load, loads[k], Some(data)),
+                ] {
+                    let typed = Typed { slot, format, stride, read };
+                    let case = [data[0], data[1], 0, 32 * slot];
+                    run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
+                        let want = data[k];
+                        if got != want {
+                            wrong.push(format!(
+                                "{backend}: {format:?} ({stride:#x}), dword {k} {what}: {got:#010x}, want {want:#010x}"
+                            ));
+                        }
+                    });
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
