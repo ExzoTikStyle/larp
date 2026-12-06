@@ -25,11 +25,11 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -44,35 +44,179 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
-/// The factory interface the title asks for.
-const FACTORY: Guid = Guid::new(
+const IID_IUNKNOWN: Guid = Guid::new(
+    0x0000_0000,
+    0x0000,
+    0x0000,
+    [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
+/// `IDStorageFactoryX` (`dstorage_xs.h`).
+const IID_IDSTORAGE_FACTORY_X: Guid = Guid::new(
+    0xfb3b_54ac,
+    0xbf82,
+    0x463a,
+    [0xb7, 0x77, 0x73, 0x19, 0x58, 0x37, 0x86, 0x4d],
+);
+/// `IDStorageFactoryX1` (`dstorage_xs.h`).
+const IID_IDSTORAGE_FACTORY_X1: Guid = Guid::new(
+    0xc74c_2a5b,
+    0x1e43,
+    0x46a5,
+    [0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18],
+);
+/// `IDStorageFactoryX2` (`dstorage_xs.h`).
+const IID_IDSTORAGE_FACTORY_X2: Guid = Guid::new(
     0x6295_9d11,
     0xd45f,
     0x4884,
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
+/// `IDStorageFileX` (`dstorage_xs.h`).
+const IID_IDSTORAGE_FILE_X: Guid = Guid::new(
+    0x4370_4f9f,
+    0x27c6,
+    0x4a9f,
+    [0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4],
+);
+/// `IDStorageStatusArrayX` (`dstorage_xs.h`).
+const IID_IDSTORAGE_STATUS_ARRAY_X: Guid = Guid::new(
+    0xcd66_d752,
+    0x2786,
+    0x44f7,
+    [0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b],
+);
+/// `IDStorageQueueX` (`dstorage_xs.h`).
+const IID_IDSTORAGE_QUEUE_X: Guid = Guid::new(
+    0xa3f6_649a,
+    0x8c2c,
+    0x4b3a,
+    [0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc],
+);
+/// `IDStorageQueueX1` (`dstorage_xs.h`).
+const IID_IDSTORAGE_QUEUE_X1: Guid = Guid::new(
+    0x3c02_cb0c,
+    0xc050,
+    0x4195,
+    [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5],
+);
+/// `IDStorageQueueX2` (`dstorage_xs.h`).
+const IID_IDSTORAGE_QUEUE_X2: Guid = Guid::new(
+    0x3af5_c948,
+    0x6297,
+    0x426c,
+    [0xbf, 0xfc, 0x8f, 0x18, 0x95, 0x9f, 0xb8, 0x7b],
+);
+
+const FACTORY_IIDS: [Guid; 3] = [
+    IID_IDSTORAGE_FACTORY_X,
+    IID_IDSTORAGE_FACTORY_X1,
+    IID_IDSTORAGE_FACTORY_X2,
+];
+const FILE_IIDS: [Guid; 1] = [IID_IDSTORAGE_FILE_X];
+const STATUS_IIDS: [Guid; 1] = [IID_IDSTORAGE_STATUS_ARRAY_X];
+const QUEUE_IIDS: [Guid; 3] = [
+    IID_IDSTORAGE_QUEUE_X,
+    IID_IDSTORAGE_QUEUE_X1,
+    IID_IDSTORAGE_QUEUE_X2,
+];
+
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// `dstorageerr.h` codes.
+const E_DSTORAGE_FILE_NOT_OPEN: HRESULT = 0x8924_000B_u32 as i32;
+const E_DSTORAGE_RESERVED_FIELDS: HRESULT = 0x8924_000C_u32 as i32;
+const E_DSTORAGE_INVALID_BCPACK_MODE: HRESULT = 0x8924_000D_u32 as i32;
+const E_DSTORAGE_INVALID_SWIZZLE_MODE: HRESULT = 0x8924_000E_u32 as i32;
+const E_DSTORAGE_INVALID_QUEUE_PRIORITY: HRESULT = 0x8924_0013_u32 as i32;
+const E_DSTORAGE_INDEX_BOUND: HRESULT = 0x8924_0015_u32 as i32;
+const E_DSTORAGE_INVALID_SOURCE_TYPE: HRESULT = 0x8924_001B_u32 as i32;
+
+// `dstorage_xs.h` constants and enum values.
+const DSTORAGE_PRIORITY_LOW: i8 = -1;
+const DSTORAGE_PRIORITY_REALTIME: i8 = 2;
+const DSTORAGE_PRIORITY_COUNT: usize = 4;
+
+const DSTORAGE_REQUEST_SOURCE_MEMORY: u64 = 1;
+
+const DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED: u64 = 1;
+const DSTORAGE_QUEUE_OPTION_RESERVED: u64 = !DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED;
+
+const DSTORAGE_BCPACK_MODE_MAX: u8 = 7;
+const DSTORAGE_SWIZZLE_MODE_MAX: u64 = 5;
+const DSTORAGE_REQUEST_MAX_NAME: usize = 64;
+const MAX_PATH_WCHARS: usize = 260;
+
+const DSTORAGE_COMMAND_TYPE_NONE: i32 = -1;
+const DSTORAGE_COMMAND_TYPE_REQUEST: i32 = 0;
 
 type Out = *mut *mut c_void;
 
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
-pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
-    // SAFETY: the title passes a GUID (null tolerated).
-    match unsafe { iid.as_ref() } {
-        Some(&iid) if iid == FACTORY => {
-            put(out, std::ptr::from_ref(&FACTORY_OBJECT).cast_mut().cast())
-        }
-        iid => {
-            tracing::warn!(iid = ?iid.map(Guid::to_string), "DStorageGetFactory: unknown interface");
-            E_NOINTERFACE
-        }
+fn matches_iid(iid: *const Guid, supported: &[Guid]) -> bool {
+    // SAFETY: the title passes an interface ID (null tolerated).
+    unsafe { iid.as_ref() }.is_some_and(|id| *id == IID_IUNKNOWN || supported.contains(id))
+}
+
+fn check_out_iid(iid: *const Guid, out: Out, supported: &[Guid], site: &str) -> Result<(), HRESULT> {
+    if out.is_null() {
+        return Err(E_INVALIDARG);
     }
+    if !matches_iid(iid, supported) {
+        tracing::warn!(iid = iid_text(iid), "{site}: unknown interface");
+        // SAFETY: checked non-null.
+        unsafe { out.write(std::ptr::null_mut()) };
+        return Err(E_NOINTERFACE);
+    }
+    Ok(())
+}
+
+fn query_static(this: *mut c_void, iid: *const Guid, out: Out, supported: &[Guid]) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if matches_iid(iid, supported) {
+        // SAFETY: checked non-null.
+        unsafe { out.write(this) };
+        S_OK
+    } else {
+        // SAFETY: checked non-null.
+        unsafe { out.write(std::ptr::null_mut()) };
+        E_NOINTERFACE
+    }
+}
+
+fn query_instance<T>(
+    this: *mut Instance<T>,
+    iid: *const Guid,
+    out: Out,
+    supported: &[Guid],
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if matches_iid(iid, supported) {
+        add_ref_instance(this);
+        // SAFETY: checked non-null.
+        unsafe { out.write(this.cast()) };
+        S_OK
+    } else {
+        // SAFETY: checked non-null.
+        unsafe { out.write(std::ptr::null_mut()) };
+        E_NOINTERFACE
+    }
+}
+
+pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+    if let Err(hr) = check_out_iid(iid, out, &FACTORY_IIDS, "DStorageGetFactory") {
+        return hr;
+    }
+    put(out, std::ptr::from_ref(&FACTORY_OBJECT).cast_mut().cast())
 }
 
 /// One of our objects with state: the runtime's object header (method
@@ -126,6 +270,10 @@ fn from_win32(error: &std::io::Error) -> HRESULT {
 
 type Factory = *const Object;
 
+extern "system" fn factory_query_interface(this: *mut c_void, iid: *const Guid, out: Out) -> HRESULT {
+    query_static(this, iid, out, &FACTORY_IIDS)
+}
+
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
     const GENERIC_READ: u32 = 0x8000_0000;
@@ -133,6 +281,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const OPEN_EXISTING: u32 = 3;
     if path.is_null() {
         return E_INVALIDARG;
+    }
+    if let Err(hr) = check_out_iid(iid, out, &FILE_IIDS, "dstorage: OpenFile") {
+        return hr;
     }
     // Goes through `files`, so paths on our virtual drives work too.
     let handle = super::files::CreateFileW(
@@ -158,7 +309,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            file: RwLock::new(Some(file)),
+            id,
+        },
+    );
     put(out, file)
 }
 
@@ -170,6 +327,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if let Err(hr) = check_out_iid(iid, out, &STATUS_IIDS, "dstorage: CreateStatusArray") {
+        return hr;
+    }
     tracing::debug!(
         capacity,
         name = text(name),
@@ -184,15 +344,143 @@ extern "system" fn create_status_array(
     put(out, array)
 }
 
-/// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field the title sets to 1.
+/// `DSTORAGE_QUEUE_DESC`: original `IDStorageFactoryX::CreateQueue` descriptor (0x18 bytes).
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct QueueDesc {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    unknown: u64,
+}
+
+/// `DSTORAGE_QUEUE_DESC1`: `IDStorageFactoryX2::CreateQueue1` descriptor (0x20 bytes),
+/// extending `DSTORAGE_QUEUE_DESC` with `DSTORAGE_QUEUE_OPTIONS` (bit 0: `AutoSubmitDisabled`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QueueDesc1 {
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    name: *const c_char,
+    options: u64,
+}
+
+/// `DSTORAGE_QUEUE_INFO` (0x20 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QueueInfo {
+    desc: QueueDesc,
+    empty_slot_count: u16,
+    request_count_until_auto_submit: u16,
+}
+
+/// `DSTORAGE_QUEUE_INFO1` (0x28 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QueueInfo1 {
+    desc: QueueDesc1,
+    empty_slot_count: u16,
+    request_count_until_auto_submit: u16,
+}
+
+/// `DSTORAGE_PRIORITY_STATS` (0x30 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PriorityStats {
+    current_queue_count: u32,
+    max_queue_count: u32,
+    cumulative_queue_count: u32,
+    total_status_count: u32,
+    total_fence_count: u32,
+    pending_request_count: u32,
+    total_request_count: u32,
+    total_request_source_byte_count: u64,
+    total_request_destination_byte_count: u64,
+}
+
+/// `DSTORAGE_STATS` (0x100 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Stats {
+    low_priority_stats: PriorityStats,
+    normal_priority_stats: PriorityStats,
+    high_priority_stats: PriorityStats,
+    realtime_priority_stats: PriorityStats,
+    current_open_virtual_disk_count: u8,
+    max_open_virtual_disk_count: u8,
+    cumulative_open_virtual_disk_count: u32,
+    pending_storage_request_count: u32,
+    total_storage_request_count: u32,
+    storage_retries: u32,
+    storage_errors: u32,
+    pending_decompression_request_count: u32,
+    total_decompression_request_count: u32,
+    decompression_errors: u32,
+    staging_buffer_stall_count: u32,
+    current_open_file_count: u32,
+    max_open_file_count: u32,
+    cumulative_open_file_count: u32,
+    current_title_memory_usage_bytes: u32,
+    max_title_memory_usage_bytes: u32,
+    error_count: u32,
+}
+
+fn create_queue_with_desc(desc: QueueDesc1, iid: *const Guid, out: Out) -> HRESULT {
+    if let Err(hr) = check_out_iid(iid, out, &QUEUE_IIDS, "dstorage: CreateQueue") {
+        return hr;
+    }
+    if desc.source_type > DSTORAGE_REQUEST_SOURCE_MEMORY {
+        return E_DSTORAGE_INVALID_SOURCE_TYPE;
+    }
+    if !(DSTORAGE_PRIORITY_LOW..=DSTORAGE_PRIORITY_REALTIME).contains(&desc.priority) {
+        return E_DSTORAGE_INVALID_QUEUE_PRIORITY;
+    }
+    if desc.options & DSTORAGE_QUEUE_OPTION_RESERVED != 0 {
+        return E_DSTORAGE_RESERVED_FIELDS;
+    }
+    let name_str = text(desc.name);
+    let owned_name = if desc.name.is_null() {
+        None
+    } else {
+        // SAFETY: checked non-null; NUL-terminated string from the title.
+        Some(unsafe { CStr::from_ptr(desc.name) }.to_owned())
+    };
+    tracing::debug!(
+        source = desc.source_type,
+        capacity = desc.capacity,
+        priority = desc.priority,
+        name = name_str,
+        options = desc.options,
+        iid = iid_text(iid),
+        "dstorage: queue"
+    );
+    let Some(scheduler) = scheduler() else {
+        return E_OUTOFMEMORY;
+    };
+    let error = Arc::new(Mutex::new(ErrorState::default()));
+    let mut lanes = scheduler.lock();
+    let id = lanes.next_id;
+    lanes.next_id += 1;
+    let lane = Lane::new(desc.priority, desc.capacity, Arc::clone(&error));
+    lanes.lanes.insert(id, lane);
+    drop(lanes);
+    put(
+        out,
+        Instance::create(
+            Object::new("dstorage queue", &QUEUE_VTABLE),
+            Queue {
+                id,
+                source_type: desc.source_type,
+                capacity: desc.capacity,
+                priority: desc.priority,
+                options: desc.options,
+                name: owned_name,
+                error_event: AtomicUsize::new(0),
+                error,
+            },
+        ),
+    )
 }
 
 extern "system" fn create_queue(
@@ -205,29 +493,47 @@ extern "system" fn create_queue(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let name = text(desc.name);
-    tracing::debug!(
-        source = desc.source_type,
-        capacity = desc.capacity,
-        priority = desc.priority,
-        name,
-        unknown = desc.unknown,
-        iid = iid_text(iid),
-        "dstorage: queue"
-    );
-    let Some(scheduler) = scheduler() else {
-        return E_OUTOFMEMORY;
-    };
-    let mut lanes = scheduler.lock();
-    let id = lanes.next_id;
-    lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
-    lanes.lanes.insert(id, lane);
-    drop(lanes);
-    put(
+    create_queue_with_desc(
+        QueueDesc1 {
+            source_type: desc.source_type,
+            capacity: desc.capacity,
+            priority: desc.priority,
+            name: desc.name,
+            options: 0,
+        },
+        iid,
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
     )
+}
+
+extern "system" fn create_queue1(
+    _: Factory,
+    desc: *const QueueDesc1,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: the title passes its description (null tolerated).
+    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    create_queue_with_desc(desc, iid, out)
+}
+
+extern "system" fn set_cpu_affinity(_: Factory, affinity: u64) -> HRESULT {
+    tracing::debug!(affinity = format_args!("{affinity:#x}"), "dstorage: CPU affinity");
+    S_OK
+}
+
+extern "system" fn set_debug_flags(_: Factory, flags: u32) {
+    tracing::debug!(flags = format_args!("{flags:#x}"), "dstorage: debug flags");
+}
+
+extern "system" fn get_stats(_: Factory, stats: *mut Stats) {
+    if stats.is_null() {
+        return;
+    }
+    // SAFETY: caller provides room for `DSTORAGE_STATS`.
+    unsafe { stats.write(Stats::default()) };
 }
 
 fn staging_override() -> Option<u64> {
@@ -262,17 +568,17 @@ fn text(name: *const c_char) -> String {
 }
 
 static FACTORY_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    missing::<3> as *const (),            // 0x18 (2020: queue creation)
+    factory_query_interface as *const (), // 0x00
+    add_ref as *const (),                 // 0x08
+    add_ref as *const (),                 // 0x10
+    create_queue as *const (),            // 0x18 (IDStorageFactoryX::CreateQueue)
     open_file as *const (),               // 0x20
     create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
+    set_cpu_affinity as *const (),        // 0x30
+    set_debug_flags as *const (),         // 0x38
     set_staging_buffer_size as *const (), // 0x40
-    missing::<9> as *const (),
-    create_queue as *const (), // 0x50
+    get_stats as *const (),               // 0x48 (IDStorageFactoryX1::GetStats)
+    create_queue1 as *const (),           // 0x50 (IDStorageFactoryX2::CreateQueue1)
     missing::<11> as *const (),
     missing::<12> as *const (),
     missing::<13> as *const (),
@@ -283,18 +589,63 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
-    file: std::fs::File,
+    file: RwLock<Option<std::fs::File>>,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
 }
 
+type FileRef = *mut Instance<File>;
+
+extern "system" fn file_query_interface(this: FileRef, iid: *const Guid, out: Out) -> HRESULT {
+    query_instance(this, iid, out, &FILE_IIDS)
+}
+
+extern "system" fn file_close(this: FileRef) {
+    // SAFETY: a file object we created and the title still holds.
+    let file = unsafe { &*this };
+    file.state
+        .file
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+}
+
+extern "system" fn file_get_handle(this: FileRef) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a file object we created and the title still holds.
+    let guard = unsafe { &*this }
+        .state
+        .file
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(file) = guard.as_ref() else {
+        return INVALID_HANDLE_VALUE;
+    };
+    let mut dup = INVALID_HANDLE_VALUE;
+    // SAFETY: duplicates our live handle for the caller, who closes it with CloseHandle.
+    let ok = unsafe {
+        let proc = GetCurrentProcess();
+        DuplicateHandle(
+            proc,
+            file.as_raw_handle(),
+            proc,
+            &mut dup,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok != 0 { dup } else { INVALID_HANDLE_VALUE }
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
+    file_query_interface as *const (),  // 0x00
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
+    file_close as *const (),            // 0x18 (IDStorageFileX::Close)
+    file_get_handle as *const (),       // 0x20 (IDStorageFileX::GetHandle)
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),
@@ -308,6 +659,10 @@ struct StatusArray {
 
 type Array = *mut Instance<StatusArray>;
 
+extern "system" fn status_query_interface(this: Array, iid: *const Guid, out: Out) -> HRESULT {
+    query_instance(this, iid, out, &STATUS_IIDS)
+}
+
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
@@ -315,7 +670,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     let entries = &unsafe { &*this }.state.entries;
     entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_DSTORAGE_INDEX_BOUND, |e| e.load(Ordering::Acquire))
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -325,7 +680,7 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
-    missing::<0> as *const (),
+    status_query_interface as *const (), // 0x00
     add_ref_instance::<StatusArray> as *const (),
     release::<StatusArray> as *const (),
     is_complete as *const (),   // 0x18
@@ -334,18 +689,158 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// A queue object: its lane in the scheduler and metadata for `Query`/`Query1`.
 struct Queue {
     id: u64,
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    options: u64,
+    name: Option<CString>,
+    error_event: AtomicUsize,
+    error: Arc<Mutex<ErrorState>>,
 }
 
 impl Drop for Queue {
     fn drop(&mut self) {
         close_lane(self.id);
+        let handle = self.error_event.swap(0, Ordering::AcqRel);
+        if handle != 0 {
+            // SAFETY: event handle created lazily by `get_error_event`.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as *mut c_void) };
+        }
     }
 }
 
 type QueueRef = *const Instance<Queue>;
+
+/// `DSTORAGE_ERROR_RECORD::FirstFailure::Request` (0x280 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ErrorRequest {
+    options: u64,
+    destination: *mut c_void,
+    destination_size: u32,
+    filename: [u16; MAX_PATH_WCHARS],
+    file_offset: u64,
+    source: *mut c_void,
+    source_size: u32,
+    cancellation_tag: u64,
+    name: [u8; DSTORAGE_REQUEST_MAX_NAME],
+}
+
+/// `DSTORAGE_ERROR_RECORD::FirstFailure::Status` (0x10 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ErrorStatus {
+    status_array: *mut c_void,
+    index: u32,
+}
+
+/// `DSTORAGE_ERROR_RECORD::FirstFailure::Signal` (0x10 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ErrorSignal {
+    fence: *mut c_void,
+    value: u64,
+}
+
+/// `DSTORAGE_ERROR_RECORD::FirstFailure::Event` (0x08 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ErrorEvent {
+    handle: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union ErrorUnion {
+    request: ErrorRequest,
+    status: ErrorStatus,
+    signal: ErrorSignal,
+    event: ErrorEvent,
+}
+
+/// `DSTORAGE_ERROR_RECORD::FirstFailure` (0x288 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ErrorFailure {
+    hresult: HRESULT,
+    command_type: i32,
+    details: ErrorUnion,
+}
+
+/// `DSTORAGE_ERROR_RECORD` (0x290 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ErrorRecord {
+    failure_count: u32,
+    first_failure: ErrorFailure,
+}
+
+impl Default for ErrorRecord {
+    fn default() -> Self {
+        // SAFETY: all fields are plain scalars, pointers, or byte/u16 arrays;
+        // zeroed union is valid, then `command_type` is set to `NONE`.
+        let mut record: Self = unsafe { std::mem::zeroed() };
+        record.first_failure.command_type = DSTORAGE_COMMAND_TYPE_NONE;
+        record
+    }
+}
+
+#[derive(Default)]
+struct ErrorState {
+    record: ErrorRecord,
+    event: usize,
+}
+
+// SAFETY: `ErrorRecord` contains raw pointers copied for title diagnostics only
+// (never dereferenced asynchronously from `ErrorState`).
+unsafe impl Send for ErrorState {}
+
+impl ErrorState {
+    fn record_request_failure(&mut self, hr: HRESULT, request: &Request) {
+        self.record.failure_count = self.record.failure_count.saturating_add(1);
+        if self.record.failure_count == 1 {
+            let mut name = [0u8; DSTORAGE_REQUEST_MAX_NAME];
+            if !request.name.is_null() {
+                // SAFETY: caller provides NUL-terminated ASCII/UTF-8 debug name.
+                let bytes = unsafe { CStr::from_ptr(request.name) }.to_bytes();
+                let copy = bytes.len().min(DSTORAGE_REQUEST_MAX_NAME - 1);
+                name[..copy].copy_from_slice(&bytes[..copy]);
+            }
+            self.record.first_failure = ErrorFailure {
+                hresult: hr,
+                command_type: DSTORAGE_COMMAND_TYPE_REQUEST,
+                details: ErrorUnion {
+                    request: ErrorRequest {
+                        options: request.options,
+                        destination: request.destination,
+                        destination_size: request.destination_size,
+                        filename: [0; MAX_PATH_WCHARS],
+                        file_offset: if request.options & MEMORY_SOURCE == 0 {
+                            request.offset
+                        } else {
+                            0
+                        },
+                        source: if request.options & MEMORY_SOURCE != 0 {
+                            request.source.cast_mut()
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        source_size: request.source_size,
+                        cancellation_tag: request.tag,
+                        name,
+                    },
+                },
+            };
+        }
+        if self.event != 0 {
+            // SAFETY: Win32 event handle created by `get_error_event`.
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(self.event as *mut c_void) };
+        }
+    }
+}
 
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
@@ -358,7 +853,7 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const COST: [u64; DSTORAGE_PRIORITY_COUNT] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -388,9 +883,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; DSTORAGE_PRIORITY_COUNT],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; DSTORAGE_PRIORITY_COUNT],
 }
 
 /// A queue's requests in the scheduler.
@@ -402,14 +897,15 @@ struct Lane {
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started (with when they
-    /// were submitted, and their destination: [`Command::Read`]), status
-    /// entries not written, reads running, and failures not yet reported.
+    /// were submitted, and their destination: [`Command::Read`]), completion
+    /// barriers not flushed, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
-    statuses: VecDeque<(u64, Status)>,
+    statuses: VecDeque<(u64, Completion)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, Option<(usize, usize)>>,
     failures: BTreeMap<u64, HRESULT>,
+    error: Arc<Mutex<ErrorState>>,
     closed: bool,
 }
 
@@ -493,9 +989,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
-                    clock: [0; 3],
+                    clock: [0; DSTORAGE_PRIORITY_COUNT],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; DSTORAGE_PRIORITY_COUNT],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -621,7 +1117,7 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let key = |l: &Lane, seq: u64| (clock[l.class], std::cmp::Reverse(l.class), l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -706,6 +1202,12 @@ impl Lanes {
                 lane.failures.insert(job.seq, hr);
             }
             lane.flush();
+            if let Err(hr) = result {
+                lane.error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_request_failure(hr, &job.request);
+            }
         }
     }
 
@@ -738,8 +1240,10 @@ impl Lanes {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
                     status.submitted = now;
-                    lane.statuses.push_back((seq, status));
+                    lane.statuses.push_back((seq, Completion::Status(status)));
                 }
+                Command::Signal(signal) => lane.statuses.push_back((seq, Completion::Signal(signal))),
+                Command::Event(event) => lane.statuses.push_back((seq, Completion::Event(event))),
             }
         }
         lane.flush();
@@ -748,9 +1252,11 @@ impl Lanes {
 }
 
 impl Lane {
-    fn new(priority: i8, capacity: u16) -> Lane {
+    fn new(priority: i8, capacity: u16, error: Arc<Mutex<ErrorState>>) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority
+                .clamp(DSTORAGE_PRIORITY_LOW, DSTORAGE_PRIORITY_REALTIME)
+                .wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -758,33 +1264,40 @@ impl Lane {
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
+            error,
             closed: false,
         }
     }
 
-    /// Requests and status entries held, submitted or not.
+    /// Requests and status/signal/event entries held, submitted or not.
     fn entries(&self) -> usize {
         self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
+    /// Flushes completion barriers whose earlier reads have all finished.
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
+            let Some((_, completion)) = self.statuses.pop_front() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
+            match completion {
+                Completion::Status(status) => {
+                    let later = self.failures.split_off(&seq);
+                    let first = std::mem::replace(&mut self.failures, later)
+                        .into_values()
+                        .next();
+                    status
+                        .entry()
+                        .store(first.unwrap_or(S_OK), Ordering::Release);
+                    stats::status_written(status.submitted);
+                }
+                Completion::Signal(signal) => signal.fire(),
+                Completion::Event(event) => event.fire(),
+            }
         }
     }
 }
@@ -826,7 +1339,7 @@ fn close_lane(id: u64) {
     scheduler.finished.notify_all();
 }
 
-/// A read request as the title builds it, 0x48 bytes.
+/// A read request as the title builds it, 0x48 bytes (`DSTORAGE_REQUEST`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Request {
@@ -834,8 +1347,8 @@ struct Request {
     /// An address, or with `PAGE_DESTINATION` an array of 64 KiB page
     /// numbers (such a request fails, [`execute`]).
     destination: *mut c_void,
-    /// With `PAGE_DESTINATION`, the low 16 bits are where in the first page
-    /// the destination starts.
+    /// With `PAGE_DESTINATION`, the low 16 bits are `UINT16 DestinationPageOffset`
+    /// (followed by 6 bytes of struct padding in `DSTORAGE_REQUEST`).
     _page_offset: u64,
     destination_size: u32,
     /// Our file object, or with `MEMORY_SOURCE` an address.
@@ -868,19 +1381,21 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     scheduler.lock().destinations.meets(at, len)
 }
 
-// Request options.
-/// Inflate zlib (RFC 1950) data.
+// Request options (`DSTORAGE_REQUEST_OPTIONS` bitfields).
+/// Bit 0: Inflate zlib (RFC 1950) data.
 const ZLIB: u64 = 1;
-/// Bits 1-4: decode BCPack data of this BC format number (0: none).
+/// Bits 1-4: decode BCPack data (`DSTORAGE_BCPACK_MODE`, 0..=7).
 const BCPACK: u64 = 0xf << 1;
-/// The destination is physical pages: the title's streaming pager's pool
-/// named its pages so, and it does not run (`larp_gpu::pager`), so every
-/// read names its destination by address. A request with it fails, said
-/// once ([`execute`]).
+/// Bits 5-20: hardware texture swizzle mode (`DSTORAGE_SWIZZLE_MODE`, 0..5).
+const SWIZZLE_MASK: u64 = 0xffff << 5;
+/// Bit 21: `DestinationIsPhysicalPages`.
 const PAGE_DESTINATION: u64 = 1 << 21;
+/// Bit 22: `SourceType` (`0` = file, `1` = memory).
 const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// The title's packages need neither, so requests with them fail.
+/// Bit 23: `SourceIsPhysicalPages`.
+const PAGE_SOURCE: u64 = 1 << 23;
+/// Bits 24-63: `Reserved` (must be 0).
+const RESERVED_OPTIONS: u64 = !((1u64 << 24) - 1);
 
 enum Command {
     /// A read, with where its address destination lies, asked at its
@@ -891,8 +1406,15 @@ enum Command {
     /// unrun (a queue closed).
     Read(Request, Option<Destination>),
     Status(Status),
+    Signal(FenceSignal),
+    Event(EventSignal),
 }
 
+enum Completion {
+    Status(Status),
+    Signal(FenceSignal),
+    Event(EventSignal),
+}
 
 /// A status entry to write, holding a reference on its array.
 struct Status {
@@ -913,6 +1435,74 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+}
+
+/// A fence signal to emit when prior reads finish, holding an `AddRef` on `ID3D12Fence`.
+struct FenceSignal {
+    fence: usize,
+    value: u64,
+}
+
+impl FenceSignal {
+    unsafe fn com_slot(fence: *const c_void, slot: usize) -> *const () {
+        // SAFETY: COM object vtable pointer followed by slot entries.
+        unsafe { *(*fence.cast::<*const *const ()>()).add(slot) }
+    }
+
+    fn new(fence: *const c_void, value: u64) -> Self {
+        // SAFETY: `IUnknown::AddRef` is slot 1 on `ID3D12Fence`.
+        unsafe {
+            let add_ref_fn: extern "system" fn(*const c_void) -> u32 =
+                std::mem::transmute(Self::com_slot(fence, 1));
+            add_ref_fn(fence);
+        }
+        Self {
+            fence: fence as usize,
+            value,
+        }
+    }
+
+    fn fire(&self) {
+        let fence = self.fence as *const c_void;
+        // SAFETY: `ID3D12Fence::Signal` is slot 10 (`0x50`) on `ID3D12Fence`.
+        unsafe {
+            let signal_fn: extern "system" fn(*const c_void, u64) -> HRESULT =
+                std::mem::transmute(Self::com_slot(fence, 10));
+            let _ = signal_fn(fence, self.value);
+        }
+    }
+}
+
+impl Drop for FenceSignal {
+    fn drop(&mut self) {
+        let fence = self.fence as *const c_void;
+        // SAFETY: `IUnknown::Release` is slot 2 on `ID3D12Fence`.
+        unsafe {
+            let release_fn: extern "system" fn(*const c_void) -> u32 =
+                std::mem::transmute(Self::com_slot(fence, 2));
+            release_fn(fence);
+        }
+    }
+}
+
+/// An OS event handle to signal when prior reads finish.
+struct EventSignal {
+    handle: usize,
+}
+
+impl EventSignal {
+    fn fire(&self) {
+        // SAFETY: Win32 event handle supplied by `EnqueueSetEvent`.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.handle as *mut c_void) };
+    }
+}
+
+extern "system" fn queue_query_interface(
+    this: *mut Instance<Queue>,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    query_instance(this, iid, out, &QUEUE_IIDS)
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -945,6 +1535,163 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
             submitted: Stamp::now(),
         }),
     );
+}
+
+extern "system" fn enqueue_signal(this: QueueRef, fence: *const c_void, value: u64) {
+    if fence.is_null() {
+        return;
+    }
+    queue(this, Command::Signal(FenceSignal::new(fence, value)));
+}
+
+extern "system" fn enqueue_set_event(this: QueueRef, handle: *mut c_void) {
+    if handle.is_null() || handle as isize == -1 {
+        return;
+    }
+    queue(
+        this,
+        Command::Event(EventSignal {
+            handle: handle as usize,
+        }),
+    );
+}
+
+extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u64) {
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut lanes = scheduler.lock();
+    let Lanes {
+        lanes: queues,
+        destinations,
+        ..
+    } = &mut *lanes;
+    let Some(lane) = queues.get_mut(&id) else {
+        return;
+    };
+    lane.unsubmitted.retain(|command| {
+        if let Command::Read(r, _) = command
+            && (r.tag & mask) == value
+        {
+            destinations.remove(r.address_destination());
+            return false;
+        }
+        true
+    });
+    lane.reads.retain(|(_, r, _, _)| {
+        if (r.tag & mask) == value {
+            destinations.remove(r.address_destination());
+            return false;
+        }
+        true
+    });
+}
+
+extern "system" fn get_error_event(this: QueueRef) -> *mut c_void {
+    // SAFETY: a queue we created and the title still holds.
+    let queue = &unsafe { &*this }.state;
+    let existing = queue.error_event.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing as *mut c_void;
+    }
+    let mut error = queue.error.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = queue.error_event.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing as *mut c_void;
+    }
+    let initial = i32::from(error.record.failure_count > 0);
+    // SAFETY: creates an unnamed manual-reset event for `GetErrorEvent`.
+    let handle = unsafe {
+        windows_sys::Win32::System::Threading::CreateEventW(
+            std::ptr::null(),
+            1,
+            initial,
+            std::ptr::null(),
+        )
+    };
+    if !handle.is_null() {
+        error.event = handle as usize;
+        queue.error_event.store(handle as usize, Ordering::Release);
+    }
+    handle
+}
+
+extern "system" fn retrieve_error_record(this: QueueRef, record: *mut ErrorRecord) {
+    if record.is_null() {
+        return;
+    }
+    // SAFETY: a queue we created and the title still holds.
+    let queue = &unsafe { &*this }.state;
+    let mut error = queue.error.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::mem::take(&mut error.record);
+    if error.event != 0 {
+        // SAFETY: Win32 event handle created by `get_error_event`.
+        unsafe { windows_sys::Win32::System::Threading::ResetEvent(error.event as *mut c_void) };
+    }
+    drop(error);
+    // SAFETY: caller provides room for `DSTORAGE_ERROR_RECORD`.
+    unsafe { record.write(out) };
+}
+
+fn queue_info1(this: QueueRef) -> QueueInfo1 {
+    // SAFETY: a queue we created and the title still holds.
+    let queue = &unsafe { &*this }.state;
+    let (entries, unsubmitted) = scheduler()
+        .and_then(|s| s.lock().lanes.get(&queue.id).map(|l| (l.entries(), l.unsubmitted.len())))
+        .unwrap_or((0, 0));
+    let empty_slot_count = queue
+        .capacity
+        .max(2)
+        .saturating_sub(1)
+        .saturating_sub(entries.min(usize::from(u16::MAX)) as u16);
+    let request_count_until_auto_submit =
+        if queue.options & DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED != 0 {
+            0
+        } else {
+            (queue.capacity / 2).saturating_sub(unsubmitted.min(usize::from(u16::MAX)) as u16)
+        };
+    QueueInfo1 {
+        desc: QueueDesc1 {
+            source_type: queue.source_type,
+            capacity: queue.capacity,
+            priority: queue.priority,
+            name: queue.name.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            options: queue.options,
+        },
+        empty_slot_count,
+        request_count_until_auto_submit,
+    }
+}
+
+extern "system" fn query_queue(this: QueueRef, info: *mut QueueInfo) {
+    if info.is_null() {
+        return;
+    }
+    let full = queue_info1(this);
+    // SAFETY: caller provides room for `DSTORAGE_QUEUE_INFO`.
+    unsafe {
+        info.write(QueueInfo {
+            desc: QueueDesc {
+                source_type: full.desc.source_type,
+                capacity: full.desc.capacity,
+                priority: full.desc.priority,
+                name: full.desc.name,
+            },
+            empty_slot_count: full.empty_slot_count,
+            request_count_until_auto_submit: full.request_count_until_auto_submit,
+        });
+    }
+}
+
+extern "system" fn query_queue1(this: QueueRef, info: *mut QueueInfo1) {
+    if info.is_null() {
+        return;
+    }
+    let full = queue_info1(this);
+    // SAFETY: caller provides room for `DSTORAGE_QUEUE_INFO1`.
+    unsafe { info.write(full) };
 }
 
 /// Adds a command to the queue; blocks while the queue is full. A queue's
@@ -1063,13 +1810,24 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         });
         return Err(E_NOTIMPL);
     }
+    if options & RESERVED_OPTIONS != 0 {
+        return Err(fail(E_DSTORAGE_RESERVED_FIELDS, "reserved options set"));
+    }
+    let swizzle = (options & SWIZZLE_MASK) >> 5;
+    if swizzle >= DSTORAGE_SWIZZLE_MODE_MAX {
+        return Err(fail(E_DSTORAGE_INVALID_SWIZZLE_MODE, "invalid swizzle mode"));
+    }
+    let bc = ((options & BCPACK) >> 1) as u8;
+    if bc > DSTORAGE_BCPACK_MODE_MAX {
+        return Err(fail(E_DSTORAGE_INVALID_BCPACK_MODE, "invalid BCPack mode"));
+    }
     if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
+        debug_assert!(swizzle != 0 || options & PAGE_SOURCE != 0);
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
-    let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
@@ -1289,10 +2047,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+    // SAFETY: a file object we created; the title keeps it until completion.
+    let guard = unsafe { &*request.source.cast::<Instance<File>>() }
         .state
-        .file;
+        .file
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(file) = guard.as_ref() else {
+        return Err(E_DSTORAGE_FILE_NOT_OPEN);
+    };
     let mut done = 0;
     loop {
         if done == out.len() {
@@ -1354,20 +2117,20 @@ fn into_destination(
 /// Spare slots follow, as on the factory: a method a newer interface adds
 /// logs its offset instead of jumping into whatever lies past the table.
 static QUEUE_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
+    queue_query_interface as *const (),   // 0x00
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
-    missing::<12> as *const (),
-    missing::<13> as *const (),
+    enqueue_request as *const (),          // 0x18
+    enqueue_status as *const (),           // 0x20
+    enqueue_signal as *const (),           // 0x28
+    submit as *const (),                   // 0x30
+    cancel_requests_with_tag as *const (), // 0x38
+    close as *const (),                    // 0x40
+    get_error_event as *const (),          // 0x48
+    retrieve_error_record as *const (),    // 0x50
+    query_queue as *const (),              // 0x58
+    enqueue_set_event as *const (),        // 0x60 (IDStorageQueueX1::EnqueueSetEvent)
+    query_queue1 as *const (),             // 0x68 (IDStorageQueueX2::Query1)
     missing::<14> as *const (),
     missing::<15> as *const (),
 ]);
@@ -1383,6 +2146,80 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    /// Verifies all DirectStorage structs match `dstorage_xs.h` (`#pragma pack(push, 16)` on x64).
+    #[test]
+    fn dstorage_struct_layouts_match_gdk() {
+        assert_layout!(QueueDesc, 0x18, {
+            source_type: 0x00,
+            capacity: 0x08,
+            priority: 0x0a,
+            name: 0x10,
+        });
+        assert_layout!(QueueDesc1, 0x20, {
+            source_type: 0x00,
+            capacity: 0x08,
+            priority: 0x0a,
+            name: 0x10,
+            options: 0x18,
+        });
+        assert_layout!(QueueInfo, 0x20, {
+            desc: 0x00,
+            empty_slot_count: 0x18,
+            request_count_until_auto_submit: 0x1a,
+        });
+        assert_layout!(QueueInfo1, 0x28, {
+            desc: 0x00,
+            empty_slot_count: 0x20,
+            request_count_until_auto_submit: 0x22,
+        });
+        assert_layout!(Request, 0x48, {
+            options: 0x00,
+            destination: 0x08,
+            _page_offset: 0x10,
+            destination_size: 0x18,
+            source: 0x20,
+            offset: 0x28,
+            source_size: 0x30,
+            intermediate_size: 0x34,
+            tag: 0x38,
+            name: 0x40,
+        });
+        assert_layout!(ErrorRecord, 0x290, {
+            failure_count: 0x00,
+            first_failure: 0x08,
+        });
+        assert_layout!(ErrorFailure, 0x288, {
+            hresult: 0x00,
+            command_type: 0x04,
+            details: 0x08,
+        });
+        assert_layout!(ErrorRequest, 0x280, {
+            options: 0x00,
+            destination: 0x08,
+            destination_size: 0x10,
+            filename: 0x14,
+            file_offset: 0x220,
+            source: 0x228,
+            source_size: 0x230,
+            cancellation_tag: 0x238,
+            name: 0x240,
+        });
+        assert_layout!(PriorityStats, 0x30, {
+            current_queue_count: 0x00,
+            pending_request_count: 0x14,
+            total_request_source_byte_count: 0x20,
+            total_request_destination_byte_count: 0x28,
+        });
+        assert_layout!(Stats, 0x100, {
+            low_priority_stats: 0x00,
+            normal_priority_stats: 0x30,
+            high_priority_stats: 0x60,
+            realtime_priority_stats: 0x90,
+            current_open_virtual_disk_count: 0xc0,
+            error_count: 0xfc,
+        });
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.
@@ -1413,10 +2250,349 @@ mod queue_tests {
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
-        let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
+        let desc = QueueDesc1 {
+            source_type: 0,
+            capacity: 8,
+            priority: 0,
+            name: std::ptr::null(),
+            options: DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED,
+        };
         let mut raw = std::ptr::null_mut();
-        assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
+        assert_eq!(create_queue1(std::ptr::null(), &desc, &IID_IDSTORAGE_QUEUE_X2, &mut raw), S_OK);
         raw.cast()
+    }
+
+    #[test]
+    fn factory_iids_and_queue_desc_variants_work() {
+        for iid in [
+            IID_IUNKNOWN,
+            IID_IDSTORAGE_FACTORY_X,
+            IID_IDSTORAGE_FACTORY_X1,
+            IID_IDSTORAGE_FACTORY_X2,
+        ] {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(DStorageGetFactory(&iid, &mut out), S_OK);
+            assert!(!out.is_null());
+            let mut qi_out = std::ptr::null_mut();
+            assert_eq!(factory_query_interface(out, &IID_IDSTORAGE_FACTORY_X1, &mut qi_out), S_OK);
+            assert_eq!(qi_out, out);
+        }
+
+        let bogus = Guid::new(1, 2, 3, [4; 8]);
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(DStorageGetFactory(&bogus, &mut out), E_NOINTERFACE);
+        assert!(out.is_null());
+
+        // `IDStorageFactoryX::CreateQueue` reads 24-byte `DSTORAGE_QUEUE_DESC`.
+        let qname = c"test-v0";
+        let desc0 = QueueDesc {
+            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+            capacity: 128,
+            priority: DSTORAGE_PRIORITY_REALTIME,
+            name: qname.as_ptr(),
+        };
+        let mut q0 = std::ptr::null_mut();
+        assert_eq!(create_queue(std::ptr::null(), &desc0, &IID_IDSTORAGE_QUEUE_X, &mut q0), S_OK);
+        let q0: *mut Instance<Queue> = q0.cast();
+
+        let mut info = unsafe { std::mem::zeroed::<QueueInfo>() };
+        query_queue(q0, &mut info);
+        assert_eq!(info.desc.source_type, DSTORAGE_REQUEST_SOURCE_MEMORY);
+        assert_eq!(info.desc.capacity, 128);
+        assert_eq!(info.desc.priority, DSTORAGE_PRIORITY_REALTIME);
+        assert_eq!(info.empty_slot_count, 127);
+        assert_eq!(info.request_count_until_auto_submit, 64);
+
+        // `CreateQueue1` reads 32-byte `DSTORAGE_QUEUE_DESC1` with `AutoSubmitDisabled`.
+        let desc1 = QueueDesc1 {
+            source_type: 0,
+            capacity: 128,
+            priority: 1,
+            name: std::ptr::null(),
+            options: DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED,
+        };
+        let mut q1 = std::ptr::null_mut();
+        assert_eq!(create_queue1(std::ptr::null(), &desc1, &IID_IDSTORAGE_QUEUE_X2, &mut q1), S_OK);
+        let q1: *mut Instance<Queue> = q1.cast();
+        let mut info1 = unsafe { std::mem::zeroed::<QueueInfo1>() };
+        query_queue1(q1, &mut info1);
+        assert_eq!(info1.desc.options, DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED);
+        assert_eq!(info1.request_count_until_auto_submit, 0);
+
+        // Bad source type / priority / reserved option bits fail cleanly.
+        let mut bad = std::ptr::null_mut();
+        assert_eq!(
+            create_queue1(
+                std::ptr::null(),
+                &QueueDesc1 { source_type: 2, ..desc1 },
+                &IID_IDSTORAGE_QUEUE_X2,
+                &mut bad,
+            ),
+            E_DSTORAGE_INVALID_SOURCE_TYPE
+        );
+        assert_eq!(
+            create_queue1(
+                std::ptr::null(),
+                &QueueDesc1 { priority: 3, ..desc1 },
+                &IID_IDSTORAGE_QUEUE_X2,
+                &mut bad,
+            ),
+            E_DSTORAGE_INVALID_QUEUE_PRIORITY
+        );
+        assert_eq!(
+            create_queue1(
+                std::ptr::null(),
+                &QueueDesc1 { options: 2, ..desc1 },
+                &IID_IDSTORAGE_QUEUE_X2,
+                &mut bad,
+            ),
+            E_DSTORAGE_RESERVED_FIELDS
+        );
+
+        // `Factory` methods: SetCpuAffinity, SetDebugFlags, GetStats.
+        assert_eq!(set_cpu_affinity(std::ptr::null(), 0xff), S_OK);
+        set_debug_flags(std::ptr::null(), 0x7);
+        let mut stats = Stats { error_count: 99, ..Default::default() };
+        get_stats(std::ptr::null(), &mut stats);
+        assert_eq!(stats.error_count, 0);
+
+        // `DSTORAGE_PRIORITY_REALTIME` (2) maps to its own highest class (class 3, lowest cost).
+        let rt_lane = Lane::new(DSTORAGE_PRIORITY_REALTIME, 128, Arc::default());
+        let hi_lane = Lane::new(1, 128, Arc::default());
+        assert_eq!(rt_lane.class, 3);
+        assert_eq!(hi_lane.class, 2);
+        assert!(COST[rt_lane.class] < COST[hi_lane.class]);
+
+        // `Queue` QueryInterface accepts IUnknown, IDStorageQueueX, X1, X2.
+        for q_iid in [IID_IUNKNOWN, IID_IDSTORAGE_QUEUE_X, IID_IDSTORAGE_QUEUE_X1, IID_IDSTORAGE_QUEUE_X2] {
+            let mut q_qi = std::ptr::null_mut();
+            assert_eq!(queue_query_interface(q1, &q_iid, &mut q_qi), S_OK);
+            assert_eq!(q_qi, q1.cast());
+            assert_eq!(release::<Queue>(q_qi.cast()), 1);
+        }
+        let mut q_bad = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(queue_query_interface(q1, &bogus, &mut q_bad), E_NOINTERFACE);
+        assert!(q_bad.is_null());
+
+        release(q0);
+        release(q1);
+    }
+
+    #[test]
+    fn request_options_validate_bcpack_swizzle_and_reserved_bits() {
+        let mut dst = [0u8; 16];
+        let src = [0u8; 16];
+        let base = Request {
+            options: MEMORY_SOURCE,
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: src.as_ptr().cast(),
+            offset: 0,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        // Invalid BCPack mode (8 > BC7=7)
+        assert_eq!(
+            execute(&Request { options: MEMORY_SOURCE | (8 << 1), ..base }, Some(&Destination::Title)).err(),
+            Some(E_DSTORAGE_INVALID_BCPACK_MODE)
+        );
+        // Invalid swizzle mode (5 == DSTORAGE_SWIZZLE_MODE_MAX)
+        assert_eq!(
+            execute(&Request { options: MEMORY_SOURCE | (5 << 5), ..base }, Some(&Destination::Title)).err(),
+            Some(E_DSTORAGE_INVALID_SWIZZLE_MODE)
+        );
+        // Valid swizzle mode (1..4) is unsupported -> E_NOTIMPL
+        assert_eq!(
+            execute(&Request { options: MEMORY_SOURCE | (1 << 5), ..base }, Some(&Destination::Title)).err(),
+            Some(E_NOTIMPL)
+        );
+        // Reserved high bit set
+        assert_eq!(
+            execute(&Request { options: MEMORY_SOURCE | (1 << 24), ..base }, Some(&Destination::Title)).err(),
+            Some(E_DSTORAGE_RESERVED_FIELDS)
+        );
+    }
+
+    #[test]
+    fn status_signal_event_cancel_and_error_record_work() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        #[repr(C)]
+        struct MockFence {
+            vtable: *const [*const (); 11],
+            refs: AtomicU32,
+            signaled: AtomicU32,
+        }
+        extern "system" fn mock_qi(_: *const c_void, _: *const Guid, _: Out) -> HRESULT {
+            E_NOINTERFACE
+        }
+        extern "system" fn mock_add_ref(this: *const MockFence) -> u32 {
+            unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        extern "system" fn mock_release(this: *const MockFence) -> u32 {
+            unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+        extern "system" fn mock_unused() -> HRESULT {
+            E_NOTIMPL
+        }
+        extern "system" fn mock_signal(this: *const MockFence, value: u64) -> HRESULT {
+            unsafe { &*this }.signaled.store(value as u32, Ordering::Release);
+            S_OK
+        }
+        static MOCK_VT: Methods<11> = Methods([
+            mock_qi as *const (),
+            mock_add_ref as *const (),
+            mock_release as *const (),
+            mock_unused as *const (),
+            mock_unused as *const (),
+            mock_unused as *const (),
+            mock_unused as *const (),
+            mock_unused as *const (),
+            mock_unused as *const (),
+            mock_unused as *const (),
+            mock_signal as *const (),
+        ]);
+
+        let q = queue_for_test();
+        let mut status_raw = std::ptr::null_mut();
+        assert_eq!(
+            create_status_array(std::ptr::null(), 2, std::ptr::null(), &IID_IDSTORAGE_STATUS_ARRAY_X, &mut status_raw),
+            S_OK
+        );
+        let status_arr: Array = status_raw.cast();
+        assert_eq!(status_result(status_arr, 2), E_DSTORAGE_INDEX_BOUND);
+
+        let fence = MockFence {
+            vtable: &MOCK_VT.0,
+            refs: AtomicU32::new(1),
+            signaled: AtomicU32::new(0),
+        };
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+
+        let mut dst = [0u8; 16];
+        let src = [0x5Au8; 16];
+        let req_ok = Request {
+            options: MEMORY_SOURCE,
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: src.as_ptr().cast(),
+            offset: 0,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0x10,
+            name: std::ptr::null(),
+        };
+        let req_cancel = Request {
+            tag: 0x20,
+            destination: dst[8..].as_mut_ptr().cast(),
+            destination_size: 8,
+            source_size: 8,
+            ..req_ok
+        };
+        enqueue_request(q, &req_ok);
+        enqueue_request(q, &req_cancel);
+        cancel_requests_with_tag(q, 0xff, 0x20);
+        enqueue_status(q, status_arr, 0);
+        enqueue_signal(q, std::ptr::from_ref(&fence).cast(), 42);
+        enqueue_set_event(q, event);
+        assert!(!is_complete(status_arr, 0));
+
+        submit(q);
+        assert_eq!(unsafe { WaitForSingleObject(event, 5_000) }, WAIT_OBJECT_0);
+        assert!(is_complete(status_arr, 0));
+        assert_eq!(status_result(status_arr, 0), S_OK);
+        assert_eq!(dst, src);
+        assert_eq!(fence.signaled.load(Ordering::Acquire), 42);
+        assert_eq!(fence.refs.load(Ordering::Acquire), 1);
+
+        // Trigger a failing request and verify `GetErrorEvent` / `RetrieveErrorRecord`.
+        let err_event = get_error_event(q);
+        assert!(!err_event.is_null());
+        let bad_req = Request {
+            options: MEMORY_SOURCE | (8 << 1),
+            name: c"bad-req".as_ptr(),
+            tag: 0xABCD,
+            ..req_ok
+        };
+        enqueue_request(q, &bad_req);
+        enqueue_status(q, status_arr, 1);
+        submit(q);
+        assert_eq!(unsafe { WaitForSingleObject(err_event, 5_000) }, WAIT_OBJECT_0);
+        assert!(is_complete(status_arr, 1));
+        assert_eq!(status_result(status_arr, 1), E_DSTORAGE_INVALID_BCPACK_MODE);
+
+        let mut rec = ErrorRecord::default();
+        retrieve_error_record(q, &mut rec);
+        assert_eq!(rec.failure_count, 1);
+        assert_eq!(rec.first_failure.hresult, E_DSTORAGE_INVALID_BCPACK_MODE);
+        assert_eq!(rec.first_failure.command_type, DSTORAGE_COMMAND_TYPE_REQUEST);
+        unsafe {
+            assert_eq!(rec.first_failure.details.request.cancellation_tag, 0xABCD);
+            assert_eq!(&rec.first_failure.details.request.name[..8], b"bad-req\0");
+        }
+
+        // Subsequent retrieval sees cleared state.
+        retrieve_error_record(q, &mut rec);
+        assert_eq!(rec.failure_count, 0);
+        assert_eq!(rec.first_failure.command_type, DSTORAGE_COMMAND_TYPE_NONE);
+
+        unsafe { CloseHandle(event) };
+        release(status_arr);
+        release(q);
+    }
+
+    #[test]
+    fn file_close_and_get_handle_respect_lifetime() {
+        use std::io::Write;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+
+        let dir = std::env::temp_dir().join(format!("larp-dstorage-file-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(b"hello dstorage").unwrap();
+        drop(f);
+
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let mut file_raw = std::ptr::null_mut();
+        assert_eq!(
+            open_file(std::ptr::null(), wide.as_ptr(), &IID_IDSTORAGE_FILE_X, &mut file_raw),
+            S_OK
+        );
+        let file: FileRef = file_raw.cast();
+
+        let dup = file_get_handle(file);
+        assert_ne!(dup, INVALID_HANDLE_VALUE);
+        assert!(!dup.is_null());
+        unsafe { CloseHandle(dup) };
+
+        file_close(file);
+        assert_eq!(file_get_handle(file), INVALID_HANDLE_VALUE);
+
+        let mut dst = [0u8; 8];
+        let req = Request {
+            options: 0,
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 8,
+            source: file.cast(),
+            offset: 0,
+            source_size: 8,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(execute(&req, Some(&Destination::Title)).err(), Some(E_DSTORAGE_FILE_NOT_OPEN));
+
+        release(file);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
@@ -1484,9 +2660,9 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
-            clock: [0; 3],
+            clock: [0; DSTORAGE_PRIORITY_COUNT],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; DSTORAGE_PRIORITY_COUNT],
         }
     }
 
@@ -1518,8 +2694,8 @@ mod queue_tests {
     #[test]
     fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
         let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(1, 8));
-        lanes.lanes.insert(2, Lane::new(0, 8));
+        lanes.lanes.insert(1, Lane::new(1, 8, Arc::default()));
+        lanes.lanes.insert(2, Lane::new(0, 8, Arc::default()));
 
         // First large request (> staging) is still allowed when staged == 0.
         push_read(&mut lanes, 1, 20 << 20);
@@ -1562,8 +2738,8 @@ mod queue_tests {
     fn start_prevents_hol_starvation_under_sustained_small_requests() {
         // 1. Sustained stream of small requests while a holding job keeps staging > 0.
         let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(1, 32));
-        lanes.lanes.insert(2, Lane::new(0, 64));
+        lanes.lanes.insert(1, Lane::new(1, 32, Arc::default()));
+        lanes.lanes.insert(2, Lane::new(0, 64, Arc::default()));
 
         push_read(&mut lanes, 2, 10 << 20);
         let hold = lanes.start().expect("10 MiB hold starts");
@@ -1600,8 +2776,8 @@ mod queue_tests {
         // 2. Partial drain where hold finishes while a 6 MiB bypass stays in flight:
         //    subsequent 6 MiB requests cannot keep staged >= 6 MiB forever.
         let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(1, 32));
-        lanes.lanes.insert(2, Lane::new(0, 64));
+        lanes.lanes.insert(1, Lane::new(1, 32, Arc::default()));
+        lanes.lanes.insert(2, Lane::new(0, 64, Arc::default()));
 
         push_read(&mut lanes, 2, 8 << 20);
         let hold = lanes.start().expect("8 MiB hold starts");
@@ -1641,8 +2817,8 @@ mod queue_tests {
 
         // 3. Oversized winner (> staging) still starts at staged == 0 even with small stream.
         let mut lanes = test_lanes(16 << 20);
-        lanes.lanes.insert(1, Lane::new(1, 32));
-        lanes.lanes.insert(2, Lane::new(0, 64));
+        lanes.lanes.insert(1, Lane::new(1, 32, Arc::default()));
+        lanes.lanes.insert(2, Lane::new(0, 64, Arc::default()));
 
         push_read(&mut lanes, 2, 10 << 20);
         let hold = lanes.start().expect("10 MiB hold starts");
