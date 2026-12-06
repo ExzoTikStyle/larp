@@ -139,6 +139,11 @@ mod gpu {
         0xBF00_0000 | (op as u32 & 0x7F) << 16 | (ssrc1 as u32) << 8 | ssrc0 as u32
     }
 
+    /// SOPP `op simm16` (signed branch offset in 32-bit words from PC+4).
+    const fn sopp(op: u8, simm16: i16) -> u32 {
+        0xBF80_0000 | (op as u32 & 0x7F) << 16 | (simm16 as u16) as u32
+    }
+
     /// SOP1 `s_mov_b32 sdst, src0`.
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
@@ -204,14 +209,19 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, (|_| {}, |_| {}))
+    }
+
+    /// [`build_cs`] with an assertion hook on tracked [`resource::Resources`].
+    fn build_cs_checked(body: &[u32], heap: bool, check: impl FnOnce(&resource::Resources)) -> HostShader {
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, (check, |_| {}))
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, threads, wave64, emitted, None, (|_| {}, |_| {}))
     }
 
     fn build_cs_with_table_entry(
@@ -220,7 +230,7 @@ mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, (|_| {}, check))
     }
 
     fn build_cs_full(
@@ -230,7 +240,7 @@ mod gpu {
         wave64: bool,
         emitted: bool,
         extra_uav: Option<u32>,
-        check: impl FnOnce(&lower::Lowered),
+        checks: (impl FnOnce(&resource::Resources), impl FnOnce(&lower::Lowered)),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -298,6 +308,7 @@ mod gpu {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        (checks.0)(&res);
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
             let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
@@ -320,7 +331,7 @@ mod gpu {
             mesh_stride: 0,
         })
         .expect("lower");
-        check(&l);
+        (checks.1)(&l);
         let shader = HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,
@@ -1507,8 +1518,9 @@ mod gpu {
         }
     }
 
-    /// `v_fmac_f16` / `v_mac_f16` apply bit 2 of `v.abs` and `v.neg` to the
-    /// implicit destination accumulator and write only the selected half.
+    /// `v_fmac_f16` applies bit 2 of `v.abs` and `v.neg` to the implicit
+    /// destination accumulator and writes only the selected half (GFX10 has no
+    /// `v_mac_f16` opcode).
     #[test]
     fn v_fmac_f16_applies_accumulator_abs_and_neg_modifiers() {
         let v_fmac_f16 = |opsel: u8, abs: u8, neg: u8| -> [u32; 2] {
@@ -1549,16 +1561,21 @@ mod gpu {
     /// and `v.neg` to the implicit destination accumulator in VOP3 form.
     #[test]
     fn v_fmac_f32_applies_accumulator_abs_and_neg_modifiers() {
-        let v_fmac_f32 = |abs: u8, neg: u8| -> [u32; 2] {
-            let w0 = (0x35u32 << 26) | (0x12bu32 << 16) | (u32::from(abs & 7) << 8);
+        let vop3_mac = |opcode: u32, abs: u8, neg: u8| -> [u32; 2] {
+            let w0 = (0x35u32 << 26) | (opcode << 16) | (u32::from(abs & 7) << 8);
             let w1 = (u32::from(neg & 7) << 29) | vgpr(1) as u32 | ((vgpr(2) as u32) << 9);
             [w0, w1]
         };
-        let prog = |abs, neg| {
+        let prog = |opcode, abs, neg| {
             let mut body = vec![vop1(0x001, 0, vgpr(3))]; // v_mov_b32 v0, v3 (initial acc)
-            body.extend(v_fmac_f32(abs, neg));
+            body.extend(vop3_mac(opcode, abs, neg));
             build_valu_cs(&body)
         };
+        let opcodes = [
+            ("v_fmac_f32", 0x12bu32),
+            ("v_mac_f32", 0x11fu32),
+            ("v_mac_legacy_f32", 0x106u32),
+        ];
         // a = 2.0f32, b = 3.0f32 -> a * b = 6.0f32.
         let cases = [
             // (abs, neg, initial acc, expected result)
@@ -1567,17 +1584,19 @@ mod gpu {
             (0b100, 0b100, -5.0f32, 1.0f32),  // 6 + (-|-5.0|) = +1.0
             (0b100, 0b100, 5.0f32, 1.0f32),   // 6 + (-|+5.0|) = +1.0
         ];
-        for (abs, neg, acc, want) in cases {
-            let shader = prog(abs, neg);
-            let input = [2.0f32.to_bits(), 3.0f32.to_bits(), acc.to_bits(), 0];
-            let want_bits = want.to_bits();
-            run_cases(&shader, &[input], |backend, _, got| {
-                assert_eq!(
-                    got, want_bits,
-                    "{backend}: abs={abs:#b} neg={neg:#b} acc={acc}: got {:#010x}, want {want_bits:#010x}",
-                    got
-                );
-            });
+        for (name, opcode) in opcodes {
+            for (abs, neg, acc, want) in cases {
+                let shader = prog(opcode, abs, neg);
+                let input = [2.0f32.to_bits(), 3.0f32.to_bits(), acc.to_bits(), 0];
+                let want_bits = want.to_bits();
+                run_cases(&shader, &[input], |backend, _, got| {
+                    assert_eq!(
+                        got, want_bits,
+                        "{backend} ({name}): abs={abs:#b} neg={neg:#b} acc={acc}: got {:#010x}, want {want_bits:#010x}",
+                        got
+                    );
+                });
+            }
         }
     }
 
@@ -1599,6 +1618,66 @@ mod gpu {
             body.extend(access);
             body.extend(out);
             build_cs(&body, true)
+        };
+        let store = mubuf(0x87, 1, 5, 20, true, 0);
+        let stores = [mubuf(0x0C, 0, 0, 8, false, 64), mubuf(0x0C, 0, 0, 8, false, 68)];
+        let load = mubuf(0x83, 6, 5, 20, true, 0);
+        let loads = [6, 7].map(|r| [vop1(0x001, 0, vgpr(r)), vop1(0x001, 0, vgpr(r))]);
+        let views = [
+            (DXGI_FORMAT_R16G16B16A16_UINT, 8 | VIEW_INTEGER, [0xBEEF_1234u32, 0x8001_7FFF]),
+            (DXGI_FORMAT_R16G16B16A16_SINT, 8 | VIEW_INTEGER | VIEW_SIGNED, [0xBEEF_1234, 0x8001_7FFF]),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, [0x4000_3C00, 0x3555_C200]),
+        ];
+        let mut wrong = Vec::new();
+        for (format, stride, data) in views {
+            for k in 0..2 {
+                for (what, slot, access, out, read) in [
+                    ("stored", 1u32, store, stores[k], None),
+                    ("loaded", 2, load, loads[k], Some(data)),
+                ] {
+                    let typed = Typed { slot, format, stride, read };
+                    let case = [data[0], data[1], 0, 32 * slot];
+                    run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
+                        let want = data[k];
+                        if got != want {
+                            wrong.push(format!(
+                                "{backend}: {format:?} ({stride:#x}), dword {k} {what}: {got:#010x}, want {want:#010x}"
+                            ));
+                        }
+                    });
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Typed `d16` accesses on a `ResourceHeap` descriptor merged via a
+    /// scalar diamond CFG (`Source::Phi`) still read `SLOT_STRIDES` and
+    /// preserve exact bits for integer formats.
+    #[test]
+    fn d16_integer_view_through_phi_keeps_its_bits() {
+        use super::super::{VIEW_INTEGER, VIEW_SIGNED};
+        let program = |access: [u32; 2], out: [u32; 2]| {
+            let then_load = s_load_dwordx4_at(20, 6, 3);
+            let else_load = s_load_dwordx4(20, 6);
+            let then_words = (then_load.len() + 1) as i16; // +1 for s_branch
+            let else_words = else_load.len() as i16;
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            // s_cmp_lg_u32 s3, 0 -> SCC = 1 when slot != 0.
+            body.push(sopc(0x07, 3, 0x80));
+            body.push(sopp(0x04, then_words)); // s_cbranch_scc0 -> else
+            body.extend(then_load);
+            body.push(sopp(0x02, else_words)); // s_branch -> merge
+            body.extend(else_load);
+            body.extend(access);
+            body.extend(out);
+            build_cs_checked(&body, true, |res| {
+                assert!(
+                    res.descriptors.iter().any(|d| matches!(d.source, resource::Source::Phi { .. })),
+                    "expected Source::Phi descriptor, got {:?}",
+                    res.descriptors
+                );
+            })
         };
         let store = mubuf(0x87, 1, 5, 20, true, 0);
         let stores = [mubuf(0x0C, 0, 0, 8, false, 64), mubuf(0x0C, 0, 0, 8, false, 68)];
