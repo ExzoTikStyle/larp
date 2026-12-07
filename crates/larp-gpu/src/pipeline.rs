@@ -1221,6 +1221,17 @@ mod fallback_tests {
         bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
 
+    /// Writes a test compute replacement to both `<dir>/<hash>.compute.dxil` and
+    /// `<dir>/heap-2097152/<hash>.compute.dxil` so `shader_replace::pick_heap_variant` resolves it
+    /// regardless of whether an earlier test initialized a Tier-3 2M-view host (`(1 << 21) - 1`).
+    fn write_replacement(dir: &std::path::Path, hash: &str, bytes: &[u8]) {
+        let name = format!("{hash}.compute.dxil");
+        std::fs::write(dir.join(&name), bytes).unwrap();
+        let wide_dir = dir.join("heap-2097152");
+        std::fs::create_dir_all(&wide_dir).unwrap();
+        std::fs::write(wide_dir.join(&name), bytes).unwrap();
+    }
+
     /// Minimal valid PC DXBC compute container (`DXIL` + `PSV0`). When `undeclared_uav` is
     /// `Some(reg)`, `PSV0` declares raw UAV `u<reg> space1` so `shader_replace::load` accepts the
     /// container (`has_replacement == true`) and `shader_replace::apply` refuses it against the
@@ -1607,11 +1618,11 @@ mod fallback_tests {
         );
 
         let shader_a = super::shader("compute", &container_a);
-        std::fs::write(
-            replace_dir.0.join(format!("{}.compute.dxil", shader_a.hash)),
-            synthetic_replacement_dxil(Some(99)),
-        )
-        .unwrap();
+        write_replacement(
+            &replace_dir.0,
+            &shader_a.hash,
+            &synthetic_replacement_dxil(Some(99)),
+        );
 
         // Control: valid replacement IS applied and keeps auto-discovery suppressed.
         let container_ctrl = synthetic_rt_container(true, false, 0x11);
@@ -1619,11 +1630,7 @@ mod fallback_tests {
             .expect("control suppressed software-BVH translation should succeed");
         let shader_ctrl = super::shader("compute", &container_ctrl);
         let valid_repl = synthetic_replacement_dxil(None);
-        std::fs::write(
-            replace_dir.0.join(format!("{}.compute.dxil", shader_ctrl.hash)),
-            &valid_repl,
-        )
-        .unwrap();
+        write_replacement(&replace_dir.0, &shader_ctrl.hash, &valid_repl);
 
         crate::shader_replace::with_test_folder(&replace_dir.0, || {
             assert!(crate::shader_replace::has_replacement(&shader_a.hash, "compute"));
@@ -1676,11 +1683,11 @@ mod fallback_tests {
             "suppressed translation must fail when RETURN_BARYCENTRICS is unset"
         );
         let shader_b1 = super::shader("compute", &container_b1);
-        std::fs::write(
-            replace_dir.0.join(format!("{}.compute.dxil", shader_b1.hash)),
-            synthetic_replacement_dxil(Some(99)),
-        )
-        .unwrap();
+        write_replacement(
+            &replace_dir.0,
+            &shader_b1.hash,
+            &synthetic_replacement_dxil(Some(99)),
+        );
         std::fs::write(
             replace_dir
                 .0
@@ -1694,11 +1701,11 @@ mod fallback_tests {
         let container_b2 = synthetic_rt_container(false, false, 0x7F);
         assert!(super::translate(&container_b2, false, true).is_err());
         let shader_b2 = super::shader("compute", &container_b2);
-        std::fs::write(
-            replace_dir.0.join(format!("{}.compute.dxil", shader_b2.hash)),
-            synthetic_replacement_dxil(Some(99)),
-        )
-        .unwrap();
+        write_replacement(
+            &replace_dir.0,
+            &shader_b2.hash,
+            &synthetic_replacement_dxil(Some(99)),
+        );
 
         // Subcase B3: both suppressed and discovery-enabled translations fail (wave64 rejected by
         // discovery, software BVH rejected by `!RETURN_BARYCENTRICS`), and `.interface` replacement
@@ -1707,11 +1714,11 @@ mod fallback_tests {
         assert!(super::translate(&container_b3, false, true).is_err());
         assert!(super::translate(&container_b3, false, false).is_err());
         let shader_b3 = super::shader("compute", &container_b3);
-        std::fs::write(
-            replace_dir.0.join(format!("{}.compute.dxil", shader_b3.hash)),
-            synthetic_replacement_dxil(Some(99)),
-        )
-        .unwrap();
+        write_replacement(
+            &replace_dir.0,
+            &shader_b3.hash,
+            &synthetic_replacement_dxil(Some(99)),
+        );
         std::fs::write(
             replace_dir
                 .0
@@ -1726,11 +1733,11 @@ mod fallback_tests {
         assert!(super::translate(&container_b4, false, true).is_err());
         assert!(super::translate(&container_b4, false, false).is_err());
         let shader_b4 = super::shader("compute", &container_b4);
-        std::fs::write(
-            replace_dir.0.join(format!("{}.compute.dxil", shader_b4.hash)),
-            synthetic_replacement_dxil(Some(99)),
-        )
-        .unwrap();
+        write_replacement(
+            &replace_dir.0,
+            &shader_b4.hash,
+            &synthetic_replacement_dxil(Some(99)),
+        );
 
         // Control: suppressed translation fails (`Err`), valid `.interface` + `.dxil` IS accepted
         // without translation (`replaced == true`, discovery not needed).
@@ -1738,13 +1745,7 @@ mod fallback_tests {
         assert!(super::translate(&container_ctrl, false, true).is_err());
         let shader_ctrl = super::shader("compute", &container_ctrl);
         let valid_repl = synthetic_replacement_dxil(None);
-        std::fs::write(
-            replace_dir
-                .0
-                .join(format!("{}.compute.dxil", shader_ctrl.hash)),
-            &valid_repl,
-        )
-        .unwrap();
+        write_replacement(&replace_dir.0, &shader_ctrl.hash, &valid_repl);
         std::fs::write(
             replace_dir
                 .0
