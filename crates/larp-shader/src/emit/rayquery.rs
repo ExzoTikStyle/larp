@@ -5,7 +5,7 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
+//! ray valid (no NaN among t min, t max, origin, direction; max(t min, 0) <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
@@ -124,7 +124,7 @@ impl<'a> Lower<'a> {
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -201,15 +201,21 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+    /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
+    /// `tmin` clamped to `>= 0.0` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
+    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
         let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
+        let tmin_ord = self.s.m.cmp(c, pred::ORD, tmin, tmin);
+        let zero_f = self.s.m.f32(0);
+        let clamped_tmin =
+            self.s.op(c, "binary.f32", Attr::ReadNone, self.s.t.f32, 35, &[tmin, zero_f]);
+        let in_order = self.s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
+        let mut valid = self.s.m.bin(c, Bin::And, tmin_ord, in_order);
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
-        valid
+        (valid, clamped_tmin)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -235,12 +241,14 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, view_slot: u32, site: sites::SiteView<'_>) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, view_slot, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, mut ray } =
+            self.site_ray(inst, view_slot, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
+        ray[6] = self.as_int(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,

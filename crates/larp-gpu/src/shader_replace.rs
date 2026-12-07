@@ -771,6 +771,24 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// Whether the folder holds a usable replacement for program `hash` of `stage`
+/// (safe to call even before [`open`]).
+pub fn has_replacement(hash: &str, stage: &str) -> bool {
+    let Some(folder) = FOLDER.get().and_then(|f| f.as_ref().ok()) else {
+        return false;
+    };
+    let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+        return false;
+    };
+    let Some(parsed) = ReplacementHash::parse(hash) else {
+        return false;
+    };
+    let Some(base) = folder.get(&(parsed, stage)) else {
+        return false;
+    };
+    pick_heap_variant(base).is_some() || base.od.as_deref().and_then(pick_heap_variant).is_some()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1123,5 +1141,12 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn has_replacement_returns_false_when_uninitialized_or_invalid() {
+        assert!(!super::has_replacement("02737aba304c298a", "compute"));
+        assert!(!super::has_replacement("invalid", "compute"));
+        assert!(!super::has_replacement("02737aba304c298a", "geometry"));
     }
 }

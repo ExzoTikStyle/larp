@@ -145,7 +145,9 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let has_replacement =
+                    crate::shader_replace::has_replacement(&self.hash, self.stage);
+                let mut done = translate(&self.container, false, has_replacement);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -182,6 +184,10 @@ impl Shader {
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
+                        } else if has_replacement && applied.is_none() {
+                            if let Ok(retranslated) = translate(&self.container, false, false) {
+                                *t = retranslated;
+                            }
                         }
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
@@ -277,7 +283,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, false);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -398,7 +404,11 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(
+    container: &[u8],
+    quad_masked: bool,
+    without_autodiscover: bool,
+) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -409,6 +419,8 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     };
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
+    } else if without_autodiscover {
+        crate::shader_cache::host_shader_without_autodiscover(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };

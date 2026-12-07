@@ -80,6 +80,7 @@ const FORCE_NON_OPAQUE: u32 = 0x2;
 const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
 const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+pub(super) const CULL_NON_OPAQUE: u32 = 0x80;
 
 /// What a register holds: after X, of the committed hit; at a candidate body's first
 /// instruction, of the candidate.
@@ -531,6 +532,38 @@ const AUTO_TAG: u32 = 0x8000_0000;
 
 thread_local! {
     static AUTO_SITES: RefCell<Vec<Arc<SiteData>>> = const { RefCell::new(Vec::new()) };
+    static AUTODISCOVER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether structural auto-discovery of uncatalogued ray-query sites is enabled:
+/// on by default; `LARP_RT_DISCOVER=0` (or `off` / `false`) disables it so only
+/// [`TABLE`] sites are substituted. Part of [`crate::SWITCHES`].
+pub fn rt_discover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_discover(std::env::var("LARP_RT_DISCOVER").ok().as_deref()))
+}
+
+pub(crate) fn parse_rt_discover(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+struct AutodiscoverOffGuard(bool);
+
+impl Drop for AutodiscoverOffGuard {
+    fn drop(&mut self) {
+        AUTODISCOVER_OFF.with(|c| c.set(self.0));
+    }
+}
+
+/// Runs `f` with structural auto-discovery disabled on the current thread
+/// ([`TABLE`] sites remain active), preserving the unsubstituted [`crate::emit::HostShader`]
+/// binding interface for replacement shaders that lack `.interface`.
+pub fn without_autodiscover<R>(f: impl FnOnce() -> R) -> R {
+    let prev = AUTODISCOVER_OFF.with(|c| c.replace(true));
+    let _guard = AutodiscoverOffGuard(prev);
+    f()
 }
 
 fn set_auto_sites(sites: Vec<Arc<SiteData>>) {
@@ -926,6 +959,9 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
     if let Some(entry) = TABLE.iter().find(|e| e.hash == hash) {
         let handles: Vec<SiteHandle> = entry.sites.iter().map(SiteHandle::Static).collect();
         return Some(check_all(first_ordinal(hash), &handles, None, native, p));
+    }
+    if !rt_discover() || AUTODISCOVER_OFF.with(std::cell::Cell::get) {
+        return None;
     }
     if !discover::should_scan(p) {
         return None;
@@ -1349,7 +1385,7 @@ fn commit_check(body: BodyView<'_>, p: &Program, range: &Range) -> Result<(), St
     for (k, inst) in insts.iter().enumerate().skip(ji) {
         if inst.name() == "v_cndmask_b32"
             && let Fields::Valu(v) = &inst.fields
-            && v.src[..2].iter().any(|s| *s == Operand::Vector { reg: cand, dwords: 1 })
+            && v.src[..2].contains(&Operand::Vector { reg: cand, dwords: 1 })
         {
             select = Some((k, inst, v));
             break;
@@ -1525,7 +1561,7 @@ pub(super) fn regs_of(op: &Operand) -> Vec<Reg> {
 /// an accumulator (`v_fmac_f32`, `v_mac_*`, `v_dot*c`), `v_writelane_b32` (the other lanes
 /// keep theirs), and a write of part of a register (a 16-bit result, an SDWA destination
 /// that keeps the other bits, a `_d16` load). [`crate::ir::operand_reads`] leaves them out.
-fn old_reads(inst: &Inst) -> Vec<Reg> {
+pub(super) fn old_reads(inst: &Inst) -> Vec<Reg> {
     let name = inst.name();
     let keeps = match &inst.fields {
         Fields::Valu(v) => {
@@ -2432,7 +2468,7 @@ fn entry_guarded(p: &Program, guards: &[Vec<Option<Bool>>], e: usize) -> bool {
 /// The registers whose values an ALU instruction's results carry as data, which the
 /// derivation of [`Kept::derive`] follows: its sources, except a compare's (its result is a lane
 /// mask) and a select's condition. `None`: not an ALU instruction.
-fn data_sources(inst: &Inst) -> Option<Vec<Reg>> {
+pub(super) fn data_sources(inst: &Inst) -> Option<Vec<Reg>> {
     let name = inst.name();
     let src: &[Operand] = match &inst.fields {
         Fields::Valu(_) if name.starts_with("v_cmp") => return Some(Vec::new()),
@@ -3344,8 +3380,16 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
     })
 }
 
-/// One line about program `hash` in the log.
+/// One line about program `hash` in the log when `LARP_RT_LOG` debug output is enabled.
 pub(crate) fn note(hash: u64, what: &str) {
-    eprintln!("RT-HOST {hash:016x}: {what}");
+    static VERBOSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *VERBOSE.get_or_init(|| {
+        std::env::var("LARP_RT_LOG").ok().is_some_and(|v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false")
+        })
+    });
+    if on {
+        eprintln!("RT-HOST {hash:016x}: {what}");
+    }
 }
 

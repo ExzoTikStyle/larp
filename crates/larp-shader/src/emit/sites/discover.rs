@@ -16,7 +16,8 @@ use crate::native::RootType;
 
 use super::{
     ACCEPT_FIRST_HIT_AND_END_SEARCH, CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES,
-    FORCE_OPAQUE, Meaning, SiteData, Tmin, constant, exec_kept, follow, regs_of, view_words,
+    CULL_NON_OPAQUE, FORCE_OPAQUE, Meaning, SiteData, Tmin, constant, data_sources, exec_kept,
+    follow, old_reads, regs_of, view_words,
 };
 
 /// Whether `p` contains any hardware BVH intersection instruction worth scanning.
@@ -28,14 +29,17 @@ pub(super) fn should_scan(p: &Program) -> bool {
 }
 
 fn is_bvh_test(name: &str) -> bool {
-    matches!(name, "image_bvh64_intersect_ray" | "image_bvh_intersect_ray")
+    matches!(
+        name,
+        "image_bvh64_intersect_ray" | "image_bvh_intersect_ray"
+    )
 }
 
 /// Discovers all non-overlapping committed-hit RT traversal walks in `p`.
-pub(super) fn discover(native: &crate::NativeProgram, p: &Program) -> Result<Vec<SiteData>, String> {
-    let st = crate::structure::structure(p).map_err(|e| format!("structurisation: {e}"))?;
-    let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
-
+pub(super) fn discover(
+    native: &crate::NativeProgram,
+    p: &Program,
+) -> Result<Vec<SiteData>, String> {
     let cfg = CfgInfo::build(p);
     let mut bvh_sites: Vec<(usize, usize, usize)> = Vec::new();
     for &b in &cfg.rpo {
@@ -49,7 +53,7 @@ pub(super) fn discover(native: &crate::NativeProgram, p: &Program) -> Result<Vec
         return Err("no BVH node test found".into());
     }
 
-    let scalar_views = collect_table_views(native, p, res.as_ref());
+    let mut scalar_views: Option<HashSet<usize>> = None;
     let mut walks: Vec<DiscoveredWalk> = Vec::new();
     let mut covered_tests: HashSet<usize> = HashSet::new();
 
@@ -57,7 +61,7 @@ pub(super) fn discover(native: &crate::NativeProgram, p: &Program) -> Result<Vec
         if covered_tests.contains(&off_test) {
             continue;
         }
-        let walk = find_walk_for_test(p, &cfg, &scalar_views, &walks, b_test)?;
+        let walk = find_walk_for_test(native, p, &cfg, &mut scalar_views, &walks, b_test)?;
         for t in &walk.test_offsets {
             covered_tests.insert(*t);
         }
@@ -70,7 +74,9 @@ pub(super) fn discover(native: &crate::NativeProgram, p: &Program) -> Result<Vec
         .collect();
     for &(b, _, off) in &bvh_sites {
         if !inside_any[b] {
-            return Err(format!("BVH test at {off:#x} lies outside discovered walks"));
+            return Err(format!(
+                "BVH test at {off:#x} lies outside discovered walks"
+            ));
         }
     }
 
@@ -202,7 +208,13 @@ impl CfgInfo {
             })
             .collect();
         loops.sort_by_key(|&(h, _, sz)| (sz, p.blocks[h].offset));
-        Self { rpo, rpo_idx, reachable, idom, loops }
+        Self {
+            rpo,
+            rpo_idx,
+            reachable,
+            idom,
+            loops,
+        }
     }
 
     fn dominates_raw(idom: &[usize], rpo_idx: &[usize], a: usize, mut b: usize) -> bool {
@@ -221,7 +233,9 @@ impl CfgInfo {
     }
 
     fn dominates(&self, a: usize, b: usize) -> bool {
-        self.reachable[a] && self.reachable[b] && Self::dominates_raw(&self.idom, &self.rpo_idx, a, b)
+        self.reachable[a]
+            && self.reachable[b]
+            && Self::dominates_raw(&self.idom, &self.rpo_idx, a, b)
     }
 }
 
@@ -256,9 +270,10 @@ fn collect_table_views(
 }
 
 fn find_walk_for_test(
+    native: &crate::NativeProgram,
     p: &Program,
     cfg: &CfgInfo,
-    table_views: &HashSet<usize>,
+    table_views: &mut Option<HashSet<usize>>,
     existing: &[DiscoveredWalk],
     b_test: usize,
 ) -> Result<DiscoveredWalk, String> {
@@ -279,15 +294,25 @@ fn find_walk_for_test(
             }
         }
         if exits.len() != 1 {
-            last_err = format!("loop at {:#x}: {} exits (expected 1)", p.blocks[e].offset, exits.len());
+            last_err = format!(
+                "loop at {:#x}: {} exits (expected 1)",
+                p.blocks[e].offset,
+                exits.len()
+            );
             continue;
         }
         let x = exits[0];
         let Some(w) = walk_mask_if_sese(p, cfg, e, x) else {
-            last_err = format!("loop at {:#x}: not single-entry/single-exit", p.blocks[e].offset);
+            last_err = format!(
+                "loop at {:#x}: not single-entry/single-exit",
+                p.blocks[e].offset
+            );
             continue;
         };
-        if existing.iter().any(|prev| prev.w.iter().zip(&w).any(|(a, b)| *a && *b)) {
+        if existing
+            .iter()
+            .any(|prev| prev.w.iter().zip(&w).any(|(a, b)| *a && *b))
+        {
             last_err = format!("loop at {:#x}: overlaps prior walk", p.blocks[e].offset);
             continue;
         }
@@ -299,7 +324,7 @@ fn find_walk_for_test(
             last_err = format!("loop at {:#x}: {why}", p.blocks[e].offset);
             continue;
         }
-        match analyze_walk(p, cfg, table_views, &w, e, x) {
+        match analyze_walk(native, p, cfg, table_views, &w, e, x) {
             Ok(walk) => return Ok(walk),
             Err(why) => {
                 last_err = format!("loop at {:#x}: {why}", p.blocks[e].offset);
@@ -351,20 +376,35 @@ fn check_walk_side_effects(p: &Program, w: &[bool]) -> Result<(), String> {
             let name = inst.name();
             let memory = matches!(
                 inst.fields,
-                Fields::Smem { .. } | Fields::Flat { .. } | Fields::Buffer { .. } | Fields::Image { .. }
+                Fields::Smem { .. }
+                    | Fields::Flat { .. }
+                    | Fields::Buffer { .. }
+                    | Fields::Image { .. }
             );
             if matches!(inst.fields, Fields::Exp { .. })
                 || (memory && (name.contains("store") || name.contains("atomic")))
                 || name == "s_sendmsg"
             {
-                return Err(format!("disallowed side effect {name} at {:#x}", inst.machine.offset));
+                return Err(format!(
+                    "disallowed side effect {name} at {:#x}",
+                    inst.machine.offset
+                ));
             }
             if let Fields::Ds { gds, .. } = inst.fields {
-                let plain = ["ds_read", "ds_write", "ds_swizzle", "ds_permute", "ds_bpermute"]
-                    .iter()
-                    .any(|pfx| name.starts_with(pfx));
+                let plain = [
+                    "ds_read",
+                    "ds_write",
+                    "ds_swizzle",
+                    "ds_permute",
+                    "ds_bpermute",
+                ]
+                .iter()
+                .any(|pfx| name.starts_with(pfx));
                 if gds || !(plain || name == "ds_wrxchg_rtn_b32") {
-                    return Err(format!("disallowed LDS operation {name} at {:#x}", inst.machine.offset));
+                    return Err(format!(
+                        "disallowed LDS operation {name} at {:#x}",
+                        inst.machine.offset
+                    ));
                 }
             }
         }
@@ -372,10 +412,30 @@ fn check_walk_side_effects(p: &Program, w: &[bool]) -> Result<(), String> {
     Ok(())
 }
 
+fn leaf_has_rcp(p: &Program, w: &[bool], leaf: &Inst) -> bool {
+    let Fields::Image { data, .. } = &leaf.fields else {
+        return false;
+    };
+    let dregs = regs_of(data);
+    let Some(&r_den) = dregs.get(1) else {
+        return false;
+    };
+    let Some(val_den) = leaf.write(r_den) else {
+        return false;
+    };
+    p.blocks
+        .iter()
+        .enumerate()
+        .filter(|(b, _)| w[*b])
+        .flat_map(|(_, blk)| blk.insts.iter())
+        .any(|inst| inst.name() == "v_rcp_f32" && inst.reads.iter().any(|(_, v)| *v == val_den))
+}
+
 fn analyze_walk(
+    native: &crate::NativeProgram,
     p: &Program,
     cfg: &CfgInfo,
-    table_views: &HashSet<usize>,
+    table_views: &mut Option<HashSet<usize>>,
     w: &[bool],
     e: usize,
     x: usize,
@@ -389,63 +449,88 @@ fn analyze_walk(
         }
     }
 
-    let (test_idx, bottom_idx, test_inst, leaf_inst, ray, view, test_offsets) = match bvh_insts.as_slice() {
-        [(b, i, inst)] if inst.name() == "image_bvh64_intersect_ray" => {
-            let ray = bvh_ray_vgprs(inst, 2)?;
-            let view = find_unique_view(p, cfg, table_views, w, inst, false)?;
-            ((*b, *i), None, *inst, *inst, ray, view, vec![inst.machine.offset])
-        }
-        [a, b] if a.2.name() == "image_bvh_intersect_ray" && b.2.name() == "image_bvh_intersect_ray" => {
-            let view_a = find_unique_view(p, cfg, table_views, w, a.2, true);
-            let view_b = find_unique_view(p, cfg, table_views, w, b.2, true);
-            let (top, bot, view) = match (view_a, view_b) {
-                (Ok(v), Err(_)) => (*a, *b, v),
-                (Err(_), Ok(v)) => (*b, *a, v),
-                _ => return Err("ambiguous top vs bottom 32-bit BVH tests".into()),
-            };
-            let ray = bvh_ray_vgprs(top.2, 1)?;
-            let _ = bvh_ray_vgprs(bot.2, 1)?;
-            let offsets = vec![top.2.machine.offset, bot.2.machine.offset];
-            ((top.0, top.1), Some((bot.0, bot.1)), top.2, bot.2, ray, view, offsets)
-        }
-        _ => return Err("walk does not match 1x image_bvh64 or 2x image_bvh".into()),
-    };
+    let (test_idx, bottom_idx, test_inst, leaf_inst, ray, is_32bit, test_offsets) =
+        match bvh_insts.as_slice() {
+            [(b, i, inst)] if inst.name() == "image_bvh64_intersect_ray" => {
+                let ray = bvh_ray_vgprs(inst, 2)?;
+                (
+                    (*b, *i),
+                    None,
+                    *inst,
+                    *inst,
+                    ray,
+                    false,
+                    vec![inst.machine.offset],
+                )
+            }
+            [a, b]
+                if a.2.name() == "image_bvh_intersect_ray"
+                    && b.2.name() == "image_bvh_intersect_ray" =>
+            {
+                let (top, bot) = match (leaf_has_rcp(p, w, a.2), leaf_has_rcp(p, w, b.2)) {
+                    (false, true) => (*a, *b),
+                    (true, false) => (*b, *a),
+                    _ => return Err("ambiguous top vs bottom 32-bit BVH tests".into()),
+                };
+                let ray = bvh_ray_vgprs(top.2, 1)?;
+                let _ = bvh_ray_vgprs(bot.2, 1)?;
+                let offsets = vec![top.2.machine.offset, bot.2.machine.offset];
+                (
+                    (top.0, top.1),
+                    Some((bot.0, bot.1)),
+                    top.2,
+                    bot.2,
+                    ray,
+                    true,
+                    offsets,
+                )
+            }
+            _ => return Err("walk does not match 1x image_bvh64 or 2x image_bvh".into()),
+        };
 
-    verify_ray_inputs_live_on_entry(p, w, e, test_idx.0, &ray)?;
+    verify_ray_inputs_live_on_entry(p, cfg, w, e, test_idx, &ray)?;
 
-    let (b_tri, tri_ctx) = analyze_triangle_leaf(p, w, leaf_inst, &ray)?;
+    let (b_tri, tri_ctx) = analyze_triangle_leaf(p, cfg, w, leaf_inst, &ray)?;
 
-    // Inner loop and loopCond identification.
     let inner_loop = find_inner_loop_and_cond(p, cfg, w, e, leaf_inst, b_tri)?;
-    if let Some((v_cond, _)) = inner_loop {
-        let live_x = live_in_after_x(p, cfg, x);
-        if live_x.contains(&Reg::V(v_cond)) {
-            return Err(format!("internal loop state v{v_cond} is live after X"));
-        }
-    }
-
-    // No-AHS check: when nested Proceed/Traverse_Step loops exist, outer wrapper blocks must
-    // perform only EXEC save/restore and outer loop condition branching.
-    if let Some((v_cond, ref inner_mask)) = inner_loop {
-        verify_no_ahs_wrapper(p, w, e, inner_mask, b_tri, v_cond)?;
-    }
+    verify_no_ahs_wrapper(p, w, e, &inner_loop, b_tri, tri_ctx.opaque_cmp_offset)?;
+    verify_inner_cond_transitions(p, cfg, w, &inner_loop, leaf_inst, b_tri)?;
 
     let (flags_tri, v_hit, has_t_commit) =
-        extract_commit_and_flags(p, w, e, b_tri, &tri_ctx, &ray, inner_loop.as_ref())?;
+        extract_commit_and_flags(p, w, b_tri, &tri_ctx, &ray, &inner_loop)?;
+
+    // Compute live-in after X once using fixed bitsets after wrapper and commit checks succeed.
+    let live_x = live_in_after_x(p, cfg, x);
+    for cond_r in [inner_loop.v_cond_outer, inner_loop.v_cond_inner] {
+        if live_x.contains(Reg::V(cond_r)) {
+            return Err(format!("internal loop state v{cond_r} is live after X"));
+        }
+    }
 
     // If `ray[0]` wasn't committed conditionally on hit and is live after X, we cannot
     // prove CommittedTOrEntry matches entry vs hit.
-    let live_x = live_in_after_x(p, cfg, x);
-    let need_t = live_x.contains(&Reg::V(ray[0]));
+    let need_t = live_x.contains(Reg::V(ray[0]));
     if need_t && !has_t_commit {
         return Err("tmax is live after X without a triangle commit update".into());
+    }
+
+    // Defer `resource::track` until at least one candidate walk passes wrapper + commit checks.
+    let views = table_views.get_or_insert_with(|| {
+        let res = crate::resource::track(p, &native.layout, native.stage, None).ok();
+        collect_table_views(native, p, res.as_ref())
+    });
+    let view = find_unique_view(p, cfg, views, w, test_inst, is_32bit)?;
+    if let Some((bb, bi)) = bottom_idx
+        && find_unique_view(p, cfg, views, w, &p.blocks[bb].insts[bi], true).is_ok()
+    {
+        return Err("ambiguous top vs bottom 32-bit BVH tests".into());
     }
 
     let cull_flags = extract_cull_flags(p, w, tri_ctx.val_den)?;
     let mask = extract_instance_mask(p, cfg, w)?;
 
     // Verify v_hit is written nowhere else inside W, and initialized to 0 before E.
-    verify_hit_init_and_single_write(p, w, e, b_tri, v_hit)?;
+    verify_hit_init_and_single_write(p, cfg, w, e, b_tri, v_hit)?;
     // Verify ray[0] (when used as CommittedTOrEntry or updated) isn't clobbered elsewhere in W.
     verify_tmax_only_written_at_commit(p, w, b_tri, ray[0])?;
 
@@ -504,6 +589,56 @@ fn find_unique_view(
     test: &Inst,
     is_32bit: bool,
 ) -> Result<usize, String> {
+    // Trace `test`'s node/descriptor inputs backwards inside `W` (through phis and ALU data
+    // sources) once to collect all SSA values entering `W` from outside `W`, so forward `follow`
+    // runs strictly on blocks outside `W`.
+    let mut w_phi: HashMap<Value, &[Value]> = HashMap::new();
+    let mut w_inst: HashMap<Value, &Inst> = HashMap::new();
+    for (_b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+        for ph in &block.phis {
+            w_phi.insert(ph.value, &ph.args);
+        }
+        for inst in &block.insts {
+            for &(_, wv) in &inst.writes {
+                w_inst.insert(wv, inst);
+            }
+        }
+    }
+    let mut work: Vec<Value> = match &test.fields {
+        Fields::Image { addr, .. } if !is_32bit => addr
+            .iter()
+            .flat_map(regs_of)
+            .take(2)
+            .filter_map(|r| test.read(r))
+            .collect(),
+        Fields::Image { rsrc, .. } if is_32bit => regs_of(rsrc)
+            .first()
+            .and_then(|&r| test.read(r))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut visited: HashSet<Value> = HashSet::new();
+    let mut entry_seeds_outside_w: HashSet<Value> = HashSet::new();
+    while let Some(v) = work.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        if let Some(args) = w_phi.get(&v) {
+            work.extend(args.iter().copied());
+        } else if let Some(&inst) = w_inst.get(&v) {
+            if let Some(data) = data_sources(inst) {
+                for &(r, rv) in &inst.reads {
+                    if data.contains(&r) {
+                        work.push(rv);
+                    }
+                }
+            }
+        } else {
+            entry_seeds_outside_w.insert(v);
+        }
+    }
+
     let mut matches = Vec::new();
     for &b in &cfg.rpo {
         if w[b] {
@@ -513,25 +648,17 @@ fn find_unique_view(
             if inst.name() != "s_load_dwordx4" || !table_views.contains(&inst.machine.offset) {
                 continue;
             }
-            let Ok(words) = view_words(p, inst.machine.offset) else { continue };
+            let Ok(words) = view_words(p, inst.machine.offset) else {
+                continue;
+            };
             let mut from = words;
             while cfg
                 .rpo
                 .iter()
+                .filter(|&&blk| !w[blk])
                 .fold(false, |c, &blk| follow(&p.blocks[blk], &mut from) | c)
             {}
-            let feeds = match &test.fields {
-                Fields::Image { addr, .. } if !is_32bit => addr
-                    .iter()
-                    .flat_map(regs_of)
-                    .take(2)
-                    .any(|r| test.read(r).is_some_and(|v| from.contains(&v))),
-                Fields::Image { rsrc, .. } if is_32bit => {
-                    regs_of(rsrc).first().is_some_and(|&r| test.read(r).is_some_and(|v| from.contains(&v)))
-                }
-                _ => false,
-            };
-            if feeds {
+            if entry_seeds_outside_w.iter().any(|v| from.contains(v)) {
                 matches.push(inst.machine.offset);
             }
         }
@@ -543,47 +670,275 @@ fn find_unique_view(
     }
 }
 
-/// Checks that on entry into `E` from outside `W`, each ray register is readable from pre-entry
-/// state (not unconditionally clobbered before `test`).
+fn cndmask_cond_reg(v: &crate::gfx10::Valu) -> Reg {
+    match v.src.get(2) {
+        Some(&Operand::Scalar { code, .. }) => Reg::S(code),
+        _ => Reg::S(crate::ir::VCC),
+    }
+}
+
+/// Checks whether `inst` (`v_cndmask_b32`) preserves `Reg::V(r)` whenever `loopCond != 4`
+/// (`ResetRayData` on `TRAVERSE_STEP_RESULT_ITERATE_BACK_TO_TLAS`).
+fn is_reset_cndmask_preserving_reg(
+    w_sdef: &HashMap<Value, &Inst>,
+    inst: &Inst,
+    v: &crate::gfx10::Valu,
+    r: u8,
+) -> bool {
+    if !plain_valu(v) || v.src.len() < 2 {
+        return false;
+    }
+    let Some(mut mask_val) = inst.read(cndmask_cond_reg(v)) else {
+        return false;
+    };
+    let mut neg = false;
+    for _ in 0..4 {
+        let Some(&def) = w_sdef.get(&mask_val) else {
+            return false;
+        };
+        match def.name() {
+            "s_mov_b32" => {
+                let Fields::Sop { src, .. } = &def.fields else {
+                    return false;
+                };
+                let Some(&Operand::Scalar { code, dwords: 1 }) = src.first() else {
+                    return false;
+                };
+                let Some(prev) = def.read(Reg::S(code)) else {
+                    return false;
+                };
+                mask_val = prev;
+            }
+            "s_not_b32" => {
+                let Fields::Sop { src, .. } = &def.fields else {
+                    return false;
+                };
+                let Some(&Operand::Scalar { code, dwords: 1 }) = src.first() else {
+                    return false;
+                };
+                let Some(prev) = def.read(Reg::S(code)) else {
+                    return false;
+                };
+                neg = !neg;
+                mask_val = prev;
+            }
+            "s_xor_b32" => {
+                let Fields::Sop { src, .. } = &def.fields else {
+                    return false;
+                };
+                if src.len() != 2 {
+                    return false;
+                }
+                let other = if constant(&src[0]) == Some(u32::MAX) {
+                    &src[1]
+                } else if constant(&src[1]) == Some(u32::MAX) {
+                    &src[0]
+                } else {
+                    return false;
+                };
+                let Operand::Scalar { code, dwords: 1 } = *other else {
+                    return false;
+                };
+                let Some(prev) = def.read(Reg::S(code)) else {
+                    return false;
+                };
+                neg = !neg;
+                mask_val = prev;
+            }
+            "v_cmp_eq_u32" | "v_cmp_ne_u32" => {
+                let Fields::Valu(cv) = &def.fields else {
+                    return false;
+                };
+                if !plain_valu(cv) || cv.src.len() != 2 {
+                    return false;
+                }
+                let cmp_four = match (&cv.src[0], &cv.src[1]) {
+                    (c, Operand::Vector { dwords: 1, .. })
+                    | (Operand::Vector { dwords: 1, .. }, c) => constant(c) == Some(4),
+                    _ => false,
+                };
+                if !cmp_four {
+                    return false;
+                }
+                let is_eq_4 = (def.name() == "v_cmp_eq_u32") ^ neg;
+                let this = Operand::Vector { reg: r, dwords: 1 };
+                return if is_eq_4 {
+                    v.src[0] == this
+                } else {
+                    v.src[1] == this
+                };
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Checks that on entry into `E` from outside `W`, each ray register read by `test_inst` traces
+/// back along acyclic forward paths `E -> b_test` to `E`'s pre-entry incoming value (and is not
+/// overwritten on any block dominating `b_test` before `test`).
 fn verify_ray_inputs_live_on_entry(
     p: &Program,
+    cfg: &CfgInfo,
     w: &[bool],
     e: usize,
-    b_test: usize,
+    test_idx: (usize, usize),
     ray: &[u8; 7],
 ) -> Result<(), String> {
-    // Check that no instruction in W unconditionally (under EXEC == at E, with no v_cndmask)
-    // overwrites origin/dir/tmax prior to reading on the initial path. Even stronger: verify
-    // along blocks post-entry to b_test that `E` -> `b_test` doesn't write any `ray[i]` via an
-    // unconditional non-cndmask write before `test`.
-    let _ = (p, w, e, b_test, ray);
-    // In SSA, check whether every ray[i] that is written in W has a phi at E (meaning it's
-    // carried from pre-E or modified conditionally) OR isn't written before test!
-    for &r in ray {
-        let reg = Reg::V(r);
-        let written_in_e_before_test = |blk: usize| -> bool {
-            for inst in &p.blocks[blk].insts {
-                if inst.write(reg).is_some() && inst.name() != "v_cndmask_b32" {
-                    return true;
+    let (b_test, i_test) = test_idx;
+    let test_inst = &p.blocks[b_test].insts[i_test];
+
+    let mut def_block: HashMap<Value, usize> = HashMap::new();
+    let mut w_phi: HashMap<Value, (usize, &crate::ir::Phi)> = HashMap::new();
+    let mut w_inst: HashMap<Value, (usize, &Inst)> = HashMap::new();
+    let mut w_sdef: HashMap<Value, &Inst> = HashMap::new();
+
+    for (b, block) in p.blocks.iter().enumerate() {
+        for ph in &block.phis {
+            def_block.insert(ph.value, b);
+            if w[b] {
+                w_phi.insert(ph.value, (b, ph));
+            }
+        }
+        for inst in &block.insts {
+            for &(wr, wv) in &inst.writes {
+                def_block.insert(wv, b);
+                if w[b] {
+                    w_inst.insert(wv, (b, inst));
+                    if matches!(wr, Reg::S(_)) {
+                        w_sdef.insert(wv, inst);
+                    }
                 }
             }
-            false
-        };
-        if p.blocks[e].insts.iter().any(|i| i.write(reg).is_some() && i.name() != "v_cndmask_b32") {
-            return Err(format!("ray input v{r} overwritten in E"));
         }
-        // Check direct non-branching straight-line clobber in blocks immediately before b_test
-        // when b_test == e is already covered above; check single-entry chain.
-        let _ = written_in_e_before_test;
+    }
+
+    let has_outside_pred = p.blocks[e].preds.iter().any(|&q| !w[q] && cfg.reachable[q]);
+    if !has_outside_pred {
+        return Err("entry block E has no reachable predecessor outside W".into());
+    }
+
+    for &r in ray {
+        let reg = Reg::V(r);
+        let this_op = Operand::Vector { reg: r, dwords: 1 };
+
+        // 1. No block in W dominating `b_test` may overwrite `v_r` before `test_inst` except via
+        // an identity `v_mov_b32` or a `ResetRayData` `v_cndmask_b32` preserving `v_r` on `!= 4`.
+        for (d, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+            if !cfg.dominates(d, b_test) {
+                continue;
+            }
+            let end = if d == b_test {
+                i_test
+            } else {
+                block.insts.len()
+            };
+            for inst in &block.insts[..end] {
+                if inst.write(reg).is_none() {
+                    continue;
+                }
+                let ok = match (inst.name(), &inst.fields) {
+                    ("v_mov_b32", Fields::Valu(vu)) => {
+                        plain_valu(vu) && vu.src.first() == Some(&this_op)
+                    }
+                    ("v_cndmask_b32", Fields::Valu(vu)) => {
+                        is_reset_cndmask_preserving_reg(&w_sdef, inst, vu, r)
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Err(format!(
+                        "ray input v{r} overwritten before test at {:#x}",
+                        inst.machine.offset
+                    ));
+                }
+            }
+        }
+
+        // 2. Trace `test_inst`'s read of `v_r` backwards along acyclic entry paths `E -> b_test`
+        // to `E`'s phi for `v_r` or a value dominating `E` from outside `W` / `p.inputs`.
+        let start_val = test_inst
+            .read(reg)
+            .ok_or_else(|| format!("ray input v{r} not read at test"))?;
+        let e_phi = p.blocks[e].phis.iter().find(|ph| ph.reg == reg);
+
+        let mut stack = vec![start_val];
+        let mut visited = HashSet::new();
+        let mut reached_entry = false;
+        while let Some(v) = stack.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            if let Some(ph_e) = e_phi {
+                if ph_e.value == v {
+                    reached_entry = true;
+                    break;
+                }
+            } else {
+                let from_prog_input = p.inputs.iter().any(|&(ir_r, iv)| ir_r == reg && iv == v);
+                let from_dom_outside = def_block
+                    .get(&v)
+                    .is_some_and(|&b_def| !w[b_def] && cfg.dominates(b_def, e));
+                if from_prog_input || from_dom_outside {
+                    reached_entry = true;
+                    break;
+                }
+            }
+
+            if let Some(&(b_ph, ph)) = w_phi.get(&v) {
+                if b_ph == e {
+                    continue;
+                }
+                for (&pred, &arg) in p.blocks[b_ph].preds.iter().zip(&ph.args) {
+                    if w[pred] && cfg.reachable[pred] && !cfg.dominates(b_ph, pred) {
+                        stack.push(arg);
+                    }
+                }
+            } else if let Some(&(_b_i, inst)) = w_inst.get(&v) {
+                match (inst.name(), &inst.fields) {
+                    ("v_mov_b32", Fields::Valu(vu))
+                        if plain_valu(vu) && vu.src.first() == Some(&this_op) =>
+                    {
+                        if let Some(prev) = inst.read(reg) {
+                            stack.push(prev);
+                        }
+                    }
+                    ("v_cndmask_b32", Fields::Valu(vu))
+                        if is_reset_cndmask_preserving_reg(&w_sdef, inst, vu, r) =>
+                    {
+                        if let Some(prev) = inst.read(reg) {
+                            stack.push(prev);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !reached_entry {
+            return Err(format!(
+                "ray input v{r} at test does not trace back to entry E"
+            ));
+        }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpaqueMode {
+    ForceOpaque,
+    CullNonOpaque,
+    DynamicNonOpaqueCandidate,
 }
 
 struct TriangleCtx {
     val_den: Value,
     val_hit_t: Value,
     tmin: Tmin,
-    is_opaque_check: bool,
+    tmin_cmp_val: Value,
+    tmin_polarity: i8,
+    opaque: OpaqueMode,
+    opaque_cmp_offset: Option<usize>,
 }
 
 fn inline_f32(c: u8) -> Option<f32> {
@@ -607,11 +962,18 @@ fn inline_f32(c: u8) -> Option<f32> {
 }
 
 fn plain_valu(v: &crate::gfx10::Valu) -> bool {
-    v.abs == 0 && v.neg == 0 && v.opsel == 0 && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none()
+    v.abs == 0
+        && v.neg == 0
+        && v.opsel == 0
+        && !v.clamp
+        && v.omod == 0
+        && v.sdwa.is_none()
+        && v.dpp.is_none()
 }
 
 fn analyze_triangle_leaf(
     p: &Program,
+    cfg: &CfgInfo,
     w: &[bool],
     leaf: &Inst,
     ray: &[u8; 7],
@@ -629,16 +991,16 @@ fn analyze_triangle_leaf(
     // Find unique v_rcp_f32 on val_den in W.
     let mut rcps = Vec::new();
     for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
-        for inst in &block.insts {
+        for (i, inst) in block.insts.iter().enumerate() {
             if inst.name() == "v_rcp_f32"
                 && inst.reads.iter().any(|(_, v)| *v == val_den)
                 && let [(_, wv)] = inst.writes[..]
             {
-                rcps.push((b, inst, wv));
+                rcps.push((b, i, wv));
             }
         }
     }
-    let [(_, _, val_rcp)] = rcps.as_slice() else {
+    let [(b_rcp, i_rcp, val_rcp)] = rcps.as_slice() else {
         return Err("ambiguous or missing v_rcp_f32 for hitT".into());
     };
 
@@ -665,7 +1027,7 @@ fn analyze_triangle_leaf(
 
     // Inspect all f32 compares on val_hit_t in b_tri.
     let mut saw_tmax = false;
-    let mut tmin_cmp: Option<(usize, Operand, &str)> = None;
+    let mut tmin_cmp: Option<(usize, Operand, i8, Value)> = None;
     let walk_writes = |r: Reg| {
         p.blocks
             .iter()
@@ -683,23 +1045,14 @@ fn analyze_triangle_leaf(
         if !inst.reads.iter().any(|(_, v)| *v == *val_hit_t) {
             continue;
         }
-        let Fields::Valu(v) = &inst.fields else { continue };
+        let Fields::Valu(v) = &inst.fields else {
+            continue;
+        };
         if !plain_valu(v) || v.src.len() != 2 {
-            return Err(format!("modified or non-binary f32 compare {name} at {:#x}", inst.machine.offset));
-        }
-        let is_bound_cmp = matches!(
-            name,
-            "v_cmp_gt_f32"
-                | "v_cmp_lt_f32"
-                | "v_cmp_ge_f32"
-                | "v_cmp_le_f32"
-                | "v_cmp_ngt_f32"
-                | "v_cmp_nlt_f32"
-                | "v_cmp_nge_f32"
-                | "v_cmp_nle_f32"
-        );
-        if !is_bound_cmp {
-            return Err(format!("unexpected f32 compare {name} on hitT"));
+            return Err(format!(
+                "modified or non-binary f32 compare {name} at {:#x}",
+                inst.machine.offset
+            ));
         }
         let op0_is_t = match v.src[0] {
             Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)) == Some(*val_hit_t),
@@ -714,6 +1067,14 @@ fn analyze_triangle_leaf(
             (false, true) => v.src[0],
             _ => continue,
         };
+        // +1 if compare output == 1 means `hitT >= bound`, -1 if `hitT < bound`.
+        let polarity = match (name, op0_is_t) {
+            ("v_cmp_ge_f32" | "v_cmp_gt_f32" | "v_cmp_nlt_f32" | "v_cmp_nle_f32", true)
+            | ("v_cmp_le_f32" | "v_cmp_lt_f32" | "v_cmp_ngt_f32" | "v_cmp_nge_f32", false) => 1,
+            ("v_cmp_lt_f32" | "v_cmp_le_f32" | "v_cmp_nge_f32" | "v_cmp_ngt_f32", true)
+            | ("v_cmp_gt_f32" | "v_cmp_ge_f32" | "v_cmp_nle_f32" | "v_cmp_nlt_f32", false) => -1,
+            _ => return Err(format!("unexpected f32 compare {name} on hitT")),
+        };
         if matches!(other, Operand::Vector { reg, dwords: 1 } if reg == ray[0]) {
             saw_tmax = true;
             continue;
@@ -721,13 +1082,16 @@ fn analyze_triangle_leaf(
         if tmin_cmp.is_some() {
             return Err("multiple tmin comparisons on hitT".into());
         }
-        tmin_cmp = Some((inst.machine.offset, other, name));
+        let [(_, cmp_val)] = inst.writes[..] else {
+            return Err("unexpected tmin compare write arity".into());
+        };
+        tmin_cmp = Some((inst.machine.offset, other, polarity, cmp_val));
     }
 
     if !saw_tmax {
         return Err("missing tmax comparison on hitT".into());
     }
-    let Some((cmp_off, tmin_op, _cmp_name)) = tmin_cmp else {
+    let Some((cmp_off, tmin_op, tmin_polarity, tmin_cmp_val)) = tmin_cmp else {
         return Err("missing tmin comparison on hitT".into());
     };
     let tmin = match tmin_op {
@@ -755,53 +1119,16 @@ fn analyze_triangle_leaf(
             if walk_writes(Reg::S(code)) {
                 return Err("tmin SGPR is written in walk".into());
             }
-            Tmin::SReg { reg: code, test: cmp_off }
+            Tmin::SReg {
+                reg: code,
+                test: cmp_off,
+            }
         }
         _ => return Err("unsupported tmin operand".into()),
     };
 
-    // Reject dynamic rayFlags CULL_OPAQUE / CULL_NON_OPAQUE checks (v_cndmask(..., 0x80, 64, _) + and(sFlags, _)).
-    for inst in insts {
-        if inst.name() == "v_cndmask_b32"
-            && let Fields::Valu(v) = &inst.fields
-            && v.src.len() >= 2
-            && constant(&v.src[0]) == Some(0x80)
-            && constant(&v.src[1]) == Some(0x40)
-        {
-            return Err("dynamic cull-opaque / cull-non-opaque rayFlags".into());
-        }
-    }
-
-    // Detect XDXR opacity test: v_bfe_u32(_, _, 4, 2) + v_and_or_b32(_, _, 1, _) + v_cmp_eq_u32(_, 1, _).
-    let mut bfe_4_2 = HashSet::new();
-    let mut opaque_or = HashSet::new();
-    let mut has_opaque_cmp = false;
-    for inst in insts {
-        if inst.name() == "v_bfe_u32"
-            && let Fields::Valu(v) = &inst.fields
-            && v.src.len() == 3
-            && constant(&v.src[1]) == Some(4)
-            && constant(&v.src[2]) == Some(2)
-            && let [(_, wv)] = inst.writes[..]
-        {
-            bfe_4_2.insert(wv);
-        } else if inst.name() == "v_and_or_b32"
-            && let Fields::Valu(v) = &inst.fields
-            && v.src.len() == 3
-            && constant(&v.src[1]) == Some(1)
-            && inst.reads.iter().any(|(_, val)| bfe_4_2.contains(val))
-            && let [(_, wv)] = inst.writes[..]
-        {
-            opaque_or.insert(wv);
-        } else if inst.name() == "v_cmp_eq_u32"
-            && let Fields::Valu(v) = &inst.fields
-            && v.src.len() == 2
-            && constant(&v.src[0]) == Some(1)
-            && inst.reads.iter().any(|(_, val)| opaque_or.contains(val))
-        {
-            has_opaque_cmp = true;
-        }
-    }
+    let rcp_in_btri = (*b_rcp == *b_tri).then_some(*i_rcp);
+    let (opaque, opaque_cmp_offset) = detect_opaque_mode(p, cfg, w, *b_tri, rcp_in_btri)?;
 
     Ok((
         *b_tri,
@@ -809,9 +1136,243 @@ fn analyze_triangle_leaf(
             val_den,
             val_hit_t: *val_hit_t,
             tmin,
-            is_opaque_check: has_opaque_cmp,
+            tmin_cmp_val,
+            tmin_polarity,
+            opaque,
+            opaque_cmp_offset,
         },
     ))
+}
+
+/// Scans `W` (including dominating leaf-dispatch predecessor blocks before `b_tri` as well as
+/// `b_tri` itself) for XDXR's `IsOpaque` test (`v_bfe_u32(_, _, 4, 2)` + `v_and_or_b32(_, _, 1, _)`).
+fn detect_opaque_mode(
+    p: &Program,
+    cfg: &CfgInfo,
+    w: &[bool],
+    b_tri: usize,
+    rcp_in_btri: Option<usize>,
+) -> Result<(OpaqueMode, Option<usize>), String> {
+    // Reject dynamic rayFlags CULL_OPAQUE / CULL_NON_OPAQUE selects anywhere in W.
+    for (_b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+        for inst in &block.insts {
+            if inst.name() == "v_cndmask_b32"
+                && let Fields::Valu(v) = &inst.fields
+                && v.src.len() >= 2
+                && matches!(
+                    (constant(&v.src[0]), constant(&v.src[1])),
+                    (Some(0x80), Some(0x40)) | (Some(0x40), Some(0x80))
+                )
+            {
+                return Err("dynamic cull-opaque / cull-non-opaque rayFlags".into());
+            }
+        }
+    }
+
+    let mut bfe_4_2 = HashSet::new();
+    for (_b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+        for inst in &block.insts {
+            if inst.name() == "v_bfe_u32"
+                && let Fields::Valu(v) = &inst.fields
+                && v.src.len() == 3
+                && constant(&v.src[1]) == Some(4)
+                && constant(&v.src[2]) == Some(2)
+                && let [(_, wv)] = inst.writes[..]
+            {
+                bfe_4_2.insert(wv);
+            }
+        }
+    }
+
+    let mut opaque_or = HashSet::new();
+    for (_b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+        for inst in &block.insts {
+            if inst.name() == "v_and_or_b32"
+                && let Fields::Valu(v) = &inst.fields
+                && v.src.len() == 3
+                && (constant(&v.src[0]) == Some(1) || constant(&v.src[1]) == Some(1))
+                && inst.reads.iter().any(|(_, val)| bfe_4_2.contains(val))
+                && let [(_, wv)] = inst.writes[..]
+            {
+                opaque_or.insert(wv);
+            }
+        }
+    }
+
+    if opaque_or.is_empty() {
+        return Ok((OpaqueMode::ForceOpaque, None));
+    }
+
+    // Collect every instruction in W that reads an `opaque_or` value (excluding masked self-reads
+    // when the destination VGPR is overwritten).
+    let mut cmps: Vec<(usize, usize, &Inst, bool)> = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let op_reads = crate::ir::operand_reads(p, inst);
+            let reads_opaque = inst
+                .reads
+                .iter()
+                .any(|(r, val)| op_reads.contains(r) && opaque_or.contains(val));
+            if !reads_opaque {
+                continue;
+            }
+            let eq_one = match inst.name() {
+                "v_cmp_eq_u32" | "v_cmpx_eq_u32" => true,
+                "v_cmp_ne_u32" | "v_cmpx_ne_u32" => false,
+                other => {
+                    return Err(format!(
+                        "unrecognized IsOpaque consumer {other} at {:#x}",
+                        inst.machine.offset
+                    ));
+                }
+            };
+            let Fields::Valu(v) = &inst.fields else {
+                return Err("non-VALU IsOpaque compare".into());
+            };
+            if !plain_valu(v)
+                || v.src.len() != 2
+                || (constant(&v.src[0]) != Some(1) && constant(&v.src[1]) != Some(1))
+            {
+                return Err(format!(
+                    "unexpected IsOpaque compare operands at {:#x}",
+                    inst.machine.offset
+                ));
+            }
+            cmps.push((b, i, inst, eq_one));
+        }
+    }
+
+    let [(b_cmp, i_cmp, cmp_inst, eq_one)] = cmps.as_slice() else {
+        return Err(format!(
+            "ambiguous or missing IsOpaque compare ({} sites)",
+            cmps.len()
+        ));
+    };
+
+    // Helper: check whether EXEC is only monotonically narrowed (never restored via s_mov/s_or)
+    // across a slice of instructions.
+    let only_narrows_exec = |slice: &[Inst]| -> bool {
+        slice.iter().all(|inst| {
+            inst.write(Reg::S(EXEC)).is_none()
+                || inst.name().starts_with("v_cmpx_")
+                || matches!(
+                    inst.name(),
+                    "s_and_saveexec_b32" | "s_and_b32" | "s_andn2_b32"
+                )
+        })
+    };
+
+    let exec_gated = if *b_cmp == b_tri {
+        // Inside `b_tri`: check if `cmp_inst` narrows EXEC before `v_rcp_f32` without subsequent
+        // EXEC restore in `b_tri`.
+        if let Some(rcp_i) = rcp_in_btri
+            && *i_cmp < rcp_i
+        {
+            let insts = &p.blocks[b_tri].insts;
+            if cmp_inst.name().starts_with("v_cmpx_") {
+                only_narrows_exec(&insts[i_cmp + 1..])
+            } else if let [(_, s_val)] = cmp_inst.writes[..] {
+                insts[i_cmp + 1..rcp_i]
+                    .iter()
+                    .enumerate()
+                    .find(|(_, si)| {
+                        si.name() == "s_and_saveexec_b32"
+                            && si.reads.iter().any(|(_, rv)| *rv == s_val)
+                    })
+                    .is_some_and(|(rel, _)| only_narrows_exec(&insts[i_cmp + 1 + rel + 1..]))
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        // Dominating leaf-dispatch predecessor block before `b_tri`: must narrow EXEC and branch
+        // around `b_tri` via `s_cbranch_execz` (`not_taken` dominating `b_tri`), with no EXEC
+        // restore along blocks between `not_taken` and `b_tri`.
+        if !cfg.dominates(*b_cmp, b_tri) {
+            return Err("IsOpaque compare outside b_tri does not dominate b_tri".into());
+        }
+        let block = &p.blocks[*b_cmp];
+        let crate::ir::Exit::Branch { taken, not_taken } = block.exit else {
+            return Err("IsOpaque predecessor block does not end in conditional branch".into());
+        };
+        let ends_execz = block
+            .insts
+            .last()
+            .is_some_and(|last| last.name() == "s_cbranch_execz");
+        if !ends_execz || taken == not_taken || !cfg.dominates(not_taken, b_tri) {
+            return Err(
+                "IsOpaque predecessor branch does not guard b_tri via s_cbranch_execz".into(),
+            );
+        }
+        let narrowed_in_block = if cmp_inst.name().starts_with("v_cmpx_") {
+            only_narrows_exec(&block.insts[i_cmp + 1..])
+        } else if let [(_, s_val)] = cmp_inst.writes[..] {
+            block.insts[i_cmp + 1..]
+                .iter()
+                .enumerate()
+                .find(|(_, si)| {
+                    si.name() == "s_and_saveexec_b32" && si.reads.iter().any(|(_, rv)| *rv == s_val)
+                })
+                .is_some_and(|(rel, _)| only_narrows_exec(&block.insts[i_cmp + 1 + rel + 1..]))
+        } else {
+            false
+        };
+        if !narrowed_in_block {
+            return Err("IsOpaque predecessor compare does not narrow EXEC".into());
+        }
+        // Check all blocks on paths from `not_taken` to `b_tri` (excluding `b_tri` itself) only
+        // further narrow EXEC.
+        let mut can_reach_btri = vec![false; p.blocks.len()];
+        let mut rev_stack = vec![b_tri];
+        can_reach_btri[b_tri] = true;
+        while let Some(cur) = rev_stack.pop() {
+            if cur == not_taken {
+                continue;
+            }
+            for &pred in &p.blocks[cur].preds {
+                if w[pred] && cfg.dominates(not_taken, pred) && !can_reach_btri[pred] {
+                    can_reach_btri[pred] = true;
+                    rev_stack.push(pred);
+                }
+            }
+        }
+        let between_ok = (0..p.blocks.len())
+            .filter(|&b| b != b_tri && can_reach_btri[b])
+            .all(|b| only_narrows_exec(&p.blocks[b].insts));
+        if !between_ok {
+            return Err("EXEC restored between IsOpaque guard and b_tri".into());
+        }
+        true
+    };
+
+    if exec_gated {
+        if *eq_one {
+            Ok((OpaqueMode::CullNonOpaque, Some(cmp_inst.machine.offset)))
+        } else {
+            // `TraceRayInlineNoAHS` + `RAY_FLAG_CULL_OPAQUE`: D3D12 forbids combining
+            // `CULL_OPAQUE | FORCE_OPAQUE`, and `CULL_OPAQUE` without a candidate `Proceed`
+            // commit loop leaves non-opaque hits uncommitted. Reject conservatively to fall back
+            // to software BVH.
+            Err("cull-opaque traversal cannot be lowered without a candidate commit loop".into())
+        }
+    } else if *b_cmp == b_tri && cmp_inst.name() == "v_cmp_eq_u32" && *eq_one {
+        Ok((
+            OpaqueMode::DynamicNonOpaqueCandidate,
+            Some(cmp_inst.machine.offset),
+        ))
+    } else {
+        Err("unrecognized IsOpaque guard pattern".into())
+    }
+}
+
+struct InnerLoop {
+    v_cond_outer: u8,
+    v_cond_inner: u8,
+    has_cmpx_latch: bool,
+    b_c3_not_taken: Option<usize>,
+    mask: Vec<bool>,
 }
 
 fn find_inner_loop_and_cond(
@@ -821,12 +1382,66 @@ fn find_inner_loop_and_cond(
     e: usize,
     leaf: &Inst,
     b_tri: usize,
-) -> Result<Option<(u8, Vec<bool>)>, String> {
+) -> Result<InnerLoop, String> {
+    let (leaf_b, _) = p
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, blk)| {
+            blk.insts
+                .iter()
+                .any(|i| i.machine.offset == leaf.machine.offset)
+        })
+        .ok_or("leaf block missing")?;
+
+    // Find the outer `loopCond` VGPR tested against 0 at `E`.
+    let mut outer_conds = Vec::new();
+    for inst in &p.blocks[e].insts {
+        if matches!(inst.name(), "v_cmp_ne_u32" | "v_cmp_eq_u32")
+            && let Fields::Valu(v) = &inst.fields
+            && plain_valu(v)
+            && v.src.len() == 2
+        {
+            if constant(&v.src[0]) == Some(0)
+                && let Operand::Vector { reg, dwords: 1 } = v.src[1]
+            {
+                outer_conds.push(reg);
+            } else if constant(&v.src[1]) == Some(0)
+                && let Operand::Vector { reg, dwords: 1 } = v.src[0]
+            {
+                outer_conds.push(reg);
+            }
+        }
+    }
+    outer_conds.sort_unstable();
+    outer_conds.dedup();
+    let [v_cond_outer] = outer_conds.as_slice() else {
+        return Err("outer loop header does not uniquely check traversal loopCond".into());
+    };
+
+    // Locate the strictly-nested inner `Traverse_Step` loop within W containing `leaf_b` and `b_tri`.
+    let mut inner: Option<Vec<bool>> = None;
+    for &(h, ref mask, _) in &cfg.loops {
+        if h != e
+            && w[h]
+            && mask[b_tri]
+            && mask[leaf_b]
+            && mask.iter().enumerate().all(|(b, &m)| !m || w[b])
+        {
+            inner = Some(mask.clone());
+            break;
+        }
+    }
+    let Some(inner_mask) = inner else {
+        return Err("missing inner Traverse_Step loop".into());
+    };
+
     let mut latches = Vec::new();
-    for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+    for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| inner_mask[*b]) {
         for inst in &block.insts {
             if inst.name() == "v_cmpx_ne_u32"
                 && let Fields::Valu(v) = &inst.fields
+                && plain_valu(v)
                 && v.src.len() == 2
                 && constant(&v.src[0]) == Some(3)
                 && let Operand::Vector { reg, dwords: 1 } = v.src[1]
@@ -835,50 +1450,82 @@ fn find_inner_loop_and_cond(
             }
         }
     }
-    if latches.is_empty() {
-        return Ok(None);
-    }
     if latches.len() > 1 {
         return Err("multiple Traverse_Step loop latches".into());
     }
-    let (b_latch, v_cond) = latches[0];
-    // Find the strictly-nested loop within W containing b_tri, leaf, and b_latch (and not E).
-    let (leaf_b, _) = p
-        .blocks
-        .iter()
-        .enumerate()
-        .find(|(_, blk)| blk.insts.iter().any(|i| i.machine.offset == leaf.machine.offset))
-        .ok_or("leaf block missing")?;
-    let mut inner: Option<Vec<bool>> = None;
-    for &(h, ref mask, _) in &cfg.loops {
-        if h != e && w[h] && mask[b_latch] && mask[b_tri] && mask[leaf_b] && mask.iter().enumerate().all(|(b, &m)| !m || w[b]) {
-            inner = Some(mask.clone());
-            break;
+    if let [(_b_latch, reg)] = latches.as_slice() {
+        return Ok(InnerLoop {
+            v_cond_outer: *v_cond_outer,
+            v_cond_inner: *reg,
+            has_cmpx_latch: true,
+            b_c3_not_taken: None,
+            mask: inner_mask,
+        });
+    }
+
+    // When `SKIP_PROCEDURAL_PRIMITIVES` + closest-hit leaves `loopCond == 3` invariant across the
+    // step body, DXC CSEs `v_cmp_eq_u32 _, 3, v_cond_inner` (dominating `leaf_b` and `b_tri`) with
+    // the inner loop latch.
+    let mut eq3_guards = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| inner_mask[*b]) {
+        if !cfg.dominates(b, leaf_b) || !cfg.dominates(b, b_tri) {
+            continue;
+        }
+        let crate::ir::Exit::Branch { taken, not_taken } = block.exit else {
+            continue;
+        };
+        if taken == not_taken
+            || !block
+                .insts
+                .last()
+                .is_some_and(|i| i.name() == "s_cbranch_execz")
+            || !cfg.dominates(not_taken, leaf_b)
+            || !cfg.dominates(not_taken, b_tri)
+        {
+            continue;
+        }
+        for inst in &block.insts {
+            if matches!(inst.name(), "v_cmp_eq_u32" | "v_cmpx_eq_u32")
+                && let Fields::Valu(v) = &inst.fields
+                && plain_valu(v)
+                && v.src.len() == 2
+                && constant(&v.src[0]) == Some(3)
+                && let Operand::Vector { reg, dwords: 1 } = v.src[1]
+            {
+                eq3_guards.push((reg, not_taken));
+            }
         }
     }
-    let Some(inner_mask) = inner else {
-        return Err("cannot isolate inner traversal loop".into());
+    let [(v_cond_inner, not_taken)] = eq3_guards.as_slice() else {
+        return Err("missing inner Traverse_Step loop latch on loopCond == 3".into());
     };
-    // Verify outer loop header E tests `0 != v_cond`.
-    let tests_cond_at_e = p.blocks[e].insts.iter().any(|inst| {
-        matches!(inst.name(), "v_cmp_ne_u32" | "v_cmp_eq_u32")
-            && matches!(&inst.fields, Fields::Valu(v) if v.src.len() == 2 && constant(&v.src[0]) == Some(0) && v.src[1] == (Operand::Vector { reg: v_cond, dwords: 1 }))
-    });
-    if !tests_cond_at_e {
-        return Err("outer loop header does not check traversal loopCond".into());
-    }
-    Ok(Some((v_cond, inner_mask)))
+
+    Ok(InnerLoop {
+        v_cond_outer: *v_cond_outer,
+        v_cond_inner: *v_cond_inner,
+        has_cmpx_latch: false,
+        b_c3_not_taken: Some(*not_taken),
+        mask: inner_mask,
+    })
 }
 
 fn verify_no_ahs_wrapper(
     p: &Program,
     w: &[bool],
     e: usize,
-    inner: &[bool],
+    inner_loop: &InnerLoop,
     b_tri: usize,
-    v_cond: u8,
+    opaque_cmp_offset: Option<usize>,
 ) -> Result<(), String> {
-    let e_preds_in_w: Vec<usize> = p.blocks[e].preds.iter().copied().filter(|&q| w[q]).collect();
+    let inner = &inner_loop.mask;
+    let is_cond_reg = |r: u8| r == inner_loop.v_cond_outer || r == inner_loop.v_cond_inner;
+
+    let e_preds_in_w: Vec<usize> = p.blocks[e]
+        .preds
+        .iter()
+        .copied()
+        .filter(|&q| w[q])
+        .collect();
     for &b_back in &e_preds_in_w {
         if inner[b_back] || b_back == e {
             continue;
@@ -902,7 +1549,12 @@ fn verify_no_ahs_wrapper(
 
     // Outside inner loop inside W, forbid any memory load/store/LDS or testing loopCond == 1/2
     // or writing candidate/hit state.
-    for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b] && !inner[*b]) {
+    for (b, block) in p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(b, _)| w[*b] && !inner[*b])
+    {
         if e_preds_in_w.contains(&b) && b != e {
             continue;
         }
@@ -924,7 +1576,7 @@ fn verify_no_ahs_wrapper(
             if matches!(name, "v_cmp_eq_u32" | "v_cmp_ne_u32")
                 && let Fields::Valu(v) = &inst.fields
                 && v.src.len() == 2
-                && v.src[1] == (Operand::Vector { reg: v_cond, dwords: 1 })
+                && matches!(v.src[1], Operand::Vector { reg, dwords: 1 } if is_cond_reg(reg))
                 && matches!(constant(&v.src[0]), Some(1 | 2))
             {
                 return Err(format!(
@@ -937,13 +1589,18 @@ fn verify_no_ahs_wrapper(
                 Fields::Sopp { .. } => true,
                 Fields::Sop { .. } => matches!(
                     name,
-                    "s_mov_b32" | "s_and_saveexec_b32" | "s_xor_b32" | "s_andn2_b32" | "s_or_b32" | "s_and_b32"
+                    "s_mov_b32"
+                        | "s_and_saveexec_b32"
+                        | "s_xor_b32"
+                        | "s_andn2_b32"
+                        | "s_or_b32"
+                        | "s_and_b32"
                 ),
                 Fields::Valu(v) => {
                     let is_cond_cmp = matches!(name, "v_cmp_ne_u32" | "v_cmp_eq_u32")
                         && v.src.len() == 2
                         && ((constant(&v.src[0]) == Some(0)
-                            && v.src[1] == (Operand::Vector { reg: v_cond, dwords: 1 }))
+                            && matches!(v.src[1], Operand::Vector { reg, dwords: 1 } if is_cond_reg(reg)))
                             || constant(&v.src[0]) == Some(u32::MAX));
                     let is_const_mov = name == "v_mov_b32"
                         && v.src.len() == 1
@@ -967,43 +1624,211 @@ fn verify_no_ahs_wrapper(
 
     // Also verify nowhere inside inner loop (outside b_tri, where the VGPR may hold scratch temps)
     // compares v_cond against 1 or 2.
-    for (_b, block) in p.blocks.iter().enumerate().filter(|(b, _)| inner[*b] && *b != b_tri) {
+    for (_b, block) in p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(b, _)| inner[*b] && *b != b_tri)
+    {
         for inst in &block.insts {
+            if Some(inst.machine.offset) == opaque_cmp_offset {
+                continue;
+            }
             if matches!(inst.name(), "v_cmp_eq_u32" | "v_cmp_ne_u32")
                 && let Fields::Valu(v) = &inst.fields
                 && v.src.len() == 2
-                && v.src[1] == (Operand::Vector { reg: v_cond, dwords: 1 })
+                && matches!(v.src[1], Operand::Vector { reg, dwords: 1 } if is_cond_reg(reg))
                 && matches!(constant(&v.src[0]), Some(1 | 2))
             {
-                return Err(format!("walk tests candidate state at {:#x}", inst.machine.offset));
+                return Err(format!(
+                    "walk tests candidate state at {:#x}",
+                    inst.machine.offset
+                ));
             }
         }
     }
     Ok(())
 }
 
+/// Verifies every SSA write feeding `loopCond` inside `inner` (outside `b_tri`'s final commit
+/// transition) is a standard XDXR state transition (`0 | 2 | 3 | 4` mov, `3`/`4` select, or
+/// `== 4` -> `3` reset), rejecting `XDXR_ENABLE_ITERATION_LIMIT` / `SetMaxNumIterations(N)`
+/// early-exit clamps (`v_cndmask_b32 0, v_cond, ...`).
+fn verify_inner_cond_transitions(
+    p: &Program,
+    cfg: &CfgInfo,
+    w: &[bool],
+    inner_loop: &InnerLoop,
+    leaf: &Inst,
+    b_tri: usize,
+) -> Result<(), String> {
+    let inner = &inner_loop.mask;
+    let is_cond_reg = |r: u8| r == inner_loop.v_cond_outer || r == inner_loop.v_cond_inner;
+    let (leaf_b, _) = p
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, blk)| {
+            blk.insts
+                .iter()
+                .any(|i| i.machine.offset == leaf.machine.offset)
+        })
+        .ok_or("leaf block missing")?;
+
+    let mut inner_phi: HashMap<Value, &[Value]> = HashMap::new();
+    let mut inner_inst: HashMap<Value, (usize, &Inst)> = HashMap::new();
+    let mut w_sdef: HashMap<Value, &Inst> = HashMap::new();
+
+    for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+        if inner[b] {
+            for ph in &block.phis {
+                inner_phi.insert(ph.value, &ph.args);
+            }
+        }
+        for inst in &block.insts {
+            for &(wr, wv) in &inst.writes {
+                if inner[b] {
+                    inner_inst.insert(wv, (b, inst));
+                }
+                if matches!(wr, Reg::S(_)) {
+                    w_sdef.insert(wv, inst);
+                }
+            }
+        }
+    }
+
+    let b_tri_final = p.blocks[b_tri]
+        .insts
+        .iter()
+        .rfind(|i| i.write(Reg::V(inner_loop.v_cond_inner)).is_some())
+        .and_then(|i| i.write(Reg::V(inner_loop.v_cond_inner)));
+
+    let mut work = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
+        for inst in &block.insts {
+            if matches!(
+                inst.name(),
+                "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmpx_ne_u32"
+            ) && let Fields::Valu(v) = &inst.fields
+                && v.src.len() == 2
+            {
+                let pair = match (&v.src[0], &v.src[1]) {
+                    (c, Operand::Vector { reg, dwords: 1 })
+                    | (Operand::Vector { reg, dwords: 1 }, c) => constant(c).map(|k| (k, *reg)),
+                    _ => None,
+                };
+                let Some((k, reg)) = pair else { continue };
+                let is_outer_zero_cmp = !inner[b] && k == 0 && is_cond_reg(reg);
+                let is_inner_latch = inner[b]
+                    && inst.name() == "v_cmpx_ne_u32"
+                    && k == 3
+                    && reg == inner_loop.v_cond_inner;
+                let is_step_guard = inner[b]
+                    && matches!(inst.name(), "v_cmp_eq_u32" | "v_cmpx_eq_u32")
+                    && k == 3
+                    && reg == inner_loop.v_cond_inner
+                    && cfg.dominates(b, leaf_b);
+                if (is_outer_zero_cmp || is_inner_latch || is_step_guard)
+                    && let Some(rv) = inst.read(Reg::V(reg))
+                {
+                    work.push(rv);
+                }
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    while let Some(val) = work.pop() {
+        if !visited.insert(val) || Some(val) == b_tri_final {
+            continue;
+        }
+        if let Some(args) = inner_phi.get(&val) {
+            work.extend(args.iter().copied());
+            continue;
+        }
+        let Some(&(_b_def, inst)) = inner_inst.get(&val) else {
+            // Defined outside `inner` (outer wrapper / entry initialization).
+            continue;
+        };
+        let allowed = match (inst.name(), &inst.fields) {
+            ("v_mov_b32", Fields::Valu(v)) if plain_valu(v) && v.src.len() == 1 => match v.src[0] {
+                ref op if matches!(constant(op), Some(0 | 2 | 3 | 4)) => true,
+                Operand::Vector { reg, dwords: 1 } => {
+                    if let Some(prev) = inst.read(Reg::V(reg)) {
+                        work.push(prev);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            ("v_cndmask_b32", Fields::Valu(v)) if plain_valu(v) && v.src.len() >= 2 => {
+                match (constant(&v.src[0]), constant(&v.src[1])) {
+                    (Some(3), Some(4)) | (Some(4), Some(3)) => true,
+                    (None, Some(3)) => {
+                        if let Operand::Vector {
+                            reg: r_prev,
+                            dwords: 1,
+                        } = v.src[0]
+                            && is_reset_cndmask_preserving_reg(&w_sdef, inst, v, r_prev)
+                            && let Some(prev) = inst.read(Reg::V(r_prev))
+                        {
+                            work.push(prev);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    (Some(3), None) => {
+                        if let Operand::Vector {
+                            reg: r_prev,
+                            dwords: 1,
+                        } = v.src[1]
+                            && is_reset_cndmask_preserving_reg(&w_sdef, inst, v, r_prev)
+                            && let Some(prev) = inst.read(Reg::V(r_prev))
+                        {
+                            work.push(prev);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(format!(
+                "non-standard loopCond transition {} at {:#x} (possible iteration limit)",
+                inst.name(),
+                inst.machine.offset
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 fn extract_commit_and_flags(
     p: &Program,
     w: &[bool],
-    _e: usize,
     b_tri: usize,
     tri_ctx: &TriangleCtx,
     ray: &[u8; 7],
-    inner_loop: Option<&(u8, Vec<bool>)>,
+    inner_loop: &InnerLoop,
 ) -> Result<(u32, u8, bool), String> {
     let insts = &p.blocks[b_tri].insts;
+    let v_cond = inner_loop.v_cond_inner;
 
-    // 1. Check the final `v_cond` write in b_tri -> determine FORCE_OPAQUE and ACCEPT_FIRST_HIT.
-    // (Earlier writes to `v_cond` inside b_tri are dead temporary scratch register reuse.)
-    let (force_opaque, accept_first_hit) = if let Some(&(v_cond, _)) = inner_loop {
-        let final_write = insts
-            .iter()
-            .rfind(|i| i.write(Reg::V(v_cond)).is_some())
-            .ok_or("missing loopCond write in triangle block")?;
-        let mut consts = BTreeSet::new();
+    // 1. Check `v_cond` state at end of `b_tri` -> determine opacity & `ACCEPT_FIRST_HIT`.
+    let mut consts = BTreeSet::new();
+    if let Some(final_write) = insts.iter().rfind(|i| i.write(Reg::V(v_cond)).is_some()) {
         match final_write.name() {
             "v_mov_b32" => {
                 if let Fields::Valu(v) = &final_write.fields
+                    && plain_valu(v)
                     && let Some(k) = v.src.first().and_then(constant)
                 {
                     consts.insert(k);
@@ -1013,6 +1838,7 @@ fn extract_commit_and_flags(
             }
             "v_cndmask_b32" => {
                 if let Fields::Valu(v) = &final_write.fields
+                    && plain_valu(v)
                     && v.src.len() >= 2
                     && let (Some(a), Some(b)) = (constant(&v.src[0]), constant(&v.src[1]))
                 {
@@ -1024,98 +1850,254 @@ fn extract_commit_and_flags(
             }
             other => return Err(format!("unexpected v_cond write {other} in triangle block")),
         }
-        let has_0 = consts.contains(&0);
-        let has_1 = consts.contains(&1);
-        let has_3 = consts.contains(&3);
-        let only_013 = consts.iter().all(|c| matches!(c, 0 | 1 | 3));
-        if consts.is_empty() || !only_013 || !has_3 {
-            return Err(format!("unexpected loopCond values {consts:?} in triangle block"));
+    } else if !inner_loop.has_cmpx_latch
+        && let Some(not_taken) = inner_loop.b_c3_not_taken
+    {
+        // `loopCond` was proven `== 3` at the dominating step guard; ensure nothing on paths from
+        // `not_taken` to `b_tri` wrote `v_cond`.
+        let mut seen = vec![false; p.blocks.len()];
+        let mut rev = vec![b_tri];
+        seen[b_tri] = true;
+        while let Some(cur) = rev.pop() {
+            if p.blocks[cur]
+                .insts
+                .iter()
+                .any(|i| i.write(Reg::V(v_cond)).is_some())
+            {
+                return Err("v_cond modified between step guard and triangle block".into());
+            }
+            if cur == not_taken {
+                continue;
+            }
+            for &pred in &p.blocks[cur].preds {
+                if w[pred] && inner_loop.mask[pred] && !seen[pred] {
+                    seen[pred] = true;
+                    rev.push(pred);
+                }
+            }
         }
-        if has_1 != tri_ctx.is_opaque_check {
-            return Err("inconsistent opacity branch vs loopCond=1".into());
-        }
-        (!tri_ctx.is_opaque_check, has_0)
+        consts.insert(3);
     } else {
-        if tri_ctx.is_opaque_check {
-            return Err("non-opaque check without Proceed loop".into());
+        return Err("missing loopCond write in triangle block".into());
+    }
+
+    let has_0 = consts.contains(&0);
+    let has_1 = consts.contains(&1);
+    let has_3 = consts.contains(&3);
+    let only_013 = consts.iter().all(|c| matches!(c, 0 | 1 | 3));
+    if consts.is_empty() || !only_013 || !has_3 {
+        return Err(format!(
+            "unexpected loopCond values {consts:?} in triangle block"
+        ));
+    }
+
+    let (force_opaque, cull_non_opaque) = match tri_ctx.opaque {
+        OpaqueMode::ForceOpaque => {
+            if has_1 {
+                return Err("unexpected loopCond=1 without IsOpaque check".into());
+            }
+            (true, false)
         }
-        // Single-loop synthetic walk without inner v_cond: check if loop ends early on hit or closest-hit.
-        let mut accept_first = false;
-        for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
-            let _ = (b, block);
+        OpaqueMode::CullNonOpaque => {
+            if has_1 {
+                return Err("unexpected loopCond=1 under CULL_NON_OPAQUE guard".into());
+            }
+            (false, true)
         }
-        let _ = &mut accept_first;
-        (true, false)
+        OpaqueMode::DynamicNonOpaqueCandidate => {
+            if !has_1 {
+                return Err("inconsistent IsOpaque check without loopCond=1".into());
+            }
+            (false, false)
+        }
     };
+    let accept_first_hit = has_0;
 
     // 2. Check for tmax (ray[0]) conditional update in b_tri.
     let mut has_t_commit = false;
     for inst in insts {
         if inst.name() == "v_cndmask_b32"
-            && let Some(_) = inst.write(Reg::V(ray[0]))
+            && inst.write(Reg::V(ray[0])).is_some()
             && let Fields::Valu(v) = &inst.fields
             && plain_valu(v)
             && v.src.len() >= 2
-            && (v.src[0] == (Operand::Vector { reg: ray[0], dwords: 1 })
-                || v.src[1] == (Operand::Vector { reg: ray[0], dwords: 1 }))
+            && (v.src[0]
+                == (Operand::Vector {
+                    reg: ray[0],
+                    dwords: 1,
+                })
+                || v.src[1]
+                    == (Operand::Vector {
+                        reg: ray[0],
+                        dwords: 1,
+                    }))
         {
             has_t_commit = true;
         }
     }
 
-    // 3. Find the committed Hit pointer register `v_hit` updated via `v_cndmask_b32 v_hit, new_ptr, v_hit, _`.
-    let loop_cond_reg = inner_loop.map(|&(r, _)| r);
-    let mut hit_candidates = Vec::new();
+    // 3. Propagate `tmin_cmp` polarity (+1: `hitT >= tmin`, -1: `hitT < tmin`) through scalar
+    // boolean instructions in `b_tri` to verify lower-bound enforcement on the hit commit select.
+    let mut pol: HashMap<Value, i8> = HashMap::new();
+    pol.insert(tri_ctx.tmin_cmp_val, tri_ctx.tmin_polarity);
+    for inst in insts {
+        let Fields::Sop { src, .. } = &inst.fields else {
+            continue;
+        };
+        let Some(&(_, wv)) = inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_))) else {
+            continue;
+        };
+        let src_pol = |op: &Operand| -> Option<i8> {
+            match *op {
+                Operand::Scalar { code, dwords: 1 } => {
+                    inst.read(Reg::S(code)).and_then(|rv| pol.get(&rv).copied())
+                }
+                _ => None,
+            }
+        };
+        let op_is_exec = |op: &Operand| {
+            matches!(
+                *op,
+                Operand::Scalar {
+                    code: EXEC,
+                    dwords: 1
+                }
+            )
+        };
+        let out_pol = match inst.name() {
+            "s_mov_b32" => src.first().and_then(src_pol),
+            "s_not_b32" => src.first().and_then(src_pol).map(|x| -x),
+            "s_xor_b32" if src.len() == 2 => {
+                if constant(&src[0]) == Some(u32::MAX) {
+                    src_pol(&src[1]).map(|x| -x)
+                } else if constant(&src[1]) == Some(u32::MAX) {
+                    src_pol(&src[0]).map(|x| -x)
+                } else {
+                    None
+                }
+            }
+            "s_or_b32" if src.len() == 2 => {
+                let (p0, p1) = (src_pol(&src[0]), src_pol(&src[1]));
+                ((p0 == Some(-1) || p1 == Some(-1)) && p0 != Some(1) && p1 != Some(1)).then_some(-1)
+            }
+            "s_and_b32" if src.len() == 2 => {
+                let (p0, p1) = (src_pol(&src[0]), src_pol(&src[1]));
+                if (p0 == Some(1) || p1 == Some(1)) && p0 != Some(-1) && p1 != Some(-1) {
+                    Some(1)
+                } else if op_is_exec(&src[0]) {
+                    p1
+                } else if op_is_exec(&src[1]) {
+                    p0
+                } else {
+                    None
+                }
+            }
+            "s_andn2_b32" if src.len() == 2 => {
+                let (p0, p1) = (src_pol(&src[0]), src_pol(&src[1]));
+                if constant(&src[0]) == Some(u32::MAX) || op_is_exec(&src[0]) {
+                    p1.map(|x| -x)
+                } else if p0 != Some(-1) && p1 != Some(1) && (p0 == Some(1) || p1 == Some(-1)) {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            "s_orn2_b32" if src.len() == 2 => {
+                let (p0, p1) = (src_pol(&src[0]), src_pol(&src[1]));
+                if p0 != Some(1) && p1 != Some(-1) && (p0 == Some(-1) || p1 == Some(1)) {
+                    Some(-1)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(p_out) = out_pol {
+            pol.insert(wv, p_out);
+        }
+    }
+
+    // 4. Find the committed Hit pointer register `v_hit` updated via `v_cndmask_b32`.
+    let is_dyn_non_opaque = tri_ctx.opaque == OpaqueMode::DynamicNonOpaqueCandidate;
+    let mut hit_candidates: Vec<(u8, bool)> = Vec::new();
     for inst in insts {
         if inst.name() != "v_cndmask_b32" {
             continue;
         }
-        let Some(&Operand::Vector { reg: dst, dwords: 1 }) =
-            (match &inst.fields { Fields::Valu(v) => v.dst.as_ref(), _ => None })
+        let Fields::Valu(v) = &inst.fields else {
+            continue;
+        };
+        let Some(&Operand::Vector {
+            reg: dst,
+            dwords: 1,
+        }) = v.dst.as_ref()
         else {
             continue;
         };
-        if dst == ray[0] || Some(dst) == loop_cond_reg {
+        if dst == ray[0]
+            || dst == inner_loop.v_cond_inner
+            || dst == inner_loop.v_cond_outer
+            || !plain_valu(v)
+            || v.src.len() < 2
+        {
             continue;
         }
-        let Fields::Valu(v) = &inst.fields else { continue };
-        if !plain_valu(v) || v.src.len() < 2 {
-            continue;
-        }
-        let this = Operand::Vector { reg: dst, dwords: 1 };
-        let other = if v.src[1] == this {
-            v.src[0]
-        } else if v.src[0] == this {
-            v.src[1]
+        let this = Operand::Vector {
+            reg: dst,
+            dwords: 1,
+        };
+        let (other, expected_pol) = if v.src[1] == this && v.src[0] != this {
+            (v.src[0], -1)
+        } else if v.src[0] == this && v.src[1] != this {
+            (v.src[1], 1)
         } else {
             continue;
         };
-        let Operand::Vector { reg: src_r, dwords: 1 } = other else { continue };
-        if let Some(src_v) = inst.read(Reg::V(src_r)) {
-            if src_v == tri_ctx.val_hit_t {
-                continue;
-            }
-            // Trace one step if opaque pre-select (like v_no_opaque: v23 = cndmask(v4, v43, isOpaque)).
-            let is_opaque_preselect = insts.iter().any(|pre| {
-                pre.name() == "v_cndmask_b32"
-                    && pre.write(Reg::V(src_r)) == Some(src_v)
-                    && matches!(&pre.fields, Fields::Valu(pv) if pv.src.len() >= 2 && pv.src[..2].contains(&this))
-            });
-            if tri_ctx.is_opaque_check && !is_opaque_preselect {
-                continue;
-            }
-            hit_candidates.push(dst);
+        let Operand::Vector {
+            reg: src_r,
+            dwords: 1,
+        } = other
+        else {
+            continue;
+        };
+        let Some(src_v) = inst.read(Reg::V(src_r)) else {
+            continue;
+        };
+        if src_v == tri_ctx.val_hit_t {
+            continue;
         }
+        let is_opaque_preselect = insts.iter().any(|pre| {
+            pre.name() == "v_cndmask_b32"
+                && pre.write(Reg::V(src_r)) == Some(src_v)
+                && matches!(&pre.fields, Fields::Valu(pv) if pv.src.len() >= 2 && pv.src[..2].contains(&this))
+        });
+        if is_dyn_non_opaque && !is_opaque_preselect {
+            continue;
+        }
+        let polarity_ok = inst
+            .read(cndmask_cond_reg(v))
+            .and_then(|mv| pol.get(&mv).copied())
+            == Some(expected_pol);
+        hit_candidates.push((dst, polarity_ok));
     }
-    hit_candidates.sort_unstable();
-    hit_candidates.dedup();
-    let [v_hit] = hit_candidates.as_slice() else {
-        return Err(format!("ambiguous or missing committed Hit register ({hit_candidates:?})"));
+    hit_candidates.sort_unstable_by_key(|x| x.0);
+    hit_candidates.dedup_by_key(|x| x.0);
+    let [(v_hit, polarity_ok)] = hit_candidates.as_slice() else {
+        let regs: Vec<u8> = hit_candidates.iter().map(|x| x.0).collect();
+        return Err(format!(
+            "ambiguous or missing committed Hit register ({regs:?})"
+        ));
     };
+    if !polarity_ok {
+        return Err("tmin comparison does not enforce lower bound on Hit commit".into());
+    }
 
     let mut flags = 0;
     if force_opaque {
         flags |= FORCE_OPAQUE;
+    }
+    if cull_non_opaque {
+        flags |= CULL_NON_OPAQUE;
     }
     if accept_first_hit {
         flags |= ACCEPT_FIRST_HIT_AND_END_SEARCH;
@@ -1125,6 +2107,7 @@ fn extract_commit_and_flags(
 
 fn verify_hit_init_and_single_write(
     p: &Program,
+    cfg: &CfgInfo,
     w: &[bool],
     e: usize,
     b_tri: usize,
@@ -1147,51 +2130,83 @@ fn verify_hit_init_and_single_write(
     }
     // Check there is only 1 commit write (the final v_cndmask_b32 to v_hit) inside b_tri.
     if write_count != 1 {
-        return Err(format!("Hit v{v_hit} has {write_count} writes in triangle block"));
+        return Err(format!(
+            "Hit v{v_hit} has {write_count} writes in triangle block"
+        ));
     }
 
-    // Verify every outside incoming edge into E initializes v_hit to constant 0.
+    // Verify every outside incoming edge into E initializes v_hit to constant 0 in a block
+    // dominating E.
     let ph = p.blocks[e]
         .phis
         .iter()
         .find(|ph| ph.reg == hit_reg)
         .ok_or_else(|| format!("Hit v{v_hit} has no phi at E"))?;
     for (&pred, &arg) in p.blocks[e].preds.iter().zip(&ph.args) {
-        if w[pred] {
+        if w[pred] || !cfg.reachable[pred] {
             continue;
         }
-        if !is_const_zero_value(p, arg, 4) {
+        if !is_const_zero_value(p, cfg, w, e, arg, 4) {
             return Err(format!("Hit v{v_hit} is not initialized to 0 before E"));
         }
     }
     Ok(())
 }
 
-fn is_const_zero_value(p: &Program, val: Value, depth: u8) -> bool {
+fn is_const_zero_value(
+    p: &Program,
+    cfg: &CfgInfo,
+    w: &[bool],
+    e: usize,
+    val: Value,
+    depth: u8,
+) -> bool {
     if depth == 0 {
         return false;
     }
-    for block in &p.blocks {
+    for (b_def, block) in p.blocks.iter().enumerate() {
         if let Some(ph) = block.phis.iter().find(|ph| ph.value == val) {
-            return !ph.args.is_empty() && ph.args.iter().all(|&a| is_const_zero_value(p, a, depth - 1));
+            return !w[b_def]
+                && cfg.dominates(b_def, e)
+                && !ph.args.is_empty()
+                && ph
+                    .args
+                    .iter()
+                    .all(|&a| is_const_zero_value(p, cfg, w, e, a, depth - 1));
         }
         for inst in &block.insts {
             if inst.writes.iter().any(|(_, wv)| *wv == val) {
+                if w[b_def] || !cfg.dominates(b_def, e) {
+                    return false;
+                }
                 return match inst.name() {
-                    "v_mov_b32" | "s_mov_b32" => {
-                        let op = match &inst.fields {
-                            Fields::Valu(v) => v.src.first(),
-                            Fields::Sop { src, .. } => src.first(),
-                            _ => None,
+                    "v_mov_b32" => {
+                        let Fields::Valu(v) = &inst.fields else {
+                            return false;
                         };
-                        match op {
+                        if !plain_valu(v) {
+                            return false;
+                        }
+                        match v.src.first() {
                             Some(o) if constant(o) == Some(0) => true,
-                            Some(Operand::Vector { reg, dwords: 1 }) => {
-                                inst.read(Reg::V(*reg)).is_some_and(|rv| is_const_zero_value(p, rv, depth - 1))
-                            }
-                            Some(Operand::Scalar { code, dwords: 1 }) => {
-                                inst.read(Reg::S(*code)).is_some_and(|rv| is_const_zero_value(p, rv, depth - 1))
-                            }
+                            Some(Operand::Vector { reg, dwords: 1 }) => inst
+                                .read(Reg::V(*reg))
+                                .is_some_and(|rv| is_const_zero_value(p, cfg, w, e, rv, depth - 1)),
+                            Some(Operand::Scalar { code, dwords: 1 }) => inst
+                                .read(Reg::S(*code))
+                                .is_some_and(|rv| is_const_zero_value(p, cfg, w, e, rv, depth - 1)),
+                            _ => false,
+                        }
+                    }
+                    "s_mov_b32" => {
+                        let Fields::Sop { src, .. } = &inst.fields else {
+                            return false;
+                        };
+                        match src.first() {
+                            Some(o) if constant(o) == Some(0) => true,
+                            Some(Operand::Scalar { code, dwords: 1 }) => inst
+                                .read(Reg::S(*code))
+                                .is_some_and(|rv| is_const_zero_value(p, cfg, w, e, rv, depth - 1)),
                             _ => false,
                         }
                     }
@@ -1288,10 +2303,14 @@ fn extract_cull_flags(p: &Program, w: &[bool], val_den: Value) -> Result<u32, St
                 work.extend(ph.args.iter().copied());
             }
         }
-        let Some(&inst) = def_inst.get(&v) else { continue };
+        let Some(&inst) = def_inst.get(&v) else {
+            continue;
+        };
         match inst.name() {
             "v_mul_i32_i24" => {
-                let Fields::Valu(val) = &inst.fields else { continue };
+                let Fields::Valu(val) = &inst.fields else {
+                    continue;
+                };
                 if val.src.len() == 2 {
                     if let Some(c) = constant(&val.src[0]).or_else(|| constant(&val.src[1])) {
                         found_muls.push(c);
@@ -1303,8 +2322,13 @@ fn extract_cull_flags(p: &Program, w: &[bool], val_den: Value) -> Result<u32, St
                     }
                 }
             }
-            "v_bfe_i32" | "v_bfi_b32" | "v_lshlrev_b32" | "v_and_or_b32" | "v_mov_b32"
-            | "s_mov_b32" | "v_readfirstlane_b32" => {
+            "v_bfe_i32"
+            | "v_bfi_b32"
+            | "v_lshlrev_b32"
+            | "v_and_or_b32"
+            | "v_mov_b32"
+            | "s_mov_b32"
+            | "v_readfirstlane_b32" => {
                 for (_, rv) in &inst.reads {
                     work.push(*rv);
                 }
@@ -1319,7 +2343,9 @@ fn extract_cull_flags(p: &Program, w: &[bool], val_den: Value) -> Result<u32, St
         [0] => Ok(0),
         [1] => Ok(CULL_BACK_FACING_TRIANGLES),
         [u32::MAX] => Ok(CULL_FRONT_FACING_TRIANGLES),
-        _ => Err(format!("dynamic or unrecognized cull multipliers {found_muls:?}")),
+        _ => Err(format!(
+            "dynamic or unrecognized cull multipliers {found_muls:?}"
+        )),
     }
 }
 
@@ -1396,13 +2422,18 @@ fn extract_instance_mask(p: &Program, cfg: &CfgInfo, w: &[bool]) -> Result<u32, 
                 && v.src.len() == 2
                 && let [(_, wv)] = inst.writes[..]
             {
-                let other_val = inst.reads.iter().find(|(r, _)| matches!(r, Reg::V(_))).map(|x| x.1);
+                let other_val = inst
+                    .reads
+                    .iter()
+                    .find(|(r, _)| matches!(r, Reg::V(_)))
+                    .map(|x| x.1);
                 and_defs.insert(wv, (v.src[0], other_val));
             }
             if inst.name() == "v_bfe_u32"
                 && let Fields::Valu(v) = &inst.fields
                 && v.src.len() == 3
                 && let (Some(bit), Some(width)) = (constant(&v.src[1]), constant(&v.src[2]))
+                && inst.reads.iter().any(|(_, rv)| global_loaded.contains(rv))
                 && let [(_, wv)] = inst.writes[..]
             {
                 bfe_defs.insert(wv, (bit, width));
@@ -1411,6 +2442,7 @@ fn extract_instance_mask(p: &Program, cfg: &CfgInfo, w: &[bool]) -> Result<u32, 
                 && let Fields::Valu(v) = &inst.fields
                 && v.src.len() == 2
                 && constant(&v.src[0]) == Some(24)
+                && inst.reads.iter().any(|(_, rv)| global_loaded.contains(rv))
                 && let [(_, wv)] = inst.writes[..]
             {
                 shr24_vals.insert(wv);
@@ -1421,36 +2453,51 @@ fn extract_instance_mask(p: &Program, cfg: &CfgInfo, w: &[bool]) -> Result<u32, 
     let mut masks = Vec::new();
     for &b in &meta_region {
         for inst in &p.blocks[b].insts {
-            let Fields::Valu(v) = &inst.fields else { continue };
+            let Fields::Valu(v) = &inst.fields else {
+                continue;
+            };
             if v.src.len() != 2 {
                 continue;
             }
             match inst.name() {
                 // `0x00ffffff < meta`: top byte != 0 => mask == 0xff.
-                "v_cmpx_lt_u32" if constant(&v.src[0]) == Some(0x00ff_ffff) => {
+                "v_cmpx_lt_u32" | "v_cmp_lt_u32" if constant(&v.src[0]) == Some(0x00ff_ffff) => {
                     if let Operand::Vector { reg, dwords: 1 } = v.src[1]
-                        && inst.read(Reg::V(reg)).is_some_and(|rv| global_loaded.contains(&rv))
+                        && inst
+                            .read(Reg::V(reg))
+                            .is_some_and(|rv| global_loaded.contains(&rv))
                     {
                         masks.push(0xff);
                     }
                 }
                 // `0 > (i32)meta`: MSB bit 31 => mask == 0x80.
-                "v_cmpx_gt_i32" if constant(&v.src[0]) == Some(0) => {
+                "v_cmpx_gt_i32" | "v_cmp_gt_i32" if constant(&v.src[0]) == Some(0) => {
                     if let Operand::Vector { reg, dwords: 1 } = v.src[1]
-                        && inst.read(Reg::V(reg)).is_some_and(|rv| global_loaded.contains(&rv))
+                        && inst
+                            .read(Reg::V(reg))
+                            .is_some_and(|rv| global_loaded.contains(&rv))
                     {
                         masks.push(0x80);
                     }
                 }
-                // `v_and_b32 vTmp, op, vMeta` followed by `v_cmpx_ne_u32 exec_lo, 0, vTmp`.
-                "v_cmpx_ne_u32" if constant(&v.src[0]) == Some(0) => {
-                    let Operand::Vector { reg, dwords: 1 } = v.src[1] else { continue };
-                    let Some(rv) = inst.read(Reg::V(reg)) else { continue };
+                // `v_and_b32 vTmp, op, vMeta` followed by `v_cmp[x]_ne_u32 _, 0, vTmp`.
+                "v_cmpx_ne_u32" | "v_cmp_ne_u32" if constant(&v.src[0]) == Some(0) => {
+                    let Operand::Vector { reg, dwords: 1 } = v.src[1] else {
+                        continue;
+                    };
+                    let Some(rv) = inst.read(Reg::V(reg)) else {
+                        continue;
+                    };
                     if let Some((op, src_v)) = and_defs.get(&rv) {
                         if let Some(imm) = constant(op) {
-                            if (imm & 0x00ff_ffff) == 0 && (imm >> 24) != 0 && src_v.is_some_and(|sv| global_loaded.contains(&sv)) {
+                            if (imm & 0x00ff_ffff) == 0
+                                && (imm >> 24) != 0
+                                && src_v.is_some_and(|sv| global_loaded.contains(&sv))
+                            {
                                 masks.push(imm >> 24);
-                            } else if src_v.is_some_and(|sv| shr24_vals.contains(&sv)) && (1..=0xff).contains(&imm) {
+                            } else if src_v.is_some_and(|sv| shr24_vals.contains(&sv))
+                                && (1..=0xff).contains(&imm)
+                            {
                                 masks.push(imm);
                             } else if let Some(sv) = src_v
                                 && let Some(&(bit, width)) = bfe_defs.get(sv)
@@ -1464,7 +2511,9 @@ fn extract_instance_mask(p: &Program, cfg: &CfgInfo, w: &[bool]) -> Result<u32, 
                                 }
                             }
                         } else if matches!(op, Operand::Scalar { .. } | Operand::Vector { .. })
-                            && src_v.is_some_and(|sv| global_loaded.contains(&sv) || shr24_vals.contains(&sv))
+                            && src_v.is_some_and(|sv| {
+                                global_loaded.contains(&sv) || shr24_vals.contains(&sv)
+                            })
                         {
                             return Err("dynamic instance inclusion mask".into());
                         }
@@ -1487,14 +2536,61 @@ fn extract_instance_mask(p: &Program, cfg: &CfgInfo, w: &[bool]) -> Result<u32, 
     masks.dedup();
     match masks.as_slice() {
         [m] if (1..=0xff).contains(m) => Ok(*m),
-        _ => Err(format!("missing or ambiguous instance inclusion mask ({masks:?})")),
+        _ => Err(format!(
+            "missing or ambiguous instance inclusion mask ({masks:?})"
+        )),
+    }
+}
+
+/// Fixed-size register bitset (`u128` SGPRs `0..128` + `[u64; 4]` VGPRs `0..256`) for zero-alloc
+/// post-walk backward liveness.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RegSet {
+    sgpr: u128,
+    vgpr: [u64; 4],
+}
+
+impl RegSet {
+    #[inline]
+    fn insert(&mut self, r: Reg) {
+        match r {
+            Reg::S(c) if c < 128 => self.sgpr |= 1u128 << c,
+            Reg::V(v) => self.vgpr[usize::from(v >> 6)] |= 1u64 << (v & 63),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, r: Reg) {
+        match r {
+            Reg::S(c) if c < 128 => self.sgpr &= !(1u128 << c),
+            Reg::V(v) => self.vgpr[usize::from(v >> 6)] &= !(1u64 << (v & 63)),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn contains(&self, r: Reg) -> bool {
+        match r {
+            Reg::S(c) if c < 128 => (self.sgpr & (1u128 << c)) != 0,
+            Reg::V(v) => (self.vgpr[usize::from(v >> 6)] & (1u64 << (v & 63))) != 0,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: &Self) {
+        self.sgpr |= other.sgpr;
+        for i in 0..4 {
+            self.vgpr[i] |= other.vgpr[i];
+        }
     }
 }
 
 /// Operand-based backward live-in registers at block `x` over blocks reachable from `x`.
-/// Uses `crate::ir::operand_reads` (excluding masked-lane self-reads on writes); exact
-/// predicated liveness is subsequently proved by `sites::lane_checks`.
-fn live_in_after_x(p: &Program, cfg: &CfgInfo, x: usize) -> HashSet<Reg> {
+/// Uses `crate::ir::operand_reads` + `old_reads` (excluding masked-lane self-reads on full writes);
+/// exact predicated liveness is subsequently proved by `sites::lane_checks`.
+fn live_in_after_x(p: &Program, cfg: &CfgInfo, x: usize) -> RegSet {
     let mut after = vec![false; p.blocks.len()];
     let mut work = vec![x];
     after[x] = true;
@@ -1507,7 +2603,7 @@ fn live_in_after_x(p: &Program, cfg: &CfgInfo, x: usize) -> HashSet<Reg> {
         }
     }
 
-    let mut live_in: Vec<HashSet<Reg>> = vec![HashSet::new(); p.blocks.len()];
+    let mut live_in: Vec<RegSet> = vec![RegSet::default(); p.blocks.len()];
     let mut changed = true;
     while changed {
         changed = false;
@@ -1515,17 +2611,20 @@ fn live_in_after_x(p: &Program, cfg: &CfgInfo, x: usize) -> HashSet<Reg> {
             if !after[b] {
                 continue;
             }
-            let mut cur: HashSet<Reg> = HashSet::new();
+            let mut cur = RegSet::default();
             for s in p.blocks[b].exit.successors() {
                 if after[s] {
-                    cur.extend(&live_in[s]);
+                    cur.union_with(&live_in[s]);
                 }
             }
             for inst in p.blocks[b].insts.iter().rev() {
-                for (r, _) in &inst.writes {
+                for &(r, _) in &inst.writes {
                     cur.remove(r);
                 }
                 for r in crate::ir::operand_reads(p, inst) {
+                    cur.insert(r);
+                }
+                for r in old_reads(inst) {
                     cur.insert(r);
                 }
             }
@@ -1535,7 +2634,7 @@ fn live_in_after_x(p: &Program, cfg: &CfgInfo, x: usize) -> HashSet<Reg> {
             }
         }
     }
-    live_in[x].clone()
+    live_in[x]
 }
 
 /// Assigns header-+48 root loads outside all walks to their owning sites, deduplicated across
@@ -1666,7 +2765,9 @@ fn is_root_offset_48(
                 work.extend(ph.args.iter().copied());
             }
         }
-        let Some(&inst) = outside_defs.get(&v) else { continue };
+        let Some(&inst) = outside_defs.get(&v) else {
+            continue;
+        };
         let op = inst.name();
         if matches!(
             op,
@@ -1697,11 +2798,13 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
+    use crate::ResourceType;
     use crate::emit::sites;
     use crate::emit::validator::Validator;
     use crate::emit::{translate, translated_program};
-    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo, UsedResource};
-    use crate::ResourceType;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo, UsedResource,
+    };
 
     // -- Minimal RDNA2 machine-word encoders for self-contained synthetic tests --
     const S_ENDPGM: u32 = 0xBF81_0000;
@@ -1763,7 +2866,10 @@ mod tests {
         (0x01u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
     }
     const fn v_and_b32_lit(vdst: u8, vsrc1: u8, lit: u32) -> [u32; 2] {
-        [(0x1Bu32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | 255, lit]
+        [
+            (0x1Bu32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | 255,
+            lit,
+        ]
     }
     const fn v_add_u32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
         (0x25u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
@@ -1789,7 +2895,10 @@ mod tests {
     const fn buffer_store_dword(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
         [
             0xE070_2000,
-            0x8000_0000 | (((srsrc >> 2) as u32 & 0x1F) << 16) | ((vdata as u32) << 8) | vaddr as u32,
+            0x8000_0000
+                | (((srsrc >> 2) as u32 & 0x1F) << 16)
+                | ((vdata as u32) << 8)
+                | vaddr as u32,
         ]
     }
 
@@ -1811,7 +2920,11 @@ mod tests {
         mask: u32,
         accept_first_hit: bool,
         tmin_reg: Option<u8>,
+        tmin_sreg: Option<u8>,
         write_tmin_in_walk: bool,
+        wrong_tmin_polarity: bool,
+        clobber_ray_before_test: bool,
+        iter_limit_clamp: bool,
         leak_cond_after_x: bool,
         bad_hit_use_after_x: bool,
         store_in_walk: bool,
@@ -1827,7 +2940,11 @@ mod tests {
                 mask: 0xAA,
                 accept_first_hit: false,
                 tmin_reg: None,
+                tmin_sreg: None,
                 write_tmin_in_walk: false,
+                wrong_tmin_polarity: false,
+                clobber_ray_before_test: false,
+                iter_limit_clamp: false,
                 leak_cond_after_x: false,
                 bad_hit_use_after_x: false,
                 store_in_walk: false,
@@ -1842,11 +2959,17 @@ mod tests {
         // Construct clean well-structured RDNA2 words using symbolic labels + branch patching.
         let mut words: Vec<u32> = Vec::new();
         let mut fixups: Vec<(usize, &'static str)> = Vec::new();
-        let mut labels: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
-        let mark = |labels: &mut std::collections::HashMap<&'static str, usize>, name: &'static str, w: &[u32]| {
+        let mut labels: std::collections::HashMap<&'static str, usize> =
+            std::collections::HashMap::new();
+        let mark = |labels: &mut std::collections::HashMap<&'static str, usize>,
+                    name: &'static str,
+                    w: &[u32]| {
             labels.insert(name, w.len());
         };
-        let branch = |words: &mut Vec<u32>, fixups: &mut Vec<(usize, &'static str)>, op: fn(i16) -> u32, target: &'static str| {
+        let branch = |words: &mut Vec<u32>,
+                      fixups: &mut Vec<(usize, &'static str)>,
+                      op: fn(i16) -> u32,
+                      target: &'static str| {
             fixups.push((words.len(), target));
             words.push(op(0));
         };
@@ -1869,11 +2992,14 @@ mod tests {
         words.push(v_mov_b32_e32(1, sgpr(0)));
         words.push(v_mov_b32_e32(2, sgpr(9)));
         words.extend_from_slice(&global_load_dword(5, 1, 0));
-        // v3 = Hit (init 0), v4 = loopCond (init 3), v6 = tmin (if reg)
+        // v3 = Hit (init 0), v4 = loopCond (init 3), v6 / s6 = tmin (if reg/sreg)
         words.push(v_mov_b32_e32(3, INLINE_0));
         words.push(v_mov_b32_e32(4, INLINE_3));
         if let Some(treg) = opts.tmin_reg {
             words.push(v_mov_b32_e32(treg, INLINE_0));
+        }
+        if let Some(sreg) = opts.tmin_sreg {
+            words.push(s_mov_b32(sreg, 240)); // 0.5_f32
         }
         // Ray inputs v[12..19]: v12=tmax, v13..15=orig, v16..18=dir, v19..21=invdir
         words.push(v_mov_b32_e32(12, 242)); // tmax = 1.0
@@ -1916,7 +3042,15 @@ mod tests {
         // H_inner (inner Traverse_Step loop):
         mark(&mut labels, "H_inner", &words);
         words.push(v_mov_b32_e32(4, INLINE_3));
+        if opts.iter_limit_clamp {
+            // Simulate SetMaxNumIterations clamp (`v_cndmask_b32 v4, 0, v4, vcc_lo`)!
+            words.push(v_cmp_u32(0xC4, INLINE_3, 5));
+            words.push(v_cndmask_b32(4, INLINE_0, 4));
+        }
         words.push(s_mov_b32(0, EXEC_LO));
+        if opts.clobber_ray_before_test {
+            words.push(v_mov_b32_e32(13, INLINE_0));
+        }
         // v10 = v10 + v5 (uses root load v5 and view base v10)
         words.push(v_add_u32(10, vgpr(5), 10));
         // image_bvh64_intersect_ray v[22:25], v[10:21], s[16:19]
@@ -1939,22 +3073,32 @@ mod tests {
         // v28 = 1.0 / v23 (den), v29 = v28 * v22 (hitT)
         words.push(v_rcp_f32(28, vgpr(23)));
         words.push(v_mul_legacy_f32(29, vgpr(28), 22));
-        if opts.write_tmin_in_walk && let Some(treg) = opts.tmin_reg {
-            words.push(v_mov_b32_e32(treg, INLINE_0));
+        if opts.write_tmin_in_walk {
+            if let Some(treg) = opts.tmin_reg {
+                words.push(v_mov_b32_e32(treg, INLINE_0));
+            }
+            if let Some(sreg) = opts.tmin_sreg {
+                words.push(s_mov_b32(sreg, INLINE_0));
+            }
         }
-        // tmin check (`0.25 > v29` -> op 0x04 = v_cmp_gt_f32)
+        // tmin check (`tmin > v29` -> op 0x04 = v_cmp_gt_f32, or wrong polarity 0x01 = v_cmp_lt_f32)
+        let tmin_op = if opts.wrong_tmin_polarity { 0x01 } else { 0x04 };
         if let Some(treg) = opts.tmin_reg {
-            words.push(v_cmp_f32(0x04, vgpr(treg), 29)); // v_cmp_gt_f32 vcc_lo, v_t, v29
+            words.push(v_cmp_f32(tmin_op, vgpr(treg), 29));
+        } else if let Some(sreg) = opts.tmin_sreg {
+            words.push(v_cmp_f32(tmin_op, sgpr(sreg), 29));
         } else {
-            words.extend_from_slice(&v_cmp_f32_lit(0x04, 0.25, 29)); // v_cmp_gt_f32 vcc_lo, lit(0.25), v29
+            words.extend_from_slice(&v_cmp_f32_lit(tmin_op, 0.25, 29));
         }
-        // tmax check (`v29 >= v12` -> op 0x06 = v_cmp_ge_f32)
+        words.push(s_mov_b32(2, VCC_LO));
+        // tmax check (`v29 >= v12` -> op 0x06 = v_cmp_ge_f32), combined with tmin via `s_or_b32`
         words.push(v_cmp_f32(0x06, vgpr(29), 12)); // v_cmp_ge_f32 vcc_lo, v29, v12
+        words.push(s_or_b32(VCC_LO as u8, VCC_LO, sgpr(2)));
         if opts.accept_first_hit {
             // v_cndmask_b32 v4, 0, 3, vcc_lo (VOP3)
             words.push(0xD501_0004);
             words.push(0x01A9_0680);
-        } else {
+        } else if !opts.iter_limit_clamp {
             words.push(v_mov_b32_e32(4, INLINE_3));
         }
         // Commit Hit v3 and tmax v12:
@@ -2035,7 +3179,10 @@ mod tests {
                     slot: 1,
                 },
             ],
-            io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [32, 1, 1] }),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 6 << 1,
+                threads: [32, 1, 1],
+            }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         }
     }
@@ -2068,6 +3215,44 @@ mod tests {
         let q2 = sites::apply(&plan2, &ok2_prog).expect("apply auto plan 2");
         assert!(sites::loops_kept(&ok2_native, &ok2_prog, &q2));
 
+        // Positive 3: Scalar `tmin = s6` (`Tmin::SReg`).
+        let ok3_native = build_synthetic_rt_native(SyntheticOpts {
+            mask: 0x55,
+            tmin_sreg: Some(6),
+            ..Default::default()
+        });
+        let ok3_prog = crate::spill::build(&ok3_native).expect("decode synthetic RT walk 3");
+        let discovered3 = super::discover(&ok3_native, &ok3_prog).expect("discover SReg tmin");
+        assert_eq!(discovered3.len(), 1);
+        assert!(
+            matches!(discovered3[0].tmin, sites::Tmin::SReg { reg: 6, .. }),
+            "expected Tmin::SReg {{ reg: 6, .. }}, got {:?}",
+            discovered3[0].tmin
+        );
+        let plan3 = sites::plan(0xDEAD_0011, &ok3_native, &ok3_prog)
+            .expect("should attempt auto-discovery")
+            .expect("valid synthetic walk with SGPR tmin should pass");
+        assert_eq!(plan3.len(), 1);
+        let q3 = sites::apply(&plan3, &ok3_prog).expect("apply auto plan 3");
+        assert!(sites::loops_kept(&ok3_native, &ok3_prog, &q3));
+
+        // Switch & thread-local suppression checks (`LARP_RT_DISCOVER` + `without_autodiscover`).
+        assert!(crate::SWITCHES.contains(&"LARP_RT_DISCOVER"));
+        assert!(sites::parse_rt_discover(None));
+        assert!(sites::parse_rt_discover(Some("1")));
+        assert!(!sites::parse_rt_discover(Some("0")));
+        assert!(!sites::parse_rt_discover(Some("off")));
+        assert!(!sites::parse_rt_discover(Some("FALSE")));
+        assert!(
+            sites::without_autodiscover(|| sites::plan(0xDEAD_0001, &ok_native, &ok_prog))
+                .is_none()
+        );
+        assert!(
+            sites::plan(0xDEAD_0001, &ok_native, &ok_prog)
+                .unwrap()
+                .is_ok()
+        );
+
         // Negative 0: No BVH test at all -> `plan` must return `None` immediately.
         let mut no_bvh_native = build_synthetic_rt_native(SyntheticOpts::default());
         no_bvh_native.code = [
@@ -2082,37 +3267,58 @@ mod tests {
         assert!(sites::plan(0xDEAD_0000, &no_bvh_native, &no_bvh_prog).is_none());
 
         // Negative 1: Wave64 must be rejected cleanly.
-        let n = build_synthetic_rt_native(SyntheticOpts { wave64: true, ..Default::default() });
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            wave64: true,
+            ..Default::default()
+        });
         let p = crate::spill::build(&n).unwrap();
         assert!(sites::plan(0xDEAD_0002, &n, &p).unwrap().is_err());
 
         // Negative 2: AHS logic in B_back must be rejected cleanly.
-        let n = build_synthetic_rt_native(SyntheticOpts { include_ahs_in_back: true, ..Default::default() });
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            include_ahs_in_back: true,
+            ..Default::default()
+        });
         let p = crate::spill::build(&n).unwrap();
         assert!(sites::plan(0xDEAD_0003, &n, &p).unwrap().is_err());
 
         // Negative 3: Internal loop state live after X must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts { leak_cond_after_x: true, ..Default::default() });
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            leak_cond_after_x: true,
+            ..Default::default()
+        });
         let p = crate::spill::build(&n).unwrap();
         assert!(sites::plan(0xDEAD_0004, &n, &p).unwrap().is_err());
 
         // Negative 4: Disallowed store inside walk must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts { store_in_walk: true, ..Default::default() });
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            store_in_walk: true,
+            ..Default::default()
+        });
         let p = crate::spill::build(&n).unwrap();
         assert!(sites::plan(0xDEAD_0005, &n, &p).unwrap().is_err());
 
         // Negative 5: Invalid pointer arithmetic on Hit output after X must be rejected by pointer_uses.
-        let n = build_synthetic_rt_native(SyntheticOpts { bad_hit_use_after_x: true, ..Default::default() });
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            bad_hit_use_after_x: true,
+            ..Default::default()
+        });
         let p = crate::spill::build(&n).unwrap();
         assert!(sites::plan(0xDEAD_0006, &n, &p).unwrap().is_err());
 
         // Negative 6: Missing EXEC restore at X must be rejected by exec_kept.
-        let n = build_synthetic_rt_native(SyntheticOpts { drop_exec_restore_at_x: true, ..Default::default() });
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            drop_exec_restore_at_x: true,
+            ..Default::default()
+        });
         let p = crate::spill::build(&n).unwrap();
         assert!(sites::plan(0xDEAD_0007, &n, &p).unwrap().is_err());
 
         // Negative 7: Unlisted memory access derived from view outside walk must be rejected by memory_check.
-        let n = build_synthetic_rt_native(SyntheticOpts { unlisted_view_load: true, ..Default::default() });
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            unlisted_view_load: true,
+            ..Default::default()
+        });
         let p = crate::spill::build(&n).unwrap();
         assert!(sites::plan(0xDEAD_0008, &n, &p).unwrap().is_err());
 
@@ -2124,11 +3330,45 @@ mod tests {
         });
         let p = crate::spill::build(&n).unwrap();
         assert!(sites::plan(0xDEAD_0009, &n, &p).unwrap().is_err());
+
+        // Negative 9: SGPR tmin written inside walk must be rejected.
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            tmin_sreg: Some(6),
+            write_tmin_in_walk: true,
+            ..Default::default()
+        });
+        let p = crate::spill::build(&n).unwrap();
+        assert!(sites::plan(0xDEAD_0012, &n, &p).unwrap().is_err());
+
+        // Negative 10: Ray input overwritten on entry path `E -> b_test` must be rejected.
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            clobber_ray_before_test: true,
+            ..Default::default()
+        });
+        let p = crate::spill::build(&n).unwrap();
+        assert!(sites::plan(0xDEAD_0013, &n, &p).unwrap().is_err());
+
+        // Negative 11: Upper-bound / inverted tmin compare polarity must be rejected.
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            wrong_tmin_polarity: true,
+            ..Default::default()
+        });
+        let p = crate::spill::build(&n).unwrap();
+        assert!(sites::plan(0xDEAD_0014, &n, &p).unwrap().is_err());
+
+        // Negative 12: Iteration-limit `v_cndmask_b32 0, v_cond` clamp in inner loop must be rejected.
+        let n = build_synthetic_rt_native(SyntheticOpts {
+            iter_limit_clamp: true,
+            ..Default::default()
+        });
+        let p = crate::spill::build(&n).unwrap();
+        assert!(sites::plan(0xDEAD_0015, &n, &p).unwrap().is_err());
     }
 
     #[test]
     fn gdk_scarlett_rt_autodiscovery_oracle() {
-        let dxc = Path::new(r"C:\Program Files (x86)\Microsoft GDK\261000\GXDK\bin\Scarlett\dxc.exe");
+        let dxc =
+            Path::new(r"C:\Program Files (x86)\Microsoft GDK\261000\GXDK\bin\Scarlett\dxc.exe");
         let inc = Path::new(r"C:\Program Files (x86)\Microsoft GDK\261000\xbox\include\gen9");
         if !dxc.exists() || !inc.join("XDXRStandaloneTraverseShortStack.hlsli").exists() {
             eprintln!("skipping GDK Scarlett DXC oracle test (GDK 261000 not installed)");
@@ -2291,6 +3531,40 @@ void main(uint3 tid : SV_DispatchThreadID) {
 }"#,
                 2,
             ),
+            (
+                "shortstack_cull_non_opaque",
+                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
+#include "XDXRStandaloneTraverseShortStack.hlsli"
+RaytracingAccelerationStructure tlas : register(t0);
+RWStructuredBuffer<uint> outBuf : register(u0);
+[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
+[numthreads(32, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
+    XboxRayQuery<RAY_FLAG_CULL_NON_OPAQUE> q;
+    q.TraceRayInline(tlas, 0, 0xFF, ray);
+    while (q.Proceed()) {}
+    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
+}"#,
+                1,
+            ),
+            (
+                "shortstack_cull_non_opaque_skip_proc",
+                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
+#include "XDXRStandaloneTraverseShortStack.hlsli"
+RaytracingAccelerationStructure tlas : register(t0);
+RWStructuredBuffer<uint> outBuf : register(u0);
+[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
+[numthreads(32, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
+    XboxRayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(tlas, 0, 0xFF, ray);
+    while (q.Proceed()) {}
+    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
+}"#,
+                1,
+            ),
         ];
 
         for &(name, src, expected_sites) in positive_cases {
@@ -2298,12 +3572,23 @@ void main(uint3 tid : SV_DispatchThreadID) {
             let c = crate::Container::parse(&bytes).expect("parse container");
             let native = translated_program(&c).expect("parse native");
             let p = crate::spill::build(&native).expect("build SSA IR");
+            let discovered = super::discover(&native, &p)
+                .unwrap_or_else(|e| panic!("{name}: discover failed: {e}"));
+            if name.contains("cull_non_opaque") {
+                assert_eq!(
+                    discovered[0].flags,
+                    sites::CULL_NON_OPAQUE,
+                    "{name}: expected CULL_NON_OPAQUE (0x80) without FORCE_OPAQUE, got {:#x}",
+                    discovered[0].flags
+                );
+            }
             let plan = sites::plan(crate::emit::by_hash::hash(&c), &native, &p)
                 .unwrap_or_else(|| panic!("{name}: expected auto-discovery plan"))
                 .unwrap_or_else(|e| panic!("{name}: auto-discovery failed: {e}"));
             assert_eq!(plan.len(), expected_sites, "{name}: unexpected site count");
 
-            let mut shader = translate(&bytes).unwrap_or_else(|e| panic!("{name}: translate failed: {e}"));
+            let mut shader =
+                translate(&bytes).unwrap_or_else(|e| panic!("{name}: translate failed: {e}"));
             assert!(
                 shader.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
                 "{name}: host RTAS slot missing after translation"
@@ -2311,11 +3596,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
             let names = crate::emit::lower::int_image_load_tests::dxil_names(&shader.dxil);
             assert!(
                 names.iter().any(|n| n == "dx.op.rayQuery_TraceRayInline")
-                    && names.iter().any(|n| n == "dx.op.allocateRayQuery"),
-                "{name}: expected host DXIL ray query intrinsics, got {names:?}"
+                    && names.iter().any(|n| n == "dx.op.allocateRayQuery")
+                    && names.iter().any(|n| n == "dx.op.binary.f32"),
+                "{name}: expected host DXIL ray query intrinsics + FMax clamp, got {names:?}"
             );
             if let Some(ref mut v) = validator {
-                v.validate(&mut shader.dxil).unwrap_or_else(|e| panic!("{name}: dxil.dll validation failed: {e}"));
+                v.validate(&mut shader.dxil)
+                    .unwrap_or_else(|e| panic!("{name}: dxil.dll validation failed: {e}"));
             }
         }
 
@@ -2438,6 +3725,40 @@ void main(uint3 tid : SV_DispatchThreadID) {
     outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
 }"#,
             ),
+            (
+                "neg_cull_opaque_no_ahs",
+                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
+#include "XDXRStandaloneTraverseShortStack.hlsli"
+RaytracingAccelerationStructure tlas : register(t0);
+RWStructuredBuffer<uint> outBuf : register(u0);
+[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
+[numthreads(32, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
+    XboxRayQuery<RAY_FLAG_CULL_OPAQUE> q;
+    q.TraceRayInlineNoAHS(tlas, 0, 0xFF, ray);
+    while (q.Proceed()) {}
+    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
+}"#,
+            ),
+            (
+                "neg_iteration_limit_4",
+                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
+#define XDXR_ENABLE_ITERATION_LIMIT 1
+#include "XDXRStandaloneTraverseShortStack.hlsli"
+RaytracingAccelerationStructure tlas : register(t0);
+RWStructuredBuffer<uint> outBuf : register(u0);
+[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
+[numthreads(32, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
+    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(tlas, 0, 0xFF, ray);
+    q.SetMaxNumIterations(4);
+    while (q.Proceed()) {}
+    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
+}"#,
+            ),
         ];
 
         for &(name, src) in negative_cases {
@@ -2449,7 +3770,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
                 sites::substituted(&c, &native, &p).is_none(),
                 "{name}: negative case MUST NOT be auto-substituted!"
             );
-            let shader = translate(&bytes).unwrap_or_else(|e| panic!("{name}: fallback translate failed: {e}"));
+            let shader = translate(&bytes)
+                .unwrap_or_else(|e| panic!("{name}: fallback translate failed: {e}"));
             assert!(
                 !shader.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
                 "{name}: negative case should fall back to software BVH without host RTAS"
