@@ -666,55 +666,6 @@ fn bucket_of_scalar(m: &Model, slot: u32) -> usize {
     b + usize::from(s > t[7])
 }
 
-#[cfg(any(target_arch = "x86_64", test))]
-fn is_fast_bmi2_cpuid(vendor: &[u8; 12], leaf1_eax: u32) -> bool {
-    match vendor {
-        b"GenuineIntel" => true,
-        b"AuthenticAMD" => {
-            let base_family = (leaf1_eax >> 8) & 0x0f;
-            let ext_family = (leaf1_eax >> 20) & 0xff;
-            let family = if base_family == 0x0f {
-                base_family + ext_family
-            } else {
-                base_family
-            };
-            // Excavator (0x15) and Zen 1/2 (0x17) microcode PDEP/PEXT;
-            // Zen 3+ (family >= 0x19) implements fast hardware BMI2.
-            family >= 0x19
-        }
-        _ => false,
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_fast_bmi2() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    // 0 = uninitialized, 1 = slow/absent, 2 = fast hardware BMI2.
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    match STATE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => {
-            let fast = std::arch::is_x86_feature_detected!("bmi2") && {
-                let leaf0 = std::arch::x86_64::__cpuid(0);
-                if leaf0.eax >= 1 {
-                    let mut vendor = [0u8; 12];
-                    vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
-                    vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
-                    vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
-                    let leaf1 = std::arch::x86_64::__cpuid(1);
-                    is_fast_bmi2_cpuid(&vendor, leaf1.eax)
-                } else {
-                    false
-                }
-            };
-            STATE.store(if fast { 2 } else { 1 }, Ordering::Relaxed);
-            fast
-        }
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "bmi1")]
 unsafe fn advance_avx2<const LANES: usize, const PER: usize>(
@@ -1735,6 +1686,7 @@ const BC7_INFO: [Bc7ModeInfo; 32] = {
 #[cfg(any(target_arch = "x86_64", test))]
 #[inline(always)]
 fn pext_nibbles_swar(nib: u64, bits: u8, drop_mask: u64) -> u64 {
+    debug_assert_eq!(drop_mask & 1, 1, "pixel 0 is always an anchor");
     let base = match bits {
         2 => 0x3333_3333_3333_3333u64,
         3 => 0x7777_7777_7777_7777u64,
@@ -1767,19 +1719,6 @@ fn pext_nibbles_swar(nib: u64, bits: u8, drop_mask: u64) -> u64 {
     }
     let m0 = (1u64 << (bits - 1)) - 1;
     (y & m0) | ((y & !m0) >> 1)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
-#[inline]
-unsafe fn pext_nibbles_bmi2(nib: u64, bits: u8, drop_mask: u64) -> u64 {
-    let base = match bits {
-        2 => 0x3333_3333_3333_3333u64,
-        3 => 0x7777_7777_7777_7777u64,
-        _ => 0xffff_ffff_ffff_ffffu64,
-    };
-    let keep = base ^ (drop_mask << (bits - 1));
-    std::arch::x86_64::_pext_u64(nib, keep)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1982,62 +1921,6 @@ unsafe fn bc7_reconstruct_block_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi2")]
-unsafe fn decode_bc7_chunk_avx2_bmi2(
-    t: &Tables,
-    records: &[u8],
-    out: &mut [u8],
-    history: &mut [Bc7Hist; HISTORY],
-    base_i: usize,
-) -> Result<(), Error> {
-    for (k, (s, block)) in records
-        .chunks_exact(32)
-        .zip(out.chunks_exact_mut(16))
-        .enumerate()
-    {
-        let i = base_i + k;
-        // SAFETY: AVX2+BMI2 verified by caller.
-        let (mut w, mode, subsets, drop0, bits) =
-            unsafe { bc7_reconstruct_block_avx2(t, s, history, i)? };
-        let ix = &history[i & 255].ix;
-        match mode {
-            4 => {
-                // SAFETY: AVX2+BMI2 verified by caller.
-                let p1 = unsafe {
-                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[1], bits[1]), bits[1], 1)
-                };
-                w.put_masked(p1, 31);
-                let p0 = unsafe {
-                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[0], bits[0]), bits[0], drop0)
-                };
-                w.put_masked(p0, 47);
-            }
-            5 => {
-                // SAFETY: AVX2+BMI2 verified by caller.
-                let p0 = unsafe {
-                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[0], bits[0]), bits[0], drop0)
-                };
-                w.put_masked(p0, 31);
-                let p1 = unsafe {
-                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[1], bits[1]), bits[1], 1)
-                };
-                w.put_masked(p1, 31);
-            }
-            _ => {
-                // SAFETY: AVX2+BMI2 verified by caller.
-                let p0 = unsafe {
-                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[0], bits[0]), bits[0], drop0)
-                };
-                let n0 = 16 * u32::from(bits[0]) - subsets as u32;
-                w.put_masked(p0, n0);
-            }
-        }
-        block.copy_from_slice(&w.v.to_le_bytes());
-    }
-    Ok(())
-}
-
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn decode_bc7_chunk_avx2_swar(
     t: &Tables,
@@ -2215,10 +2098,6 @@ fn decode_bc7_chunk(
 ) -> Result<(), Error> {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
-        if has_fast_bmi2() {
-            // SAFETY: runtime AVX2 and fast-BMI2 checks succeeded above.
-            return unsafe { decode_bc7_chunk_avx2_bmi2(t, records, out, history, base_i) };
-        }
         // SAFETY: runtime AVX2 check succeeded above.
         return unsafe { decode_bc7_chunk_avx2_swar(t, records, out, history, base_i) };
     }
@@ -2520,32 +2399,6 @@ unsafe fn bc6_reconstruct_block_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi2")]
-unsafe fn decode_bc6_chunk_avx2_bmi2(
-    records: &[u8],
-    out: &mut [u8],
-    history: &mut [Bc6Hist; HISTORY],
-    base_i: usize,
-) -> Result<(), Error> {
-    for (k, (s, block)) in records
-        .chunks_exact(32)
-        .zip(out.chunks_exact_mut(16))
-        .enumerate()
-    {
-        let i = base_i + k;
-        // SAFETY: AVX2+BMI2 verified by caller.
-        let (mut w, two, bits, drop_mask) = unsafe { bc6_reconstruct_block_avx2(s, history, i)? };
-        let ix = &history[i & 255].ix;
-        // SAFETY: AVX2+BMI2 verified by caller.
-        let packed_ix =
-            unsafe { pext_nibbles_bmi2(bc6_ix_to_nibbles_avx2(ix, bits), bits, drop_mask) };
-        w.put_masked(packed_ix, if two { 46 } else { 63 });
-        block.copy_from_slice(&w.v.to_le_bytes());
-    }
-    Ok(())
-}
-
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn decode_bc6_chunk_avx2_swar(
     records: &[u8],
@@ -2696,10 +2549,6 @@ fn decode_bc6_chunk(
 ) -> Result<(), Error> {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
-        if has_fast_bmi2() {
-            // SAFETY: runtime AVX2 and fast-BMI2 checks succeeded above.
-            return unsafe { decode_bc6_chunk_avx2_bmi2(records, out, history, base_i) };
-        }
         // SAFETY: runtime AVX2 check succeeded above.
         return unsafe { decode_bc6_chunk_avx2_swar(records, out, history, base_i) };
     }

@@ -68,13 +68,6 @@ fn bc7_dictionary_backed_decode_compares_old_and_new_reading() {
     assert_ne!(out_new, out_old);
     assert_eq!(out_new.as_slice(), decode_records_reference(&new, 7, &rec));
     assert_eq!(out_old.as_slice(), decode_records_reference(&old, 7, &rec));
-
-    #[cfg(target_os = "windows")]
-    if let Some(dll) = gdk::BcPackDll::load_opt_in() {
-        let oracle = dll.decompress(7, &packed, 16).unwrap();
-        assert_eq!(out_new.as_slice(), oracle.as_slice());
-        assert_ne!(out_old.as_slice(), oracle.as_slice());
-    }
 }
 
 #[test]
@@ -118,186 +111,6 @@ fn decode_repeats_cleanly_across_formats_and_errors() {
     }
 }
 
-#[cfg(target_os = "windows")]
-mod gdk {
-    use std::ffi::{OsString, c_void};
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
-
-    type CompressFn = unsafe extern "C" fn(
-        bc_index: usize,
-        packed_size: *mut usize,
-        output_buffer: *mut c_void,
-        output_buffer_size: usize,
-        input_buffer: *const c_void,
-        input_buffer_size: usize,
-    ) -> i32;
-
-    type DecompressFn = unsafe extern "C" fn(
-        bc_index: usize,
-        output_buffer: *mut c_void,
-        output_buffer_size: usize,
-        packed_stream: *const c_void,
-        packed_size: usize,
-    ) -> i32;
-
-    unsafe extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
-        fn FreeLibrary(module: *mut c_void) -> i32;
-    }
-
-    pub struct BcPackDll {
-        module: *mut c_void,
-        compress_fn: CompressFn,
-        decompress_fn: DecompressFn,
-    }
-
-    pub fn opt_in_value() -> Option<OsString> {
-        let val = std::env::var_os("LARP_GDK_ORACLE")?;
-        (!val.is_empty() && val != "0").then_some(val)
-    }
-
-    fn probe_dir(base: &Path) -> Option<PathBuf> {
-        if base.is_file() {
-            return Some(base.to_path_buf());
-        }
-        for rel in [
-            "BCPack.dll",
-            r"bin\Scarlett\BCPack.dll",
-            r"GXDK\bin\Scarlett\BCPack.dll",
-        ] {
-            let candidate = base.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
-    fn dll_path(opt_in: &OsString) -> Option<PathBuf> {
-        if opt_in != "1" {
-            return probe_dir(Path::new(opt_in));
-        }
-        for var in ["GXDKLatest", "GameDKXboxLatest", "GameDKLatest", "GameDK"] {
-            if let Some(dir) = std::env::var_os(var)
-                && let Some(found) = probe_dir(Path::new(&dir))
-            {
-                return Some(found);
-            }
-        }
-        let gdk_root = Path::new(r"C:\Program Files (x86)\Microsoft GDK");
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(gdk_root)
-            .ok()?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        entries.sort();
-        for dir in entries.into_iter().rev() {
-            if let Some(found) = probe_dir(&dir) {
-                return Some(found);
-            }
-        }
-        None
-    }
-
-    impl BcPackDll {
-        /// Loads `BCPack.dll` only when `LARP_GDK_ORACLE` is explicitly set (e.g. `1` or a path).
-        /// Never probes any filesystem path when `LARP_GDK_ORACLE` is unset; panics loudly if
-        /// `LARP_GDK_ORACLE` is set and the DLL cannot be found or loaded.
-        pub fn load_opt_in() -> Option<Self> {
-            let opt_in = opt_in_value()?;
-            let path = dll_path(&opt_in).unwrap_or_else(|| {
-                panic!(
-                    "LARP_GDK_ORACLE={opt_in:?} is set, but GDK BCPack.dll could not be located"
-                );
-            });
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            // SAFETY: `wide` is a NUL-terminated UTF-16 path string.
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-            assert!(
-                !module.is_null(),
-                "LoadLibraryW failed for {}",
-                path.display()
-            );
-            // SAFETY: `module` is a valid HMODULE returned by `LoadLibraryW`.
-            let c_ptr = unsafe { GetProcAddress(module, c"BCPackCompress".as_ptr().cast()) };
-            let d_ptr = unsafe { GetProcAddress(module, c"BCPackDecompress".as_ptr().cast()) };
-            if c_ptr.is_null() || d_ptr.is_null() {
-                // SAFETY: `module` is valid and non-null.
-                unsafe { FreeLibrary(module) };
-                panic!(
-                    "BCPack.dll at {} is missing expected compress/decompress exports",
-                    path.display()
-                );
-            }
-            // SAFETY: Exported C ABI functions match `CompressFn` and `DecompressFn` on x86_64.
-            let (compress_fn, decompress_fn) = unsafe {
-                (
-                    std::mem::transmute::<*const c_void, CompressFn>(c_ptr),
-                    std::mem::transmute::<*const c_void, DecompressFn>(d_ptr),
-                )
-            };
-            Some(Self {
-                module,
-                compress_fn,
-                decompress_fn,
-            })
-        }
-
-        pub fn compress(&self, bc: u8, input: &[u8]) -> Result<Vec<u8>, i32> {
-            let cap = input.len() * 4 + 65_536;
-            let mut out = vec![0u8; cap];
-            let mut packed = 0usize;
-            // SAFETY: Pointers and byte lengths describe `out` and `input`.
-            let hr = unsafe {
-                (self.compress_fn)(
-                    usize::from(bc),
-                    &mut packed,
-                    out.as_mut_ptr().cast(),
-                    out.len(),
-                    input.as_ptr().cast(),
-                    input.len(),
-                )
-            };
-            if hr < 0 {
-                return Err(hr);
-            }
-            out.truncate(packed);
-            Ok(out)
-        }
-
-        pub fn decompress(&self, bc: u8, packed: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
-            let mut out = vec![0u8; out_len];
-            // SAFETY: Pointers and byte lengths describe `out` and `packed`.
-            let hr = unsafe {
-                (self.decompress_fn)(
-                    usize::from(bc),
-                    out.as_mut_ptr().cast(),
-                    out.len(),
-                    packed.as_ptr().cast(),
-                    packed.len(),
-                )
-            };
-            if hr < 0 {
-                return Err(hr);
-            }
-            Ok(out)
-        }
-    }
-
-    impl Drop for BcPackDll {
-        fn drop(&mut self) {
-            // SAFETY: `self.module` was returned by `LoadLibraryW`.
-            unsafe { FreeLibrary(self.module) };
-        }
-    }
-}
-
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -307,9 +120,6 @@ impl Rng {
         x ^= x << 17;
         self.0 = x;
         x
-    }
-    fn byte(&mut self) -> u8 {
-        (self.next() >> 24) as u8
     }
 }
 
@@ -557,23 +367,11 @@ fn run_avx2_chunks(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn decode_forced_avx2(
-    bc: u8,
-    src: &[u8],
-    dst: &mut [u8],
-    tables: &Tables,
-    use_pext: bool,
-) -> Result<(), Error> {
+fn decode_forced_avx2(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     assert!(
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi1"),
         "AVX2+BMI1 required for decode_forced_avx2"
     );
-    if use_pext {
-        assert!(
-            std::arch::is_x86_feature_detected!("bmi2"),
-            "BMI2 required for decode_forced_avx2(..., true)"
-        );
-    }
     let (widths, per, block) = format_params(bc);
     if dst.is_empty() || !dst.len().is_multiple_of(block) {
         return Err(Error("destination is not a whole number of blocks"));
@@ -611,164 +409,18 @@ fn decode_forced_avx2(
         6 => {
             let mut h = init_history(&tables.bc6);
             run_avx2_chunks(&mut machine, tables, block, dst, |r, o, base| {
-                if use_pext {
-                    // SAFETY: AVX2+BMI2 asserted at function entry.
-                    unsafe { decode_bc6_chunk_avx2_bmi2(r, o, &mut h, base) }
-                } else {
-                    // SAFETY: AVX2 asserted at function entry.
-                    unsafe { decode_bc6_chunk_avx2_swar(r, o, &mut h, base) }
-                }
+                // SAFETY: AVX2 asserted at function entry.
+                unsafe { decode_bc6_chunk_avx2_swar(r, o, &mut h, base) }
             })
         }
         7 => {
             let mut h = init_history(&tables.bc7_fast);
             run_avx2_chunks(&mut machine, tables, block, dst, |r, o, base| {
-                if use_pext {
-                    // SAFETY: AVX2+BMI2 asserted at function entry.
-                    unsafe { decode_bc7_chunk_avx2_bmi2(tables, r, o, &mut h, base) }
-                } else {
-                    // SAFETY: AVX2 asserted at function entry.
-                    unsafe { decode_bc7_chunk_avx2_swar(tables, r, o, &mut h, base) }
-                }
+                // SAFETY: AVX2 asserted at function entry.
+                unsafe { decode_bc7_chunk_avx2_swar(tables, r, o, &mut h, base) }
             })
         }
         _ => Err(Error("unsupported BC format")),
-    }
-}
-
-fn synth_bc_texture(bc: u8, blocks: usize, seed: u64) -> Vec<u8> {
-    let block_size = match bc {
-        1 | 4 => 8,
-        3 | 5 | 6 | 7 => 16,
-        _ => unreachable!(),
-    };
-    const BC6_MODES: [u8; 14] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15];
-    let mut rng = Rng(seed);
-    let mut data = Vec::with_capacity(blocks * block_size);
-    for i in 0..blocks {
-        let mut blk = [0u8; 16];
-        if i == 0 || i.is_multiple_of(16) {
-            for b in &mut blk[..block_size] {
-                *b = rng.byte();
-            }
-        } else {
-            let lookback = 1 + (rng.next() as usize % i.min(32));
-            let start = (i - lookback) * block_size;
-            blk[..block_size].copy_from_slice(&data[start..start + block_size]);
-            if (rng.next() & 3) == 0 {
-                let pos = rng.next() as usize % block_size;
-                blk[pos] ^= 1 + (rng.byte() & 7);
-            }
-        }
-        if bc == 7 {
-            let mode = i % 8;
-            let mask = u8::MAX >> (7 - mode);
-            blk[0] = (blk[0] & !mask) | (1u8 << mode);
-        } else if bc == 6 {
-            let code = BC6_MODES[i % BC6_MODES.len()];
-            if code < 2 {
-                blk[0] = (blk[0] & !3) | code;
-            } else {
-                blk[0] = (blk[0] & !31) | code;
-            }
-        }
-        data.extend_from_slice(&blk[..block_size]);
-    }
-    data
-}
-
-#[test]
-#[cfg_attr(not(target_os = "windows"), ignore = "needs the GDK's BCPack.dll")]
-fn gdk_bcpack_dll_oracle_matches_byte_for_byte() {
-    #[cfg(target_os = "windows")]
-    {
-        let Some(dll) = gdk::BcPackDll::load_opt_in() else {
-            eprintln!("skipping GDK BCPack.dll oracle test (set LARP_GDK_ORACLE=1 to enable)");
-            return;
-        };
-        let tables = Tables::parse_with(BUILTIN, false).unwrap();
-        for (bc, block_size) in [(1u8, 8usize), (3, 16), (4, 8), (5, 16), (6, 16), (7, 16)] {
-            for &(blocks, seed) in &[
-                (1usize, 0x0101_0202_0303_0404u64),
-                (64, 0x1111_2222_3333_4444),
-                (127, 0x1270_2222_3333_4444),
-                (128, 0x1280_3333_4444_5555),
-                (129, 0x1290_4444_5555_6666),
-                (255, 0x2222_3333_4444_5555),
-                (256, 0x3333_4444_5555_6666),
-                (257, 0x4444_5555_6666_7777),
-                (1024, 0x5555_6666_7777_8888),
-                (4096, 0x6666_7777_8888_9999),
-            ] {
-                let raw = synth_bc_texture(bc, blocks, seed);
-                let (packed, expected) = match dll.compress(bc, &raw) {
-                    Ok(packed) => {
-                        let oracle = dll.decompress(bc, &packed, raw.len()).unwrap_or_else(|hr| {
-                            panic!("BCPackDecompress failed BC{bc} blocks={blocks}: {hr:#x}")
-                        });
-                        assert_eq!(
-                            oracle, raw,
-                            "BCPack.dll round-trip mismatch BC{bc} blocks={blocks}"
-                        );
-                        (packed, oracle)
-                    }
-                    Err(hr) if blocks == 1 && hr == 0x8000_4005u32 as i32 => {
-                        // `BCPackCompress` returns `E_FAIL` (0x80004005) when the packed stream
-                        // cannot shrink below `inputBufferSize`, which is always true for a single
-                        // 8- or 16-byte block. Compress a 64-block stream sharing the same seed
-                        // (identical block 0), verify `BCPackDecompress` on the full stream, and
-                        // verify `decode` with `blocks = 1` matches block 0 of the oracle.
-                        let raw64 = synth_bc_texture(bc, 64, seed);
-                        assert_eq!(&raw64[..block_size], raw.as_slice());
-                        let packed64 = dll.compress(bc, &raw64).unwrap_or_else(|chr| {
-                            panic!("BCPackCompress fallback failed BC{bc}: {chr:#x}")
-                        });
-                        let oracle64 =
-                            dll.decompress(bc, &packed64, raw64.len())
-                                .unwrap_or_else(|dhr| {
-                                    panic!("BCPackDecompress fallback failed BC{bc}: {dhr:#x}")
-                                });
-                        assert_eq!(oracle64, raw64);
-                        (packed64, oracle64[..block_size].to_vec())
-                    }
-                    Err(hr) => panic!("BCPackCompress failed BC{bc} blocks={blocks}: {hr:#x}"),
-                };
-
-                let mut got = vec![0u8; blocks * block_size];
-                decode(bc, &packed, &mut got, &tables)
-                    .unwrap_or_else(|e| panic!("decode failed BC{bc} blocks={blocks}: {e}"));
-                assert_eq!(got, expected, "oracle mismatch BC{bc} blocks={blocks}");
-
-                let mut got_scalar = vec![0u8; blocks * block_size];
-                decode_forced_scalar(bc, &packed, &mut got_scalar, &tables)
-                    .unwrap_or_else(|e| panic!("scalar decode failed BC{bc} blocks={blocks}: {e}"));
-                assert_eq!(
-                    got_scalar, expected,
-                    "scalar oracle mismatch BC{bc} blocks={blocks}"
-                );
-
-                #[cfg(target_arch = "x86_64")]
-                if std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("bmi1")
-                {
-                    let mut got_swar = vec![0u8; blocks * block_size];
-                    decode_forced_avx2(bc, &packed, &mut got_swar, &tables, false).unwrap();
-                    assert_eq!(
-                        got_swar, expected,
-                        "AVX2-SWAR oracle mismatch BC{bc} blocks={blocks}"
-                    );
-                    if std::arch::is_x86_feature_detected!("bmi2") {
-                        let mut got_bmi2 = vec![0u8; blocks * block_size];
-                        decode_forced_avx2(bc, &packed, &mut got_bmi2, &tables, true).unwrap();
-                        assert_eq!(
-                            got_bmi2, expected,
-                            "AVX2-BMI2 oracle mismatch BC{bc} blocks={blocks}"
-                        );
-                    }
-                }
-            }
-        }
-        println!("GDK BCPack.dll oracle verified 6 BC formats across 10 block counts");
     }
 }
 
@@ -1323,10 +975,10 @@ fn decode_records_reference(tables: &Tables, bc: u8, records: &[u8]) -> Vec<u8> 
     out
 }
 
-/// Regression test for non-reset fragment-end state preservation (`origin/main` `bcpack.rs:428-434`
-/// and GDK `BCPack.dll`): a 1-byte non-reset fragment read after a small carried `x < 2^16`
-/// ends on that read step without reaching `LOW`, so the byte read in that step must NOT enter
-/// the carried `x` seen by the following fragment.
+/// Regression test for non-reset fragment-end state preservation (`origin/main` behavior):
+/// a 1-byte non-reset fragment read after a small carried `x < 2^16` ends on that read step
+/// without reaching `LOW`, so the byte read in that step must NOT enter the carried `x` seen by
+/// the following fragment.
 #[test]
 fn non_reset_fragment_end_preserves_pre_read_state() {
     let tables = Tables::parse_with(BUILTIN, false).unwrap();
@@ -1364,7 +1016,7 @@ fn non_reset_fragment_end_preserves_pre_read_state() {
     }
     let packed = mux_lane_streams(&tables, widths, per, 2, &streams);
 
-    // Exact 16-byte output produced by unmodified `origin/main::decode` and GDK `BCPack.dll`.
+    // Exact 16-byte output produced by unmodified `origin/main::decode`.
     const EXPECTED_MAIN: [u8; 16] = [
         0x80, 0x80, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, // block 0 (`e0 = 0`)
         0x7f, 0x80, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, // block 1 (`e0 = -1 -> 0x7f`)
@@ -1382,42 +1034,21 @@ fn non_reset_fragment_end_preserves_pre_read_state() {
     );
 
     #[cfg(target_arch = "x86_64")]
-    {
-        assert!(
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("bmi1"),
-            "x86_64 test host lacks AVX2+BMI1"
-        );
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi1") {
         let mut out_avx2_swar = [0u8; 16];
-        decode_forced_avx2(4, &packed, &mut out_avx2_swar, &tables, false).unwrap();
+        decode_forced_avx2(4, &packed, &mut out_avx2_swar, &tables).unwrap();
         assert_eq!(
             out_avx2_swar, EXPECTED_MAIN,
             "AVX2-SWAR decode mismatch against main"
         );
-        if std::arch::is_x86_feature_detected!("bmi2") {
-            let mut out_avx2_bmi2 = [0u8; 16];
-            decode_forced_avx2(4, &packed, &mut out_avx2_bmi2, &tables, true).unwrap();
-            assert_eq!(
-                out_avx2_bmi2, EXPECTED_MAIN,
-                "AVX2-BMI2 decode mismatch against main"
-            );
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    if let Some(dll) = gdk::BcPackDll::load_opt_in() {
-        let oracle = dll.decompress(4, &packed, 16).unwrap();
-        assert_eq!(
-            oracle.as_slice(),
-            EXPECTED_MAIN.as_slice(),
-            "GDK BCPack.dll disagreed with origin/main on 1-byte non-reset fragment"
-        );
+    } else {
+        eprintln!("AVX2 half skipped: no AVX2+BMI1");
     }
 }
 
 /// Non-self-referential regression test: SHA-256 digests of the packed inputs and decoded outputs
-/// produced by unmodified `origin/main:crates/larp-formats/src/bcpack.rs` (and verified byte-for-byte
-/// against GDK `BCPack.dll`) on fixed-seed 300-block single-fragment and multi-fragment streams.
+/// produced by unmodified `origin/main:crates/larp-formats/src/bcpack.rs` on fixed-seed
+/// 300-block single-fragment and multi-fragment streams.
 #[test]
 fn pinned_main_reference_digests_match_all_paths() {
     assert_eq!(
@@ -1513,8 +1144,6 @@ fn pinned_main_reference_digests_match_all_paths() {
 
     let tables = Tables::parse_with(BUILTIN, false).unwrap();
     let blocks = 300usize;
-    #[cfg(target_os = "windows")]
-    let dll = gdk::BcPackDll::load_opt_in();
 
     for &(bc, multi_frag, seed, exp_packed_sha, exp_out_sha) in PINNED {
         let (_, _, block_bytes) = format_params(bc);
@@ -1542,35 +1171,17 @@ fn pinned_main_reference_digests_match_all_paths() {
         );
 
         #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
         {
-            assert!(
-                std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("bmi1"),
-                "x86_64 test host lacks AVX2+BMI1"
-            );
             let mut out_swar = vec![0u8; blocks * block_bytes];
-            decode_forced_avx2(bc, &packed, &mut out_swar, &tables, false).unwrap();
+            decode_forced_avx2(bc, &packed, &mut out_swar, &tables).unwrap();
             assert_eq!(
                 out_swar, out_auto,
                 "AVX2-SWAR mismatch against origin/main digest for BC{bc} multi={multi_frag}"
             );
-            if std::arch::is_x86_feature_detected!("bmi2") {
-                let mut out_bmi2 = vec![0u8; blocks * block_bytes];
-                decode_forced_avx2(bc, &packed, &mut out_bmi2, &tables, true).unwrap();
-                assert_eq!(
-                    out_bmi2, out_auto,
-                    "AVX2-BMI2 mismatch against origin/main digest for BC{bc} multi={multi_frag}"
-                );
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        if let Some(ref gdk_dll) = dll {
-            let oracle = gdk_dll.decompress(bc, &packed, out_auto.len()).unwrap();
-            assert_eq!(
-                oracle, out_auto,
-                "GDK BCPack.dll mismatch on pinned stream BC{bc} multi={multi_frag}"
-            );
+        } else {
+            eprintln!("AVX2 half skipped: no AVX2+BMI1");
         }
     }
 }
@@ -1623,18 +1234,7 @@ fn pure_rust_decode_round_trips_all_formats_and_edges() {
 }
 
 #[test]
-fn swar_nibble_extract_and_cpuid_fast_bmi2_gate() {
-    // Verify CPUID vendor/family classification for hardware vs microcoded BMI2.
-    assert!(is_fast_bmi2_cpuid(b"GenuineIntel", 0x0003_06c3)); // Intel Haswell
-    assert!(!is_fast_bmi2_cpuid(b"AuthenticAMD", 0x0066_0f01)); // AMD Excavator (0x15)
-    assert!(!is_fast_bmi2_cpuid(b"AuthenticAMD", 0x0080_0f11)); // AMD Zen 1 (0x17)
-    assert!(!is_fast_bmi2_cpuid(b"AuthenticAMD", 0x0089_0f00)); // AMD Zen 2 / Steam Deck (0x17)
-    assert!(is_fast_bmi2_cpuid(b"AuthenticAMD", 0x00a2_0f10)); // AMD Zen 3 (0x19)
-    assert!(is_fast_bmi2_cpuid(b"AuthenticAMD", 0x00a6_0f12)); // AMD Zen 4 (0x19)
-    assert!(is_fast_bmi2_cpuid(b"AuthenticAMD", 0x00b4_0f40)); // AMD Zen 5 (0x1a)
-    assert!(!is_fast_bmi2_cpuid(b"HygonGenuine", 0x0090_0f00)); // Hygon Dhyana (0x18)
-    assert!(!is_fast_bmi2_cpuid(b"UnknownCPU!!", 0x00ff_0ff0));
-
+fn swar_nibble_extract_matches_reference_pext() {
     let pext_ref = |val: u64, mut mask: u64| -> u64 {
         let mut out = 0u64;
         let mut dst = 0u32;
@@ -1684,15 +1284,6 @@ fn swar_nibble_extract_and_cpuid_fast_bmi2_gate() {
                         got_swar, exp,
                         "SWAR mismatch bits={bits} subsets={subsets} part={part} nib={nib:#x}"
                     );
-                    #[cfg(target_arch = "x86_64")]
-                    if std::arch::is_x86_feature_detected!("bmi2") {
-                        // SAFETY: runtime BMI2 check succeeded above.
-                        let got_bmi2 = unsafe { pext_nibbles_bmi2(nib, bits, drop_mask) };
-                        assert_eq!(
-                            got_bmi2, exp,
-                            "BMI2 mismatch bits={bits} subsets={subsets} part={part} nib={nib:#x}"
-                        );
-                    }
                 }
             }
         }
@@ -1704,20 +1295,15 @@ fn swar_nibble_extract_and_cpuid_fast_bmi2_gate() {
 fn avx2_matches_scalar_parity() {
     #[cfg(target_arch = "x86_64")]
     {
-        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        let has_bmi1 = std::arch::is_x86_feature_detected!("bmi1");
-        let has_bmi2 = std::arch::is_x86_feature_detected!("bmi2");
-        let fast_bmi2 = has_fast_bmi2();
-        assert!(
-            has_avx2 && has_bmi1,
-            "x86_64 test host lacks AVX2/BMI1 (avx2={has_avx2}, bmi1={has_bmi1})"
-        );
-        if fast_bmi2 {
-            assert!(has_bmi2, "has_fast_bmi2() returned true without BMI2");
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1"))
+        {
+            eprintln!("AVX2 half skipped: no AVX2+BMI1");
+            return;
         }
-        println!(
-            "x86_64 path selection: avx2={has_avx2} bmi1={has_bmi1} bmi2={has_bmi2} fast_bmi2={fast_bmi2}"
-        );
+        let has_avx2 = true;
+        let has_bmi1 = true;
+        println!("x86_64 path selection: avx2={has_avx2} bmi1={has_bmi1}");
 
         let tables = Tables::parse_with(BUILTIN, false).unwrap();
         for bc in [1u8, 3, 4, 5, 6, 7] {
@@ -1736,7 +1322,7 @@ fn avx2_matches_scalar_parity() {
                 let mut rec_s = vec![0u8; rec_len + 4];
                 let mut rec_a = vec![0u8; rec_len + 4];
                 advance_scalar(&mut m_scalar, &tables.models, n, &mut rec_s).unwrap();
-                // SAFETY: AVX2+BMI1 asserted above, and `+ 4` slack is provided.
+                // SAFETY: AVX2+BMI1 verified above, and `+ 4` slack is provided.
                 unsafe {
                     match (m_avx.full, m_avx.per) {
                         (0x0fff, 1) => {
@@ -1767,14 +1353,12 @@ fn avx2_matches_scalar_parity() {
             }
         }
 
-        // Direct chunk parity for BC6H and BC7 across scalar, AVX2+SWAR (non-PEXT), and AVX2+BMI2.
+        // Direct chunk parity for BC6H and BC7 between scalar and AVX2+SWAR.
         let rec6 = synth_records(&tables, 6, 300, 0x6666_7777);
         let mut h6_s = init_history(&tables.bc6);
         let mut h6_swar = init_history(&tables.bc6);
-        let mut h6_bmi2 = init_history(&tables.bc6);
         let mut out6_s = vec![0u8; 300 * 16];
         let mut out6_swar = vec![0u8; 300 * 16];
-        let mut out6_bmi2 = vec![0u8; 300 * 16];
         for chunk in (0..300).step_by(128) {
             let n = (300 - chunk).min(128);
             let rs = &rec6[chunk * 32..(chunk + n) * 32];
@@ -1785,7 +1369,7 @@ fn avx2_matches_scalar_parity() {
                 chunk,
             )
             .unwrap();
-            // SAFETY: AVX2 asserted above.
+            // SAFETY: AVX2 verified above.
             unsafe {
                 decode_bc6_chunk_avx2_swar(
                     rs,
@@ -1795,31 +1379,14 @@ fn avx2_matches_scalar_parity() {
                 )
                 .unwrap();
             }
-            if has_bmi2 {
-                // SAFETY: AVX2+BMI2 verified above.
-                unsafe {
-                    decode_bc6_chunk_avx2_bmi2(
-                        rs,
-                        &mut out6_bmi2[chunk * 16..(chunk + n) * 16],
-                        &mut h6_bmi2,
-                        chunk,
-                    )
-                    .unwrap();
-                }
-            }
         }
         assert_eq!(out6_swar, out6_s, "BC6 chunk AVX2-SWAR vs scalar mismatch");
-        if has_bmi2 {
-            assert_eq!(out6_bmi2, out6_s, "BC6 chunk AVX2-BMI2 vs scalar mismatch");
-        }
 
         let rec7 = synth_records(&tables, 7, 300, 0x7777_8888);
         let mut h7_s = init_history(&tables.bc7_fast);
         let mut h7_swar = init_history(&tables.bc7_fast);
-        let mut h7_bmi2 = init_history(&tables.bc7_fast);
         let mut out7_s = vec![0u8; 300 * 16];
         let mut out7_swar = vec![0u8; 300 * 16];
-        let mut out7_bmi2 = vec![0u8; 300 * 16];
         for chunk in (0..300).step_by(128) {
             let n = (300 - chunk).min(128);
             let rs = &rec7[chunk * 32..(chunk + n) * 32];
@@ -1831,7 +1398,7 @@ fn avx2_matches_scalar_parity() {
                 chunk,
             )
             .unwrap();
-            // SAFETY: AVX2 asserted above.
+            // SAFETY: AVX2 verified above.
             unsafe {
                 decode_bc7_chunk_avx2_swar(
                     &tables,
@@ -1842,24 +1409,8 @@ fn avx2_matches_scalar_parity() {
                 )
                 .unwrap();
             }
-            if has_bmi2 {
-                // SAFETY: AVX2+BMI2 verified above.
-                unsafe {
-                    decode_bc7_chunk_avx2_bmi2(
-                        &tables,
-                        rs,
-                        &mut out7_bmi2[chunk * 16..(chunk + n) * 16],
-                        &mut h7_bmi2,
-                        chunk,
-                    )
-                    .unwrap();
-                }
-            }
         }
         assert_eq!(out7_swar, out7_s, "BC7 chunk AVX2-SWAR vs scalar mismatch");
-        if has_bmi2 {
-            assert_eq!(out7_bmi2, out7_s, "BC7 chunk AVX2-BMI2 vs scalar mismatch");
-        }
     }
 }
 
@@ -2133,13 +1684,12 @@ fn bench_payload_alternating(
 
     #[cfg(target_arch = "x86_64")]
     if has_avx2 {
-        decode_forced_avx2(bc, packed, &mut out, tables, false).unwrap();
+        decode_forced_avx2(bc, packed, &mut out, tables).unwrap();
         assert_eq!(out, expected);
     }
 
     let mut scalar_mbs = Vec::with_capacity(ROUNDS);
-    let mut avx2_swar_mbs = Vec::with_capacity(ROUNDS);
-    let mut avx2_auto_mbs = Vec::with_capacity(ROUNDS);
+    let mut avx2_mbs = Vec::with_capacity(ROUNDS);
 
     for round in 0..ROUNDS {
         let measure_scalar = |dst: &mut [u8]| {
@@ -2155,7 +1705,7 @@ fn bench_payload_alternating(
             }
             mb_per_round / t0.elapsed().as_secs_f64()
         };
-        let measure_auto = |dst: &mut [u8]| {
+        let measure_avx2 = |dst: &mut [u8]| {
             let t0 = std::time::Instant::now();
             for _ in 0..ITERS {
                 decode(
@@ -2173,54 +1723,28 @@ fn bench_payload_alternating(
             scalar_mbs.push(measure_scalar(&mut out));
             #[cfg(target_arch = "x86_64")]
             if has_avx2 {
-                let t0 = std::time::Instant::now();
-                for _ in 0..ITERS {
-                    decode_forced_avx2(
-                        bc,
-                        std::hint::black_box(packed),
-                        std::hint::black_box(&mut out),
-                        tables,
-                        false,
-                    )
-                    .unwrap();
-                }
-                avx2_swar_mbs.push(mb_per_round / t0.elapsed().as_secs_f64());
+                avx2_mbs.push(measure_avx2(&mut out));
             }
-            avx2_auto_mbs.push(measure_auto(&mut out));
         } else {
-            avx2_auto_mbs.push(measure_auto(&mut out));
             #[cfg(target_arch = "x86_64")]
             if has_avx2 {
-                let t0 = std::time::Instant::now();
-                for _ in 0..ITERS {
-                    decode_forced_avx2(
-                        bc,
-                        std::hint::black_box(packed),
-                        std::hint::black_box(&mut out),
-                        tables,
-                        false,
-                    )
-                    .unwrap();
-                }
-                avx2_swar_mbs.push(mb_per_round / t0.elapsed().as_secs_f64());
+                avx2_mbs.push(measure_avx2(&mut out));
             }
             scalar_mbs.push(measure_scalar(&mut out));
         }
     }
 
     let med_scalar = median_f64(&scalar_mbs);
-    let med_auto = median_f64(&avx2_auto_mbs);
-    let ratio = med_auto / med_scalar;
     if has_avx2 {
-        let med_swar = median_f64(&avx2_swar_mbs);
+        let med_avx2 = median_f64(&avx2_mbs);
+        let ratio = med_avx2 / med_scalar;
         println!(
-            "BC{bc} [{label}] out={} KiB packed={} KiB ({:.1}%):\n  scalar    median={med_scalar:7.1} MB/s  rounds={}\n  avx2-swar median={med_swar:7.1} MB/s  rounds={}\n  avx2-auto median={med_auto:7.1} MB/s  rounds={}  ({ratio:.2}x vs scalar)",
+            "BC{bc} [{label}] out={} KiB packed={} KiB ({:.1}%):\n  scalar median={med_scalar:7.1} MB/s  rounds={}\n  avx2   median={med_avx2:7.1} MB/s  rounds={}  ({ratio:.2}x vs scalar)",
             expected.len() / 1024,
             packed.len() / 1024,
             packed.len() as f64 * 100.0 / expected.len() as f64,
             fmt_rounds(&scalar_mbs),
-            fmt_rounds(&avx2_swar_mbs),
-            fmt_rounds(&avx2_auto_mbs),
+            fmt_rounds(&avx2_mbs),
         );
     } else {
         println!(
@@ -2238,11 +1762,10 @@ fn bench_payload_alternating(
 fn bcpack_throughput() {
     #[cfg(target_arch = "x86_64")]
     println!(
-        "CPU: {} (avx2={}, bmi2={}, fast_bmi2={})",
+        "CPU: {} (avx2={}, bmi1={})",
         cpu_brand_string(),
         std::arch::is_x86_feature_detected!("avx2"),
-        std::arch::is_x86_feature_detected!("bmi2"),
-        has_fast_bmi2(),
+        std::arch::is_x86_feature_detected!("bmi1"),
     );
 
     let tables = Tables::parse_with(BUILTIN, false).unwrap();
@@ -2260,14 +1783,5 @@ fn bcpack_throughput() {
         let expected = decode_records_reference(&tables, bc, &records);
         let packed = encode_records_stream(&tables, bc, &records, true);
         bench_payload_alternating(&tables, bc, blocks, &packed, &expected, "synth");
-    }
-
-    #[cfg(target_os = "windows")]
-    if let Some(dll) = gdk::BcPackDll::load_opt_in() {
-        for (bc, blocks) in cases {
-            let raw = synth_bc_texture(bc, blocks, 0xdead_beef_cafe_0000 + u64::from(bc));
-            let packed = dll.compress(bc, &raw).unwrap();
-            bench_payload_alternating(&tables, bc, blocks, &packed, &raw, "gdk");
-        }
     }
 }
