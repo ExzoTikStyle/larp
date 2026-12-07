@@ -162,7 +162,10 @@ impl Shader {
                 let applied =
                     crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                 t.replaced = applied.is_some();
-                if has_replacement && applied.is_none() {
+                if has_replacement
+                    && applied.is_none()
+                    && larp_shader::emit::sites::rt_discover_active()
+                {
                     let _zone =
                         larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                     if let Ok(retranslated) = translate(&self.container, false, false) {
@@ -199,7 +202,9 @@ impl Shader {
                     );
                     Ok(t)
                 } else {
-                    let fallback = if has_replacement {
+                    let fallback = if has_replacement
+                        && larp_shader::emit::sites::rt_discover_active()
+                    {
                         let _zone = larp_tracy::zone!(
                             "shader translation",
                             "{} {}",
@@ -459,6 +464,11 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TRANSLATE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(
@@ -466,6 +476,8 @@ fn translate(
     quad_masked: bool,
     without_autodiscover: bool,
 ) -> Result<Translated, String> {
+    #[cfg(test)]
+    TRANSLATE_CALLS.with(|c| c.set(c.get() + 1));
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -1599,206 +1611,317 @@ mod fallback_tests {
     }
 
     #[test]
-    fn suppressed_ok_with_unapplied_replacement_retries_with_rt_autodiscovery() {
-        let replace_dir = ScratchDir::new("case_a");
-        let save_dir = ScratchDir::new("case_a_save");
+    fn default_autodiscover_off_keeps_initial_result_without_retry() {
+        assert!(
+            !larp_shader::emit::sites::rt_discover_active(),
+            "RT auto-discovery must be off by default when LARP_RT_DISCOVER is unset"
+        );
 
-        let container_a = synthetic_rt_container(true, false, 0xAA);
-        let suppressed = super::translate(&container_a, false, true)
+        let replace_dir = ScratchDir::new("default_off");
+        let save_dir = ScratchDir::new("default_off_save");
+
+        // Case 1: suppressed translation succeeds (`Ok`), replacement is refused -> returns
+        // original `without_autodiscover` result with 0 redundant retry passes.
+        let container_ok = synthetic_rt_container(true, false, 0xA5);
+        let suppressed_ok = super::translate(&container_ok, false, true)
             .expect("suppressed software-BVH translation should succeed");
         assert!(
-            !suppressed.host.root_srvs.iter().copied().any(is_rtas_slot),
+            !suppressed_ok.host.root_srvs.iter().copied().any(is_rtas_slot),
             "suppressed translation must not substitute RTAS"
         );
-        let discovered = super::translate(&container_a, false, false)
-            .expect("discovery-enabled translation should succeed");
+        let default_ok = super::translate(&container_ok, false, false)
+            .expect("default translation should succeed without RT auto-discovery");
         assert!(
-            discovered.host.root_srvs.iter().copied().any(is_rtas_slot),
-            "discovery-enabled translation must bind host RTAS"
+            !default_ok.host.root_srvs.iter().copied().any(is_rtas_slot),
+            "default translation must not bind host RTAS when LARP_RT_DISCOVER is off"
         );
+        assert_eq!(default_ok.host.dxil, suppressed_ok.host.dxil);
 
-        let shader_a = super::shader("compute", &container_a);
+        let shader_ok = super::shader("compute", &container_ok);
         write_replacement(
             &replace_dir.0,
-            &shader_a.hash,
+            &shader_ok.hash,
             &synthetic_replacement_dxil(Some(99)),
         );
 
-        // Control: valid replacement IS applied and keeps auto-discovery suppressed.
-        let container_ctrl = synthetic_rt_container(true, false, 0x11);
-        let suppressed_ctrl = super::translate(&container_ctrl, false, true)
-            .expect("control suppressed software-BVH translation should succeed");
-        let shader_ctrl = super::shader("compute", &container_ctrl);
-        let valid_repl = synthetic_replacement_dxil(None);
-        write_replacement(&replace_dir.0, &shader_ctrl.hash, &valid_repl);
+        // Case 2: suppressed translation fails (`Err`), `.interface` exists, replacement refused
+        // -> fails directly without a duplicate retry translation pass.
+        let container_err_iface = synthetic_rt_container(false, false, 0x5A);
+        let shader_err_iface = super::shader("compute", &container_err_iface);
+        write_replacement(
+            &replace_dir.0,
+            &shader_err_iface.hash,
+            &synthetic_replacement_dxil(Some(99)),
+        );
+        std::fs::write(
+            replace_dir
+                .0
+                .join(format!("{}.compute.interface", shader_err_iface.hash)),
+            "# layout-derived interface\n",
+        )
+        .unwrap();
+
+        // Case 3: suppressed translation fails (`Err`), no `.interface`, replacement unapplied
+        // -> records `shader_replace::untranslated` and fails without a duplicate retry pass.
+        let container_err_no_iface = synthetic_rt_container(false, false, 0xE7);
+        let shader_err_no_iface = super::shader("compute", &container_err_no_iface);
+        write_replacement(
+            &replace_dir.0,
+            &shader_err_no_iface.hash,
+            &synthetic_replacement_dxil(Some(99)),
+        );
 
         crate::shader_replace::with_test_folder(&replace_dir.0, || {
-            assert!(crate::shader_replace::has_replacement(&shader_a.hash, "compute"));
-            let t = shader_a
+            super::TRANSLATE_CALLS.with(|c| c.set(0));
+            let t = shader_ok
                 .translated()
-                .expect("should fall back to discovery-enabled translation");
+                .expect("unapplied replacement must keep initial software-BVH translation");
+            assert_eq!(
+                super::TRANSLATE_CALLS.with(std::cell::Cell::get),
+                1,
+                "must not run a duplicate retry translation when RT auto-discovery is off"
+            );
             assert!(!t.replaced);
+            assert!(!t.host.root_srvs.iter().copied().any(is_rtas_slot));
+            assert_eq!(t.host.dxil, suppressed_ok.host.dxil);
+
+            super::TRANSLATE_CALLS.with(|c| c.set(0));
+            let saved = shader_ok
+                .translate_saving(Some(&save_dir.0))
+                .expect("translate_saving should keep initial software-BVH translation");
+            assert_eq!(super::TRANSLATE_CALLS.with(std::cell::Cell::get), 1);
+            assert_eq!(saved.host.dxil, suppressed_ok.host.dxil);
+            assert_eq!(
+                std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_ok.hash))).unwrap(),
+                suppressed_ok.host.dxil
+            );
+
+            super::TRANSLATE_CALLS.with(|c| c.set(0));
+            assert!(shader_err_iface.translated().is_none());
+            assert_eq!(super::TRANSLATE_CALLS.with(std::cell::Cell::get), 1);
+
+            super::TRANSLATE_CALLS.with(|c| c.set(0));
+            let untranslated_before = crate::shader_replace::counts()[2];
+            assert!(shader_err_no_iface.translated().is_none());
+            assert_eq!(super::TRANSLATE_CALLS.with(std::cell::Cell::get), 1);
+            assert!(crate::shader_replace::counts()[2] > untranslated_before);
+        });
+    }
+
+    #[test]
+    fn suppressed_ok_with_unapplied_replacement_retries_with_rt_autodiscovery() {
+        larp_shader::emit::sites::with_autodiscover(|| {
+            let replace_dir = ScratchDir::new("case_a");
+            let save_dir = ScratchDir::new("case_a_save");
+
+            let container_a = synthetic_rt_container(true, false, 0xAA);
+            let suppressed = super::translate(&container_a, false, true)
+                .expect("suppressed software-BVH translation should succeed");
             assert!(
-                t.host.root_srvs.iter().copied().any(is_rtas_slot),
-                "fallback after unapplied replacement must retry with RT auto-discovery"
+                !suppressed.host.root_srvs.iter().copied().any(is_rtas_slot),
+                "suppressed translation must not substitute RTAS"
+            );
+            let discovered = super::translate(&container_a, false, false)
+                .expect("discovery-enabled translation should succeed");
+            assert!(
+                discovered.host.root_srvs.iter().copied().any(is_rtas_slot),
+                "discovery-enabled translation must bind host RTAS"
             );
 
-            let saved = shader_a
-                .translate_saving(Some(&save_dir.0))
-                .expect("translate_saving should succeed via discovery retry");
-            assert_eq!(
-                std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_a.hash))).unwrap(),
-                saved.host.dxil
+            let shader_a = super::shader("compute", &container_a);
+            write_replacement(
+                &replace_dir.0,
+                &shader_a.hash,
+                &synthetic_replacement_dxil(Some(99)),
             );
 
-            let ctrl = shader_ctrl
-                .translated()
-                .expect("valid replacement should succeed");
-            assert!(ctrl.replaced);
-            assert_eq!(ctrl.host.dxil, valid_repl);
-            assert!(!ctrl.host.root_srvs.iter().copied().any(is_rtas_slot));
+            // Control: valid replacement IS applied and keeps auto-discovery suppressed.
+            let container_ctrl = synthetic_rt_container(true, false, 0x11);
+            let suppressed_ctrl = super::translate(&container_ctrl, false, true)
+                .expect("control suppressed software-BVH translation should succeed");
+            let shader_ctrl = super::shader("compute", &container_ctrl);
+            let valid_repl = synthetic_replacement_dxil(None);
+            write_replacement(&replace_dir.0, &shader_ctrl.hash, &valid_repl);
 
-            let saved_ctrl = shader_ctrl
-                .translate_saving(Some(&save_dir.0))
-                .expect("control translate_saving should succeed");
-            assert!(saved_ctrl.replaced);
-            assert_eq!(
-                std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_ctrl.hash)))
-                    .unwrap(),
-                suppressed_ctrl.host.dxil
-            );
+            crate::shader_replace::with_test_folder(&replace_dir.0, || {
+                assert!(crate::shader_replace::has_replacement(&shader_a.hash, "compute"));
+                super::TRANSLATE_CALLS.with(|c| c.set(0));
+                let t = shader_a
+                    .translated()
+                    .expect("should fall back to discovery-enabled translation");
+                assert_eq!(super::TRANSLATE_CALLS.with(std::cell::Cell::get), 2);
+                assert!(!t.replaced);
+                assert!(
+                    t.host.root_srvs.iter().copied().any(is_rtas_slot),
+                    "fallback after unapplied replacement must retry with RT auto-discovery"
+                );
+
+                let saved = shader_a
+                    .translate_saving(Some(&save_dir.0))
+                    .expect("translate_saving should succeed via discovery retry");
+                assert_eq!(
+                    std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_a.hash)))
+                        .unwrap(),
+                    saved.host.dxil
+                );
+
+                let ctrl = shader_ctrl
+                    .translated()
+                    .expect("valid replacement should succeed");
+                assert!(ctrl.replaced);
+                assert_eq!(ctrl.host.dxil, valid_repl);
+                assert!(!ctrl.host.root_srvs.iter().copied().any(is_rtas_slot));
+
+                let saved_ctrl = shader_ctrl
+                    .translate_saving(Some(&save_dir.0))
+                    .expect("control translate_saving should succeed");
+                assert!(saved_ctrl.replaced);
+                assert_eq!(
+                    std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_ctrl.hash)))
+                        .unwrap(),
+                    suppressed_ctrl.host.dxil
+                );
+            });
         });
     }
 
     #[test]
     fn suppressed_err_with_unapplied_or_refused_replacement_retries_with_rt_autodiscovery() {
-        let replace_dir = ScratchDir::new("case_b");
-        let save_dir = ScratchDir::new("case_b_save");
+        larp_shader::emit::sites::with_autodiscover(|| {
+            let replace_dir = ScratchDir::new("case_b");
+            let save_dir = ScratchDir::new("case_b_save");
 
-        // Subcase B1: suppressed translation fails (`Err`), `.interface` exists (`untranslated`
-        // returns `Some`), and `apply` refuses the `.dxil` -> must retry discovery and succeed.
-        let container_b1 = synthetic_rt_container(false, false, 0x55);
-        assert!(
-            super::translate(&container_b1, false, true).is_err(),
-            "suppressed translation must fail when RETURN_BARYCENTRICS is unset"
-        );
-        let shader_b1 = super::shader("compute", &container_b1);
-        write_replacement(
-            &replace_dir.0,
-            &shader_b1.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-        std::fs::write(
-            replace_dir
-                .0
-                .join(format!("{}.compute.interface", shader_b1.hash)),
-            "# layout-derived interface\n",
-        )
-        .unwrap();
-
-        // Subcase B2: suppressed translation fails (`Err`), replacement has no `.interface`
-        // (`untranslated` returns `None`) -> must also retry discovery, succeed, and save `.dxil`.
-        let container_b2 = synthetic_rt_container(false, false, 0x7F);
-        assert!(super::translate(&container_b2, false, true).is_err());
-        let shader_b2 = super::shader("compute", &container_b2);
-        write_replacement(
-            &replace_dir.0,
-            &shader_b2.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-
-        // Subcase B3: both suppressed and discovery-enabled translations fail (wave64 rejected by
-        // discovery, software BVH rejected by `!RETURN_BARYCENTRICS`), and `.interface` replacement
-        // is refused -> `translated()` must still fail (`None`).
-        let container_b3 = synthetic_rt_container(false, true, 0x33);
-        assert!(super::translate(&container_b3, false, true).is_err());
-        assert!(super::translate(&container_b3, false, false).is_err());
-        let shader_b3 = super::shader("compute", &container_b3);
-        write_replacement(
-            &replace_dir.0,
-            &shader_b3.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-        std::fs::write(
-            replace_dir
-                .0
-                .join(format!("{}.compute.interface", shader_b3.hash)),
-            "# layout-derived interface\n",
-        )
-        .unwrap();
-
-        // Subcase B4: both suppressed and discovery-enabled translations fail, without `.interface`
-        // -> `translated()` fails (`None`) and records `shader_replace::untranslated`.
-        let container_b4 = synthetic_rt_container(false, true, 0x3C);
-        assert!(super::translate(&container_b4, false, true).is_err());
-        assert!(super::translate(&container_b4, false, false).is_err());
-        let shader_b4 = super::shader("compute", &container_b4);
-        write_replacement(
-            &replace_dir.0,
-            &shader_b4.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-
-        // Control: suppressed translation fails (`Err`), valid `.interface` + `.dxil` IS accepted
-        // without translation (`replaced == true`, discovery not needed).
-        let container_ctrl = synthetic_rt_container(false, false, 0x0F);
-        assert!(super::translate(&container_ctrl, false, true).is_err());
-        let shader_ctrl = super::shader("compute", &container_ctrl);
-        let valid_repl = synthetic_replacement_dxil(None);
-        write_replacement(&replace_dir.0, &shader_ctrl.hash, &valid_repl);
-        std::fs::write(
-            replace_dir
-                .0
-                .join(format!("{}.compute.interface", shader_ctrl.hash)),
-            "# layout-derived interface\n",
-        )
-        .unwrap();
-
-        crate::shader_replace::with_test_folder(&replace_dir.0, || {
-            assert!(crate::shader_replace::has_replacement(&shader_b1.hash, "compute"));
-            assert!(super::untranslated(&container_b1, &shader_b1.hash, "compute").is_some());
-            let t1 = shader_b1
-                .translated()
-                .expect("refused without-translation replacement must fall back to RT discovery");
-            assert!(!t1.replaced);
-            assert!(t1.host.root_srvs.iter().copied().any(is_rtas_slot));
-
-            assert!(crate::shader_replace::has_replacement(&shader_b2.hash, "compute"));
-            assert!(super::untranslated(&container_b2, &shader_b2.hash, "compute").is_none());
-            let kept_before = super::kept();
-            let t2 = shader_b2
-                .translated()
-                .expect("unapplied replacement after suppressed Err must fall back to RT discovery");
-            assert!(!t2.replaced);
-            assert!(t2.host.root_srvs.iter().copied().any(is_rtas_slot));
-            let kept_after = super::kept();
-            assert!(kept_after[2] > kept_before[2]);
-            assert!(kept_after[3] >= kept_before[3] + t2.host.dxil.len() as u64);
-
-            let saved2 = shader_b2
-                .translate_saving(Some(&save_dir.0))
-                .expect("translate_saving must succeed via discovery retry");
-            assert_eq!(
-                std::fs::read(save_dir.0.join(format!("{}.compute.cdxil", shader_b2.hash))).unwrap(),
-                container_b2
+            // Subcase B1: suppressed translation fails (`Err`), `.interface` exists (`untranslated`
+            // returns `Some`), and `apply` refuses the `.dxil` -> must retry discovery and succeed.
+            let container_b1 = synthetic_rt_container(false, false, 0x55);
+            assert!(
+                super::translate(&container_b1, false, true).is_err(),
+                "suppressed translation must fail when RETURN_BARYCENTRICS is unset"
             );
-            assert_eq!(
-                std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_b2.hash))).unwrap(),
-                saved2.host.dxil
+            let shader_b1 = super::shader("compute", &container_b1);
+            write_replacement(
+                &replace_dir.0,
+                &shader_b1.hash,
+                &synthetic_replacement_dxil(Some(99)),
+            );
+            std::fs::write(
+                replace_dir
+                    .0
+                    .join(format!("{}.compute.interface", shader_b1.hash)),
+                "# layout-derived interface\n",
+            )
+            .unwrap();
+
+            // Subcase B2: suppressed translation fails (`Err`), replacement has no `.interface`
+            // (`untranslated` returns `None`) -> must also retry discovery, succeed, and save `.dxil`.
+            let container_b2 = synthetic_rt_container(false, false, 0x7F);
+            assert!(super::translate(&container_b2, false, true).is_err());
+            let shader_b2 = super::shader("compute", &container_b2);
+            write_replacement(
+                &replace_dir.0,
+                &shader_b2.hash,
+                &synthetic_replacement_dxil(Some(99)),
             );
 
-            assert!(shader_b3.translated().is_none());
+            // Subcase B3: both suppressed and discovery-enabled translations fail (wave64 rejected by
+            // discovery, software BVH rejected by `!RETURN_BARYCENTRICS`), and `.interface` replacement
+            // is refused -> `translated()` must still fail (`None`).
+            let container_b3 = synthetic_rt_container(false, true, 0x33);
+            assert!(super::translate(&container_b3, false, true).is_err());
+            assert!(super::translate(&container_b3, false, false).is_err());
+            let shader_b3 = super::shader("compute", &container_b3);
+            write_replacement(
+                &replace_dir.0,
+                &shader_b3.hash,
+                &synthetic_replacement_dxil(Some(99)),
+            );
+            std::fs::write(
+                replace_dir
+                    .0
+                    .join(format!("{}.compute.interface", shader_b3.hash)),
+                "# layout-derived interface\n",
+            )
+            .unwrap();
 
-            let untranslated_before = crate::shader_replace::counts()[2];
-            assert!(shader_b4.translated().is_none());
-            assert!(crate::shader_replace::counts()[2] > untranslated_before);
+            // Subcase B4: both suppressed and discovery-enabled translations fail, without `.interface`
+            // -> `translated()` fails (`None`) and records `shader_replace::untranslated`.
+            let container_b4 = synthetic_rt_container(false, true, 0x3C);
+            assert!(super::translate(&container_b4, false, true).is_err());
+            assert!(super::translate(&container_b4, false, false).is_err());
+            let shader_b4 = super::shader("compute", &container_b4);
+            write_replacement(
+                &replace_dir.0,
+                &shader_b4.hash,
+                &synthetic_replacement_dxil(Some(99)),
+            );
 
-            let ctrl = shader_ctrl
-                .translated()
-                .expect("valid without-translation replacement should succeed");
-            assert!(ctrl.replaced);
-            assert_eq!(ctrl.host.dxil, valid_repl);
-            assert!(!ctrl.host.root_srvs.iter().copied().any(is_rtas_slot));
+            // Control: suppressed translation fails (`Err`), valid `.interface` + `.dxil` IS accepted
+            // without translation (`replaced == true`, discovery not needed).
+            let container_ctrl = synthetic_rt_container(false, false, 0x0F);
+            assert!(super::translate(&container_ctrl, false, true).is_err());
+            let shader_ctrl = super::shader("compute", &container_ctrl);
+            let valid_repl = synthetic_replacement_dxil(None);
+            write_replacement(&replace_dir.0, &shader_ctrl.hash, &valid_repl);
+            std::fs::write(
+                replace_dir
+                    .0
+                    .join(format!("{}.compute.interface", shader_ctrl.hash)),
+                "# layout-derived interface\n",
+            )
+            .unwrap();
+
+            crate::shader_replace::with_test_folder(&replace_dir.0, || {
+                assert!(crate::shader_replace::has_replacement(&shader_b1.hash, "compute"));
+                assert!(super::untranslated(&container_b1, &shader_b1.hash, "compute").is_some());
+                super::TRANSLATE_CALLS.with(|c| c.set(0));
+                let t1 = shader_b1
+                    .translated()
+                    .expect("refused without-translation replacement must fall back to RT discovery");
+                assert_eq!(super::TRANSLATE_CALLS.with(std::cell::Cell::get), 2);
+                assert!(!t1.replaced);
+                assert!(t1.host.root_srvs.iter().copied().any(is_rtas_slot));
+
+                assert!(crate::shader_replace::has_replacement(&shader_b2.hash, "compute"));
+                assert!(super::untranslated(&container_b2, &shader_b2.hash, "compute").is_none());
+                let kept_before = super::kept();
+                super::TRANSLATE_CALLS.with(|c| c.set(0));
+                let t2 = shader_b2.translated().expect(
+                    "unapplied replacement after suppressed Err must fall back to RT discovery",
+                );
+                assert_eq!(super::TRANSLATE_CALLS.with(std::cell::Cell::get), 2);
+                assert!(!t2.replaced);
+                assert!(t2.host.root_srvs.iter().copied().any(is_rtas_slot));
+                let kept_after = super::kept();
+                assert!(kept_after[2] > kept_before[2]);
+                assert!(kept_after[3] >= kept_before[3] + t2.host.dxil.len() as u64);
+
+                let saved2 = shader_b2
+                    .translate_saving(Some(&save_dir.0))
+                    .expect("translate_saving must succeed via discovery retry");
+                assert_eq!(
+                    std::fs::read(save_dir.0.join(format!("{}.compute.cdxil", shader_b2.hash)))
+                        .unwrap(),
+                    container_b2
+                );
+                assert_eq!(
+                    std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_b2.hash)))
+                        .unwrap(),
+                    saved2.host.dxil
+                );
+
+                assert!(shader_b3.translated().is_none());
+
+                let untranslated_before = crate::shader_replace::counts()[2];
+                assert!(shader_b4.translated().is_none());
+                assert!(crate::shader_replace::counts()[2] > untranslated_before);
+
+                let ctrl = shader_ctrl
+                    .translated()
+                    .expect("valid without-translation replacement should succeed");
+                assert!(ctrl.replaced);
+                assert_eq!(ctrl.host.dxil, valid_repl);
+                assert!(!ctrl.host.root_srvs.iter().copied().any(is_rtas_slot));
+            });
         });
     }
 }

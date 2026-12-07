@@ -4209,215 +4209,238 @@ mod tests {
         // Baseline positive synthetic walk (`mask = 0xAA`, `Const(0.25)` tmin).
         let ok_native = build_synthetic_rt_native(SyntheticOpts::default());
         let ok_prog = crate::spill::build(&ok_native).expect("decode synthetic RT walk");
-        let plan = sites::plan(0xDEAD_0001, &ok_native, &ok_prog)
-            .expect("should attempt auto-discovery")
-            .expect("valid synthetic walk should pass all site checks");
-        assert_eq!(plan.len(), 1);
-        let q = sites::apply(&plan, &ok_prog).expect("apply auto plan");
-        assert!(sites::loops_kept(&ok_native, &ok_prog, &q));
 
-        // Positive 2: `mask = 0xFF`, `accept_first_hit = true`, VGPR `tmin = v6` (`Tmin::Reg`).
-        let ok2_native = build_synthetic_rt_native(SyntheticOpts {
-            mask: 0xFF,
-            accept_first_hit: true,
-            tmin_reg: Some(6),
-            write_tmin_in_walk: false,
-            ..Default::default()
-        });
-        let ok2_prog = crate::spill::build(&ok2_native).expect("decode synthetic RT walk 2");
-        let plan2 = sites::plan(0xDEAD_0010, &ok2_native, &ok2_prog)
-            .expect("should attempt auto-discovery")
-            .expect("valid synthetic walk with accept_first_hit + VGPR tmin should pass");
-        assert_eq!(plan2.len(), 1);
-        let q2 = sites::apply(&plan2, &ok2_prog).expect("apply auto plan 2");
-        assert!(sites::loops_kept(&ok2_native, &ok2_prog, &q2));
-
-        // Positive 3: Scalar `tmin = s6` (`Tmin::SReg`).
-        let ok3_native = build_synthetic_rt_native(SyntheticOpts {
-            mask: 0x55,
-            tmin_sreg: Some(6),
-            ..Default::default()
-        });
-        let ok3_prog = crate::spill::build(&ok3_native).expect("decode synthetic RT walk 3");
-        let discovered3 = super::discover(&ok3_native, &ok3_prog).expect("discover SReg tmin");
-        assert_eq!(discovered3.len(), 1);
-        assert!(
-            matches!(discovered3[0].tmin, sites::Tmin::SReg { reg: 6, .. }),
-            "expected Tmin::SReg {{ reg: 6, .. }}, got {:?}",
-            discovered3[0].tmin
-        );
-        let plan3 = sites::plan(0xDEAD_0011, &ok3_native, &ok3_prog)
-            .expect("should attempt auto-discovery")
-            .expect("valid synthetic walk with SGPR tmin should pass");
-        assert_eq!(plan3.len(), 1);
-        let q3 = sites::apply(&plan3, &ok3_prog).expect("apply auto plan 3");
-        assert!(sites::loops_kept(&ok3_native, &ok3_prog, &q3));
-
-        // Switch & thread-local suppression checks (`LARP_RT_DISCOVER` + `without_autodiscover`).
+        // Switch & opt-in default checks (`LARP_RT_DISCOVER` off by default).
         assert!(crate::SWITCHES.contains(&"LARP_RT_DISCOVER"));
-        assert!(sites::parse_rt_discover(None));
+        assert!(!sites::parse_rt_discover(None));
+        assert!(!sites::parse_rt_discover(Some("")));
         assert!(sites::parse_rt_discover(Some("1")));
+        assert!(sites::parse_rt_discover(Some("ON")));
+        assert!(sites::parse_rt_discover(Some("true")));
+        assert!(sites::parse_rt_discover(Some(" yes ")));
         assert!(!sites::parse_rt_discover(Some("0")));
         assert!(!sites::parse_rt_discover(Some("off")));
         assert!(!sites::parse_rt_discover(Some("FALSE")));
+        assert!(!sites::parse_rt_discover(Some("no")));
+        assert!(!sites::parse_rt_discover(Some("2")));
+        assert!(!sites::rt_discover_active());
         assert!(
-            sites::without_autodiscover(|| sites::plan(0xDEAD_0001, &ok_native, &ok_prog))
-                .is_none()
-        );
-        assert!(
-            sites::plan(0xDEAD_0001, &ok_native, &ok_prog)
-                .unwrap()
-                .is_ok()
+            sites::plan(0xDEAD_0001, &ok_native, &ok_prog).is_none(),
+            "sites::plan must return None by default when LARP_RT_DISCOVER is unset"
         );
 
-        // Negative 0: No BVH test at all -> `plan` must return `None` immediately.
-        let mut no_bvh_native = build_synthetic_rt_native(SyntheticOpts::default());
-        no_bvh_native.code = [
-            s_load_dwordx4(8, 4, 0),
-            [v_mov_b32_e32(0, INLINE_0), S_ENDPGM],
-        ]
-        .concat()
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-        let no_bvh_prog = crate::spill::build(&no_bvh_native).unwrap();
-        assert!(sites::plan(0xDEAD_0000, &no_bvh_native, &no_bvh_prog).is_none());
+        sites::with_autodiscover(|| {
+            assert!(sites::rt_discover_active());
+            let plan = sites::plan(0xDEAD_0001, &ok_native, &ok_prog)
+                .expect("should attempt auto-discovery")
+                .expect("valid synthetic walk should pass all site checks");
+            assert_eq!(plan.len(), 1);
+            let q = sites::apply(&plan, &ok_prog).expect("apply auto plan");
+            assert!(sites::loops_kept(&ok_native, &ok_prog, &q));
 
-        // Negative 1..16: Structural / semantic violations must be rejected cleanly.
-        let negatives: &[(&str, SyntheticOpts)] = &[
-            (
-                "wave64",
-                SyntheticOpts {
-                    wave64: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "ahs_in_back",
-                SyntheticOpts {
-                    include_ahs_in_back: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "leak_cond_after_x",
-                SyntheticOpts {
-                    leak_cond_after_x: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "store_in_walk",
-                SyntheticOpts {
-                    store_in_walk: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "bad_hit_use_after_x",
-                SyntheticOpts {
-                    bad_hit_use_after_x: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "drop_exec_restore_at_x",
-                SyntheticOpts {
-                    drop_exec_restore_at_x: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "unlisted_view_load",
-                SyntheticOpts {
-                    unlisted_view_load: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "vgpr_tmin_written_in_walk",
-                SyntheticOpts {
-                    tmin_reg: Some(6),
-                    write_tmin_in_walk: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "sgpr_tmin_written_in_walk",
-                SyntheticOpts {
-                    tmin_sreg: Some(6),
-                    write_tmin_in_walk: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "clobber_ray_before_test",
-                SyntheticOpts {
-                    clobber_ray_before_test: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "wrong_tmin_polarity",
-                SyntheticOpts {
-                    wrong_tmin_polarity: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "iter_limit_clamp",
-                SyntheticOpts {
-                    iter_limit_clamp: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "zero_instance_mask",
-                SyntheticOpts {
-                    mask: 0,
-                    ..Default::default()
-                },
-            ),
-            (
-                "dynamic_instance_mask",
-                SyntheticOpts {
-                    dynamic_mask: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "dynamic_cull_ray_flags",
-                SyntheticOpts {
-                    cull_mode: SyntheticCull::DynamicFlags,
-                    ..Default::default()
-                },
-            ),
-            (
-                "dynamic_cull_opaque_ray_flags",
-                SyntheticOpts {
-                    opaque_mode: SyntheticOpaque::DynamicCullOpaqueFlags,
-                    ..Default::default()
-                },
-            ),
-            (
-                "cull_opaque_without_ahs",
-                SyntheticOpts {
-                    opaque_mode: SyntheticOpaque::CullOpaque,
-                    ..Default::default()
-                },
-            ),
-        ];
+            // Positive 2: `mask = 0xFF`, `accept_first_hit = true`, VGPR `tmin = v6` (`Tmin::Reg`).
+            let ok2_native = build_synthetic_rt_native(SyntheticOpts {
+                mask: 0xFF,
+                accept_first_hit: true,
+                tmin_reg: Some(6),
+                write_tmin_in_walk: false,
+                ..Default::default()
+            });
+            let ok2_prog = crate::spill::build(&ok2_native).expect("decode synthetic RT walk 2");
+            let plan2 = sites::plan(0xDEAD_0010, &ok2_native, &ok2_prog)
+                .expect("should attempt auto-discovery")
+                .expect("valid synthetic walk with accept_first_hit + VGPR tmin should pass");
+            assert_eq!(plan2.len(), 1);
+            let q2 = sites::apply(&plan2, &ok2_prog).expect("apply auto plan 2");
+            assert!(sites::loops_kept(&ok2_native, &ok2_prog, &q2));
 
-        for (idx, &(name, opts)) in negatives.iter().enumerate() {
-            let n = build_synthetic_rt_native(opts);
-            let p = crate::spill::build(&n).unwrap_or_else(|e| panic!("{name}: build failed: {e}"));
+            // Positive 3: Scalar `tmin = s6` (`Tmin::SReg`).
+            let ok3_native = build_synthetic_rt_native(SyntheticOpts {
+                mask: 0x55,
+                tmin_sreg: Some(6),
+                ..Default::default()
+            });
+            let ok3_prog = crate::spill::build(&ok3_native).expect("decode synthetic RT walk 3");
+            let discovered3 = super::discover(&ok3_native, &ok3_prog).expect("discover SReg tmin");
+            assert_eq!(discovered3.len(), 1);
             assert!(
-                sites::plan(0xDEAD_0100 + idx as u64, &n, &p)
-                    .unwrap_or_else(|| panic!("{name}: expected Some(Err)"))
-                    .is_err(),
-                "{name}: negative control must be rejected by auto-discovery"
+                matches!(discovered3[0].tmin, sites::Tmin::SReg { reg: 6, .. }),
+                "expected Tmin::SReg {{ reg: 6, .. }}, got {:?}",
+                discovered3[0].tmin
             );
-        }
+            let plan3 = sites::plan(0xDEAD_0011, &ok3_native, &ok3_prog)
+                .expect("should attempt auto-discovery")
+                .expect("valid synthetic walk with SGPR tmin should pass");
+            assert_eq!(plan3.len(), 1);
+            let q3 = sites::apply(&plan3, &ok3_prog).expect("apply auto plan 3");
+            assert!(sites::loops_kept(&ok3_native, &ok3_prog, &q3));
+
+            // `without_autodiscover` still suppresses discovery inside `with_autodiscover`.
+            assert!(
+                sites::without_autodiscover(|| {
+                    assert!(!sites::rt_discover_active());
+                    sites::plan(0xDEAD_0001, &ok_native, &ok_prog)
+                })
+                .is_none()
+            );
+            assert!(sites::rt_discover_active());
+            assert!(
+                sites::plan(0xDEAD_0001, &ok_native, &ok_prog)
+                    .unwrap()
+                    .is_ok()
+            );
+
+            // Negative 0: No BVH test at all -> `plan` must return `None` immediately.
+            let mut no_bvh_native = build_synthetic_rt_native(SyntheticOpts::default());
+            no_bvh_native.code = [
+                s_load_dwordx4(8, 4, 0),
+                [v_mov_b32_e32(0, INLINE_0), S_ENDPGM],
+            ]
+            .concat()
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+            let no_bvh_prog = crate::spill::build(&no_bvh_native).unwrap();
+            assert!(sites::plan(0xDEAD_0000, &no_bvh_native, &no_bvh_prog).is_none());
+
+            // Negative 1..16: Structural / semantic violations must be rejected cleanly.
+            let negatives: &[(&str, SyntheticOpts)] = &[
+                (
+                    "wave64",
+                    SyntheticOpts {
+                        wave64: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "ahs_in_back",
+                    SyntheticOpts {
+                        include_ahs_in_back: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "leak_cond_after_x",
+                    SyntheticOpts {
+                        leak_cond_after_x: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "store_in_walk",
+                    SyntheticOpts {
+                        store_in_walk: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "bad_hit_use_after_x",
+                    SyntheticOpts {
+                        bad_hit_use_after_x: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "drop_exec_restore_at_x",
+                    SyntheticOpts {
+                        drop_exec_restore_at_x: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "unlisted_view_load",
+                    SyntheticOpts {
+                        unlisted_view_load: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "vgpr_tmin_written_in_walk",
+                    SyntheticOpts {
+                        tmin_reg: Some(6),
+                        write_tmin_in_walk: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "sgpr_tmin_written_in_walk",
+                    SyntheticOpts {
+                        tmin_sreg: Some(6),
+                        write_tmin_in_walk: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "clobber_ray_before_test",
+                    SyntheticOpts {
+                        clobber_ray_before_test: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "wrong_tmin_polarity",
+                    SyntheticOpts {
+                        wrong_tmin_polarity: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "iter_limit_clamp",
+                    SyntheticOpts {
+                        iter_limit_clamp: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "zero_instance_mask",
+                    SyntheticOpts {
+                        mask: 0,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "dynamic_instance_mask",
+                    SyntheticOpts {
+                        dynamic_mask: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "dynamic_cull_ray_flags",
+                    SyntheticOpts {
+                        cull_mode: SyntheticCull::DynamicFlags,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "dynamic_cull_opaque_ray_flags",
+                    SyntheticOpts {
+                        opaque_mode: SyntheticOpaque::DynamicCullOpaqueFlags,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "cull_opaque_without_ahs",
+                    SyntheticOpts {
+                        opaque_mode: SyntheticOpaque::CullOpaque,
+                        ..Default::default()
+                    },
+                ),
+            ];
+
+            for (idx, &(name, opts)) in negatives.iter().enumerate() {
+                let n = build_synthetic_rt_native(opts);
+                let p =
+                    crate::spill::build(&n).unwrap_or_else(|e| panic!("{name}: build failed: {e}"));
+                assert!(
+                    sites::plan(0xDEAD_0100 + idx as u64, &n, &p)
+                        .unwrap_or_else(|| panic!("{name}: expected Some(Err)"))
+                        .is_err(),
+                    "{name}: negative control must be rejected by auto-discovery"
+                );
+            }
+        });
+        assert!(!sites::rt_discover_active());
     }
 
     #[test]
@@ -4485,147 +4508,166 @@ mod tests {
             ),
         ];
 
-        for (name, expected_native, expected_sites, expected_first_flags) in &positive_cases {
-            let bytes = pack_native_compute(expected_native);
-            let c = crate::Container::parse(&bytes).expect("parse synthetic container");
-            let native = translated_program(&c).expect("parse synthetic native program");
-            let p = crate::spill::build(&native).expect("build SSA IR");
-            let discovered = super::discover(&native, &p)
-                .unwrap_or_else(|e| panic!("{name}: discover failed: {e}"));
-            assert_eq!(discovered.len(), *expected_sites, "{name}: site count");
-            assert_eq!(
-                discovered[0].flags, *expected_first_flags,
-                "{name}: unexpected first site flags {:#x}",
-                discovered[0].flags
-            );
-            if *name == "cb_tmin_cull_back" {
-                assert!(
-                    matches!(discovered[0].tmin, sites::Tmin::SReg { reg: 6, .. }),
-                    "{name}: expected CBV-loaded Tmin::SReg(s6), got {:?}",
-                    discovered[0].tmin
-                );
-            }
-            if *name == "two_sequential_sites" {
+        // Default (`LARP_RT_DISCOVER` unset): valid RT walk translates via software BVH without host RTAS.
+        let default_bytes = pack_native_compute(&positive_cases[0].1);
+        let mut default_shader = translate(&default_bytes)
+            .expect("default software-BVH translation should succeed when LARP_RT_DISCOVER is off");
+        assert!(
+            !default_shader.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            "default translation must not bind host RTAS when LARP_RT_DISCOVER is off"
+        );
+        if let Some(ref mut v) = validator {
+            v.validate(&mut default_shader.dxil)
+                .expect("default software-BVH dxil.dll validation failed");
+        }
+
+        sites::with_autodiscover(|| {
+            for (name, expected_native, expected_sites, expected_first_flags) in &positive_cases {
+                let bytes = pack_native_compute(expected_native);
+                let c = crate::Container::parse(&bytes).expect("parse synthetic container");
+                let native = translated_program(&c).expect("parse synthetic native program");
+                let p = crate::spill::build(&native).expect("build SSA IR");
+                let discovered = super::discover(&native, &p)
+                    .unwrap_or_else(|e| panic!("{name}: discover failed: {e}"));
+                assert_eq!(discovered.len(), *expected_sites, "{name}: site count");
                 assert_eq!(
-                    discovered[1].flags,
-                    sites::FORCE_OPAQUE | sites::CULL_BACK_FACING_TRIANGLES
+                    discovered[0].flags, *expected_first_flags,
+                    "{name}: unexpected first site flags {:#x}",
+                    discovered[0].flags
                 );
-                assert_eq!(discovered[1].mask, 0x55);
+                if *name == "cb_tmin_cull_back" {
+                    assert!(
+                        matches!(discovered[0].tmin, sites::Tmin::SReg { reg: 6, .. }),
+                        "{name}: expected CBV-loaded Tmin::SReg(s6), got {:?}",
+                        discovered[0].tmin
+                    );
+                }
+                if *name == "two_sequential_sites" {
+                    assert_eq!(
+                        discovered[1].flags,
+                        sites::FORCE_OPAQUE | sites::CULL_BACK_FACING_TRIANGLES
+                    );
+                    assert_eq!(discovered[1].mask, 0x55);
+                }
+
+                let plan = sites::plan(crate::emit::by_hash::hash(&c), &native, &p)
+                    .unwrap_or_else(|| panic!("{name}: expected auto-discovery plan"))
+                    .unwrap_or_else(|e| panic!("{name}: auto-discovery failed: {e}"));
+                assert_eq!(plan.len(), *expected_sites, "{name}: plan site count");
+
+                let mut shader =
+                    translate(&bytes).unwrap_or_else(|e| panic!("{name}: translate failed: {e}"));
+                assert!(
+                    shader.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+                    "{name}: host RTAS slot missing after translation"
+                );
+                let names = crate::emit::lower::int_image_load_tests::dxil_names(&shader.dxil);
+                assert!(
+                    names.iter().any(|n| n == "dx.op.rayQuery_TraceRayInline")
+                        && names.iter().any(|n| n == "dx.op.allocateRayQuery")
+                        && names.iter().any(|n| n == "dx.op.binary.f32"),
+                    "{name}: expected host DXIL ray query intrinsics + FMax clamp, got {names:?}"
+                );
+                if let Some(ref mut v) = validator {
+                    v.validate(&mut shader.dxil)
+                        .unwrap_or_else(|e| panic!("{name}: dxil.dll validation failed: {e}"));
+                }
             }
 
-            let plan = sites::plan(crate::emit::by_hash::hash(&c), &native, &p)
-                .unwrap_or_else(|| panic!("{name}: expected auto-discovery plan"))
-                .unwrap_or_else(|e| panic!("{name}: auto-discovery failed: {e}"));
-            assert_eq!(plan.len(), *expected_sites, "{name}: plan site count");
+            // Negative end-to-end cases: MUST NOT auto-substitute, and MUST still translate cleanly
+            // via software BVH without binding host RTAS.
+            let negative_cases: &[(&str, SyntheticOpts)] = &[
+                (
+                    "neg_ahs_body",
+                    SyntheticOpts {
+                        include_ahs_in_back: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "neg_dynamic_cull_flags_and_mask",
+                    SyntheticOpts {
+                        dynamic_mask: true,
+                        cull_mode: SyntheticCull::DynamicFlags,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "neg_dynamic_cull_opaque_flags",
+                    SyntheticOpts {
+                        opaque_mode: SyntheticOpaque::DynamicCullOpaqueFlags,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "neg_dynamic_mask_only",
+                    SyntheticOpts {
+                        dynamic_mask: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "neg_zero_instance_mask",
+                    SyntheticOpts {
+                        mask: 0,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "neg_unsupported_hit_pointer_use",
+                    SyntheticOpts {
+                        bad_hit_use_after_x: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "neg_wave64",
+                    SyntheticOpts {
+                        wave64: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "neg_cull_opaque_no_ahs",
+                    SyntheticOpts {
+                        opaque_mode: SyntheticOpaque::CullOpaque,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "neg_iteration_limit",
+                    SyntheticOpts {
+                        iter_limit_clamp: true,
+                        ..Default::default()
+                    },
+                ),
+            ];
 
-            let mut shader =
-                translate(&bytes).unwrap_or_else(|e| panic!("{name}: translate failed: {e}"));
-            assert!(
-                shader.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
-                "{name}: host RTAS slot missing after translation"
-            );
-            let names = crate::emit::lower::int_image_load_tests::dxil_names(&shader.dxil);
-            assert!(
-                names.iter().any(|n| n == "dx.op.rayQuery_TraceRayInline")
-                    && names.iter().any(|n| n == "dx.op.allocateRayQuery")
-                    && names.iter().any(|n| n == "dx.op.binary.f32"),
-                "{name}: expected host DXIL ray query intrinsics + FMax clamp, got {names:?}"
-            );
-            if let Some(ref mut v) = validator {
-                v.validate(&mut shader.dxil)
-                    .unwrap_or_else(|e| panic!("{name}: dxil.dll validation failed: {e}"));
+            for &(name, opts) in negative_cases {
+                let bytes = pack_native_compute(&build_synthetic_rt_native(opts));
+                let c =
+                    crate::Container::parse(&bytes).expect("parse negative synthetic container");
+                let native =
+                    translated_program(&c).expect("parse negative synthetic native program");
+                let p = crate::spill::build(&native).expect("build SSA IR");
+                assert!(
+                    sites::substituted(&c, &native, &p).is_none(),
+                    "{name}: negative case MUST NOT be auto-substituted"
+                );
+                let mut shader = translate(&bytes).unwrap_or_else(|e| {
+                    panic!("{name}: software-BVH fallback translate failed: {e}")
+                });
+                assert!(
+                    !shader.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+                    "{name}: negative case should fall back to software BVH without host RTAS"
+                );
+                if let Some(ref mut v) = validator {
+                    v.validate(&mut shader.dxil).unwrap_or_else(|e| {
+                        panic!("{name}: fallback dxil.dll validation failed: {e}")
+                    });
+                }
             }
-        }
-
-        // Negative end-to-end cases: MUST NOT auto-substitute, and MUST still translate cleanly
-        // via software BVH without binding host RTAS.
-        let negative_cases: &[(&str, SyntheticOpts)] = &[
-            (
-                "neg_ahs_body",
-                SyntheticOpts {
-                    include_ahs_in_back: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "neg_dynamic_cull_flags_and_mask",
-                SyntheticOpts {
-                    dynamic_mask: true,
-                    cull_mode: SyntheticCull::DynamicFlags,
-                    ..Default::default()
-                },
-            ),
-            (
-                "neg_dynamic_cull_opaque_flags",
-                SyntheticOpts {
-                    opaque_mode: SyntheticOpaque::DynamicCullOpaqueFlags,
-                    ..Default::default()
-                },
-            ),
-            (
-                "neg_dynamic_mask_only",
-                SyntheticOpts {
-                    dynamic_mask: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "neg_zero_instance_mask",
-                SyntheticOpts {
-                    mask: 0,
-                    ..Default::default()
-                },
-            ),
-            (
-                "neg_unsupported_hit_pointer_use",
-                SyntheticOpts {
-                    bad_hit_use_after_x: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "neg_wave64",
-                SyntheticOpts {
-                    wave64: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                "neg_cull_opaque_no_ahs",
-                SyntheticOpts {
-                    opaque_mode: SyntheticOpaque::CullOpaque,
-                    ..Default::default()
-                },
-            ),
-            (
-                "neg_iteration_limit",
-                SyntheticOpts {
-                    iter_limit_clamp: true,
-                    ..Default::default()
-                },
-            ),
-        ];
-
-        for &(name, opts) in negative_cases {
-            let bytes = pack_native_compute(&build_synthetic_rt_native(opts));
-            let c = crate::Container::parse(&bytes).expect("parse negative synthetic container");
-            let native = translated_program(&c).expect("parse negative synthetic native program");
-            let p = crate::spill::build(&native).expect("build SSA IR");
-            assert!(
-                sites::substituted(&c, &native, &p).is_none(),
-                "{name}: negative case MUST NOT be auto-substituted"
-            );
-            let mut shader = translate(&bytes)
-                .unwrap_or_else(|e| panic!("{name}: software-BVH fallback translate failed: {e}"));
-            assert!(
-                !shader.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
-                "{name}: negative case should fall back to software BVH without host RTAS"
-            );
-            if let Some(ref mut v) = validator {
-                v.validate(&mut shader.dxil)
-                    .unwrap_or_else(|e| panic!("{name}: fallback dxil.dll validation failed: {e}"));
-            }
-        }
+        });
     }
 
     #[derive(Default)]
@@ -4838,7 +4880,7 @@ mod tests {
             "overflowing BFE width (direct) must be rejected without panicking"
         );
         assert!(
-            sites::plan(0xDEAD_1001, &bad1_native, &bad1_prog)
+            sites::with_autodiscover(|| sites::plan(0xDEAD_1001, &bad1_native, &bad1_prog))
                 .expect("should scan BVH")
                 .is_err()
         );
@@ -4928,7 +4970,7 @@ mod tests {
             "expected ray input v13 rejection, got: {err}"
         );
         assert!(
-            sites::plan(0xDEAD_1002, &bad_native, &bad_prog)
+            sites::with_autodiscover(|| sites::plan(0xDEAD_1002, &bad_native, &bad_prog))
                 .expect("should scan BVH")
                 .is_err()
         );
@@ -5021,7 +5063,7 @@ mod tests {
             "discover must reject walk containing early s_endpgm"
         );
         assert!(
-            sites::plan(0xDEAD_1004, &native, &p)
+            sites::with_autodiscover(|| sites::plan(0xDEAD_1004, &native, &p))
                 .expect("should scan BVH")
                 .is_err()
         );
@@ -5061,7 +5103,7 @@ mod tests {
         assert_eq!(discovered[0].mask, 0xAA);
         assert_eq!(discovered[0].roots.len(), 1);
         assert!(
-            sites::plan(0xDEAD_1005, &ok_native, &ok_prog)
+            sites::with_autodiscover(|| sites::plan(0xDEAD_1005, &ok_native, &ok_prog))
                 .expect("should scan BVH")
                 .is_ok(),
             "sites::plan must also succeed when dead view-tainted VGPR is overwritten by unrelated load"

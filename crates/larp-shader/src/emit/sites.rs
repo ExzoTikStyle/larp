@@ -57,7 +57,7 @@
 //! The table holds offsets in the program's code and small constants read from it, as
 //! [`crate::emit`]'s rules by hash do; the comments say in words what the code does.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -532,21 +532,33 @@ const AUTO_TAG: u32 = 0x8000_0000;
 
 thread_local! {
     static AUTO_SITES: RefCell<Vec<Arc<SiteData>>> = const { RefCell::new(Vec::new()) };
-    static AUTODISCOVER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AUTODISCOVER_OFF: Cell<bool> = const { Cell::new(false) };
+    static AUTODISCOVER_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Whether structural auto-discovery of uncatalogued ray-query sites is enabled:
-/// on by default; `LARP_RT_DISCOVER=0` (or `off` / `false`) disables it so only
-/// [`TABLE`] sites are substituted. Part of [`crate::SWITCHES`].
+/// off by default; set `LARP_RT_DISCOVER=1` (or `on` / `true` / `yes`) to enable it
+/// alongside [`TABLE`] sites. Part of [`crate::SWITCHES`].
 pub fn rt_discover() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_rt_discover(std::env::var("LARP_RT_DISCOVER").ok().as_deref()))
 }
 
 pub(crate) fn parse_rt_discover(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
     })
+}
+
+/// Whether structural auto-discovery of uncatalogued ray-query sites is active on the
+/// current thread, honoring [`without_autodiscover`] and test overrides over [`rt_discover`].
+pub fn rt_discover_active() -> bool {
+    !AUTODISCOVER_OFF.with(Cell::get)
+        && AUTODISCOVER_OVERRIDE.with(Cell::get).unwrap_or_else(rt_discover)
 }
 
 struct AutodiscoverOffGuard(bool);
@@ -563,6 +575,21 @@ impl Drop for AutodiscoverOffGuard {
 pub fn without_autodiscover<R>(f: impl FnOnce() -> R) -> R {
     let prev = AUTODISCOVER_OFF.with(|c| c.replace(true));
     let _guard = AutodiscoverOffGuard(prev);
+    f()
+}
+
+struct AutodiscoverOverrideGuard(Option<bool>);
+
+impl Drop for AutodiscoverOverrideGuard {
+    fn drop(&mut self) {
+        AUTODISCOVER_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
+#[doc(hidden)]
+pub fn with_autodiscover<R>(f: impl FnOnce() -> R) -> R {
+    let prev = AUTODISCOVER_OVERRIDE.with(|c| c.replace(Some(true)));
+    let _guard = AutodiscoverOverrideGuard(prev);
     f()
 }
 
@@ -952,15 +979,16 @@ impl Plan {
 }
 
 /// The sites of the program with this hash, checked against `p` (the program as decoded,
-/// without substitution, whose resources `native` describes): first tries `TABLE`; for
+/// without substitution, whose resources `native` describes): first tries `TABLE`; when
+/// [`rt_discover_active`] is enabled, falls back to structural auto-discovery for
 /// uncatalogued wave32 programs containing `image_bvh64_intersect_ray` or
-/// `image_bvh_intersect_ray`, falls back to structural auto-discovery.
+/// `image_bvh_intersect_ray`.
 pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Result<Plan, String>> {
     if let Some(entry) = TABLE.iter().find(|e| e.hash == hash) {
         let handles: Vec<SiteHandle> = entry.sites.iter().map(SiteHandle::Static).collect();
         return Some(check_all(first_ordinal(hash), &handles, None, native, p));
     }
-    if !rt_discover() || AUTODISCOVER_OFF.with(std::cell::Cell::get) {
+    if !rt_discover_active() {
         return None;
     }
     if !discover::should_scan(p) {
