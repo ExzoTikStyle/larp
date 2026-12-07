@@ -7,10 +7,14 @@
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//! - In gamepad-only mode, hide the OS cursor only over the client area while
+//!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
 //!   Raw Input look does not stall at the window edges (#1063)
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
-//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
+//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
+//!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
+//!   zooms and the buttons press what they press in play
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -135,6 +139,13 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Capture handoff across the F10 settings menu open/close lifecycle (matching
+/// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
+/// thread opened the menu, 2 = menu observed open (re-capture once it closes).
+const MENU_CAP_IDLE: u8 = 0;
+const MENU_CAP_F10_PENDING: u8 = 1;
+const MENU_CAP_OPEN: u8 = 2;
+static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -391,14 +402,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_yaw_left",
         aliases: &[],
         label: "Aircraft: yaw left (X)",
-        about: "Pilot seat only: yaw / rudder left (sends X, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
+        about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_right",
         aliases: &[],
         label: "Aircraft: yaw right (B)",
-        about: "Pilot seat only: yaw / rudder right (sends B, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
+        about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
         default_text: "none",
     },
     ControlMeta {
@@ -433,7 +444,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_fire",
         aliases: &[],
         label: "Aircraft: fire (RB)",
-        about: "Pilot seat only: fire the aircraft's weapons (sends RB, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
+        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
         default_text: "none",
     },
     ControlMeta {
@@ -835,7 +846,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["map"], b'M', MENU);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump", "melee"], 0x20, X);
+    push_bind(&["x", "jump"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
@@ -848,6 +859,12 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
     push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
     push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    // `melee`: more keys for X beside jump's, none by default.
+    for vk in key_for(&["melee"], 0) {
+        if vk != 0 {
+            buttons.push((vk, X));
+        }
+    }
     buttons.push((b'1', UP));
     buttons.push((b'2', DOWN));
     buttons.push((b'3', LEFT));
@@ -1588,12 +1605,12 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("radio_wheel", "Q"),
     ("headlights", "H"),
     // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
-    // on the mouse's side buttons, and GTA V PC's flight keys (pilot seat only).
+    // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
     ("right_stick_drag", "MOUSE5"),
-    // GTA VI's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
+    // The game's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
     // Q / E yaw, Space fire; LMB / RMB stay the throttle triggers), plus the
-    // numpad as GTA V PC has it (NumLock on). No key is bound twice.
+    // numpad as classic PC games have it (NumLock on). No key is bound twice.
     ("flight_throttle_up", "NUMADD"),
     ("flight_throttle_down", "NUMSUBTRACT"),
     ("flight_yaw_left", "Q, NUM7"),
@@ -2046,6 +2063,50 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     }
 }
 
+/// What the open world map does with a window message: whether the mouse is
+/// let go for it (and taken back once the map closes), and whether the
+/// message goes to the map (`crate::mapmouse`) instead of the play handling.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapRoute {
+    let_go: bool,
+    to_map: bool,
+}
+
+/// [`MapRoute`] of `message` while the map is open. With
+/// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
+/// map gets the wheel alone: moves, raw input and the buttons stay on the
+/// captured path, as in play.
+#[cfg(windows)]
+fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if wheel_only {
+        return MapRoute {
+            let_go: false,
+            to_map: message == wm::WM_MOUSEWHEEL,
+        };
+    }
+    let to_map = matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    );
+    MapRoute { let_go: true, to_map }
+}
+
+#[cfg(windows)]
+fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -2061,6 +2122,11 @@ pub fn handle_window_message(
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
+        }
+        let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+        if should_hide_pad_cursor(message, lparam, foreground) {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
         }
         return false;
     }
@@ -2084,31 +2150,32 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::is_map_active()
     };
-    if on_map {
+    let menu_open = crate::settings::is_open();
+    if menu_open {
         if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+        } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING {
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+        }
+    }
+    if on_map {
+        let route = map_route(crate::mapmouse::wheel_only(), message);
+        if route.let_go && CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
-        if matches!(
-            message,
-            wm::WM_MOUSEMOVE
-                | wm::WM_LBUTTONDOWN
-                | wm::WM_LBUTTONUP
-                | wm::WM_RBUTTONDOWN
-                | wm::WM_RBUTTONUP
-                | wm::WM_MBUTTONDOWN
-                | wm::WM_MBUTTONUP
-                | wm::WM_XBUTTONDOWN
-                | wm::WM_MOUSEWHEEL
-        ) {
+        if route.to_map {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
-    } else if MAP_RELEASED.load(Ordering::Relaxed)
+    } else if (MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
-        && !crate::settings::is_open()
+        && !menu_open
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
         set_capture(hwnd, true);
     }
 
@@ -2121,6 +2188,7 @@ pub fn handle_window_message(
         }
         wm::WM_KILLFOCUS => {
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
@@ -2128,6 +2196,7 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             } else if CAPTURED.load(Ordering::Relaxed) {
@@ -2136,10 +2205,11 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if crate::settings::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 set_capture(hwnd, true);
                 return true;
             }
@@ -2209,15 +2279,27 @@ pub fn handle_window_message(
             }
             false
         }
+        wm::WM_SYSKEYDOWN => {
+            // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
+            // Release capture when opening the menu and mark it to re-capture on close.
+            if wparam == 0x79 /* VK_F10 */ && CAPTURED.load(Ordering::Relaxed) && !menu_open {
+                set_capture(hwnd, false);
+                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+            }
+            false
+        }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
+            // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
-                set_capture(hwnd, false);
+                if CAPTURED.load(Ordering::Relaxed) && !menu_open {
+                    set_capture(hwnd, false);
+                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                }
             } else if !is_repeat
-                && !crate::settings::is_open()
+                && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
                 if wparam == 0x74 /* VK_F5 */ {
@@ -2225,6 +2307,7 @@ pub fn handle_window_message(
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
+                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     let next = !CAPTURED.load(Ordering::Relaxed);
                     set_capture(hwnd, next);
                     return true;
@@ -2500,7 +2583,7 @@ const DEFAULT_DRAG_RANGE: f32 = 400.0;
 static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
-/// instead of turning the camera, as GTA V's "mouse control for flying".
+/// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
@@ -2568,7 +2651,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
     eval_buttons(&free, keys, mb_free, false, false, direct_active)
 }
 
-/// The pilot's-seat keys on the pad GTA VI's aircraft read (RT / LT throttle
+/// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
 /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
 /// the landing gear). Move keys that are not flight
 /// keys still move the left stick; LMB / RMB stay RT / LT.
@@ -2592,7 +2675,7 @@ fn apply_flight_overrides(
     *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
     *right_trigger = right_trigger.max(held(&f.throttle_up));
     *left_trigger = left_trigger.max(held(&f.throttle_down));
-    // GTA VI's aircraft scheme (as documented in upstream PRs #482 and #794):
+    // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
     // yaw left / right are X / B, fire is RB, the landing gear is L3.
     if held(&f.yaw_left) > 0.0 {
         *buttons |= X;
@@ -2783,6 +2866,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
+    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
+        (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
@@ -2818,6 +2904,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn gamepad_cursor_hides_only_over_foreground_client_area() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
+        assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
 
     fn ks(vk: u8) -> KeyState {
         KeyState {
@@ -3027,6 +3124,41 @@ mod tests {
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn on_the_map_the_wheel_mode_keeps_the_mouse_and_gives_the_map_the_wheel_alone() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let buttons = [
+            wm::WM_LBUTTONDOWN,
+            wm::WM_LBUTTONUP,
+            wm::WM_RBUTTONDOWN,
+            wm::WM_RBUTTONUP,
+            wm::WM_MBUTTONDOWN,
+            wm::WM_MBUTTONUP,
+            wm::WM_XBUTTONDOWN,
+            wm::WM_XBUTTONUP,
+        ];
+        // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
+        // (the play handling, which makes D-pad presses of it, never sees it).
+        assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
+        // Moves, raw input, the buttons and the focus stay on the captured
+        // path, as in play. The mouse is never let go, so nothing is taken
+        // back when the map closes.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
+            .into_iter()
+            .chain(buttons)
+        {
+            assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
+        // The full map mouse, as before: let go, and the map takes the moves,
+        // the buttons (not an X button's up) and the wheel.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
+            let to_map = m != wm::WM_XBUTTONUP;
+            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+        }
+        assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+    }
+
     #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
         ARMED_AIMING.store(true, Ordering::Relaxed);
@@ -3228,6 +3360,25 @@ mod tests {
     }
 
     #[test]
+    fn melee_adds_a_key_for_x_beside_jump() {
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        // controls.example.ini has `jump = SPACE` and suggests `melee = Mouse4`.
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Melee alone keeps jump's default key.
+        let b = build_bindings(&parse_ini_text("melee = Mouse4\n"));
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Each is cleared on its own.
+        let b = build_bindings(&parse_ini_text("jump = none\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X);
+        assert_eq!(space(&b), 0);
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
+        assert_eq!(space(&b), X);
+    }
+
+    #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
         let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
@@ -3306,6 +3457,7 @@ mod tests {
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
+
     #[test]
     fn modern_default_binds_no_flight_or_drag_keys() {
         let b = build_bindings(&HashMap::new());
@@ -3526,4 +3678,91 @@ mod tests {
         assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
+        use std::sync::Mutex;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        static CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset {
+            captured: bool,
+            registered: bool,
+            menu_open: bool,
+            menu_capture: u8,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAPTURED.store(self.captured, Ordering::Relaxed);
+                REGISTERED.store(self.registered, Ordering::Relaxed);
+                crate::settings::set_menu_open_for_test(self.menu_open);
+                MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
+                MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+                RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset {
+            captured: CAPTURED.load(Ordering::Relaxed),
+            registered: REGISTERED.load(Ordering::Relaxed),
+            menu_open: crate::settings::is_open(),
+            menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
+        };
+
+        // Mark Raw Input already registered so handle_window_message exercises
+        // the WM_SYSKEYDOWN / WM_KEYDOWN / re-capture lifecycle with a null HWND.
+        REGISTERED.store(true, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(false);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        CAPTURED.store(true, Ordering::Relaxed);
+        let hwnd = std::ptr::null_mut();
+
+        // Non-F10 system key (VK_MENU / Alt) must leave capture intact.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x12, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // Windows delivers F10 via WM_SYSKEYDOWN: releases capture and arms handoff.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+
+        // Mouse motion before the 8 ms poll thread opens the menu must not re-capture early.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+
+        // Once the menu opens, the handoff promotes to MENU_CAP_OPEN while staying released.
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+
+        // Closing the menu by any route restores mouse capture on the next mouse event.
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // If capture was already off before F10 (e.g. F6), opening/closing does not hijack it.
+        CAPTURED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+
+        // Losing focus while the menu is open cancels pending re-capture.
+        CAPTURED.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+    }
 }
