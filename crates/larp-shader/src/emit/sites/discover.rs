@@ -1,5 +1,5 @@
-//! Structural auto-discovery for uncatalogued RDNA2 RT traversal walks (`XboxRayQuery` /
-//! D3D12 inline ray tracing without an any-hit candidate body).
+//! Structural auto-discovery for uncatalogued RDNA2 RT traversal walks (D3D12 inline ray
+//! tracing without an any-hit candidate body).
 //!
 //! When a wave32 program is not in `sites::TABLE` and contains `image_bvh64_intersect_ray`
 //! or `image_bvh_intersect_ray`, [`discover`] structurally extracts each query walk and
@@ -2795,9 +2795,6 @@ fn is_root_offset_48(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    use std::process::Command;
-
     use crate::ResourceType;
     use crate::emit::sites;
     use crate::emit::validator::Validator;
@@ -2810,9 +2807,13 @@ mod tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
     const S_NOP: u32 = 0xBF80_0000;
     const INLINE_0: u16 = 128;
+    const INLINE_1: u16 = 129;
+    const INLINE_2: u16 = 130;
     const INLINE_3: u16 = 131;
+    const INLINE_4: u16 = 132;
     const INLINE_6: u16 = 134;
     const INLINE_48: u16 = 176;
+    const INLINE_64: u16 = 192;
     const INLINE_NEG1: u16 = 193;
     const VCC_LO: u16 = 106;
     const EXEC_LO: u16 = 126;
@@ -2826,17 +2827,36 @@ mod tests {
     const fn s_mov_b32(dst: u8, src0: u16) -> u32 {
         0xBE80_0000 | (dst as u32) << 16 | (3 << 8) | src0 as u32
     }
-    const fn s_and_b32(dst: u8, src0: u16, src1: u16) -> u32 {
-        0x8000_0000 | (0x0Eu32 << 23) | ((dst as u32) << 16) | ((src1 as u32) << 8) | src0 as u32
+    const fn s_mov_b32_lit(dst: u8, lit: u32) -> [u32; 2] {
+        [s_mov_b32(dst, 255), lit]
     }
-    const fn s_or_b32(dst: u8, src0: u16, src1: u16) -> u32 {
-        0x8000_0000 | (0x10u32 << 23) | ((dst as u32) << 16) | ((src1 as u32) << 8) | src0 as u32
+    const fn s_mov_mask(w64: bool, dst: u8, src0: u16) -> u32 {
+        0xBE80_0000 | (dst as u32) << 16 | ((3 + w64 as u32) << 8) | src0 as u32
     }
-    const fn s_and_saveexec_b32(dst: u8, src0: u16) -> u32 {
-        0xBE80_0000 | (dst as u32) << 16 | (0x3C << 8) | src0 as u32
+    const fn s_and_mask(w64: bool, dst: u8, src0: u16, src1: u16) -> u32 {
+        0x8000_0000
+            | ((0x0Eu32 + w64 as u32) << 23)
+            | ((dst as u32) << 16)
+            | ((src1 as u32) << 8)
+            | src0 as u32
     }
-    const fn s_andn2_b32(dst: u8, src0: u16, src1: u16) -> u32 {
-        0x8000_0000 | (0x14u32 << 23) | ((dst as u32) << 16) | ((src1 as u32) << 8) | src0 as u32
+    const fn s_or_mask(w64: bool, dst: u8, src0: u16, src1: u16) -> u32 {
+        0x8000_0000
+            | ((0x10u32 + w64 as u32) << 23)
+            | ((dst as u32) << 16)
+            | ((src1 as u32) << 8)
+            | src0 as u32
+    }
+    const fn s_and_saveexec_mask(w64: bool, dst: u8, src0: u16) -> u32 {
+        let op: u32 = if w64 { 0x24 } else { 0x3C };
+        0xBE80_0000 | (dst as u32) << 16 | (op << 8) | src0 as u32
+    }
+    const fn s_andn2_mask(w64: bool, dst: u8, src0: u16, src1: u16) -> u32 {
+        0x8000_0000
+            | ((0x14u32 + w64 as u32) << 23)
+            | ((dst as u32) << 16)
+            | ((src1 as u32) << 8)
+            | src0 as u32
     }
     const fn s_branch(simm16: i16) -> u32 {
         0xBF82_0000 | (simm16 as u16 as u32)
@@ -2846,6 +2866,15 @@ mod tests {
     }
     const fn s_cbranch_execz(simm16: i16) -> u32 {
         0xBF88_0000 | (simm16 as u16 as u32)
+    }
+    const fn s_cbranch_execnz(simm16: i16) -> u32 {
+        0xBF89_0000 | (simm16 as u16 as u32)
+    }
+    const fn s_buffer_load_dword(dst: u8, base: u8, offset: i32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | ((base >> 1) as u32),
+            (0x7D << 25) | ((offset as u32) & 0x1F_FFFF),
+        ]
     }
     const fn s_load_dwordx4(dst: u8, base: u8, offset: i32) -> [u32; 2] {
         [
@@ -2862,14 +2891,23 @@ mod tests {
     const fn v_mul_legacy_f32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
         (0x07u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
     }
+    const fn v_mul_i32_i24(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (0x09u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
+    }
+    const fn v_mul_i32_i24_sdwa_word1_sext(vdst: u8, vsrc0: u8, vsrc1: u8) -> [u32; 2] {
+        [
+            (0x09u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | 0xF9,
+            (6u32 << 24) | (1u32 << 19) | (5u32 << 16) | (6u32 << 8) | vsrc0 as u32,
+        ]
+    }
     const fn v_cndmask_b32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
         (0x01u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
     }
+    const fn v_and_b32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (0x1Bu32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
+    }
     const fn v_and_b32_lit(vdst: u8, vsrc1: u8, lit: u32) -> [u32; 2] {
-        [
-            (0x1Bu32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | 255,
-            lit,
-        ]
+        [v_and_b32(vdst, 255, vsrc1), lit]
     }
     const fn v_add_u32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
         (0x25u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
@@ -2885,6 +2923,16 @@ mod tests {
     }
     const fn v_cmpx_u32_lit(op: u8, lit: u32, vsrc1: u8) -> [u32; 2] {
         [v_cmp_u32(op, 255, vsrc1), lit]
+    }
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            (0x35u32 << 26) | ((op as u32) << 16) | vdst as u32,
+            (src0 as u32) | ((src1 as u32) << 9) | ((src2 as u32) << 18),
+        ]
+    }
+    const fn vop3_lit0(op: u16, vdst: u8, lit: u32, src1: u16, src2: u16) -> [u32; 3] {
+        let base = vop3(op, vdst, 255, src1, src2);
+        [base[0], base[1], lit]
     }
     const fn global_load_dword(vdst: u8, vaddr: u8, offset: i16) -> [u32; 2] {
         [
@@ -2913,12 +2961,33 @@ mod tests {
         ]
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SyntheticOpaque {
+        ForceOpaque,
+        CullNonOpaque,
+        DynamicNonOpaque,
+        CullOpaque,
+        DynamicCullOpaqueFlags,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SyntheticCull {
+        None,
+        BackFacing,
+        FrontFacing,
+        DynamicFlags,
+    }
+
     /// Patched synthetic shader generator with configurable mutations for positive & negative tests.
     #[derive(Clone, Copy)]
     struct SyntheticOpts {
         wave64: bool,
         mask: u32,
+        dynamic_mask: bool,
+        opaque_mode: SyntheticOpaque,
+        cull_mode: SyntheticCull,
         accept_first_hit: bool,
+        cb_tmin: bool,
         tmin_reg: Option<u8>,
         tmin_sreg: Option<u8>,
         write_tmin_in_walk: bool,
@@ -2938,7 +3007,11 @@ mod tests {
             Self {
                 wave64: false,
                 mask: 0xAA,
+                dynamic_mask: false,
+                opaque_mode: SyntheticOpaque::ForceOpaque,
+                cull_mode: SyntheticCull::None,
                 accept_first_hit: false,
+                cb_tmin: false,
                 tmin_reg: None,
                 tmin_sreg: None,
                 write_tmin_in_walk: false,
@@ -2955,121 +3028,172 @@ mod tests {
         }
     }
 
-    fn build_synthetic_rt_native(opts: SyntheticOpts) -> NativeProgram {
-        // Construct clean well-structured RDNA2 words using symbolic labels + branch patching.
-        let mut words: Vec<u32> = Vec::new();
-        let mut fixups: Vec<(usize, &'static str)> = Vec::new();
-        let mut labels: std::collections::HashMap<&'static str, usize> =
-            std::collections::HashMap::new();
-        let mark = |labels: &mut std::collections::HashMap<&'static str, usize>,
-                    name: &'static str,
-                    w: &[u32]| {
-            labels.insert(name, w.len());
-        };
+    fn emit_single_walk(
+        words: &mut Vec<u32>,
+        fixups: &mut Vec<(usize, String)>,
+        labels: &mut std::collections::HashMap<String, usize>,
+        prefix: &str,
+        opts: SyntheticOpts,
+        dy_one: bool,
+    ) {
+        let lbl = |name: &str| format!("{prefix}_{name}");
+        let mark =
+            |labels: &mut std::collections::HashMap<String, usize>, name: &str, w: &[u32]| {
+                labels.insert(lbl(name), w.len());
+            };
         let branch = |words: &mut Vec<u32>,
-                      fixups: &mut Vec<(usize, &'static str)>,
+                      fixups: &mut Vec<(usize, String)>,
                       op: fn(i16) -> u32,
-                      target: &'static str| {
-            fixups.push((words.len(), target));
+                      target: &str| {
+            fixups.push((words.len(), lbl(target)));
             words.push(op(0));
         };
 
-        // Preamble:
-        // s_load_dwordx4 s[8:11], s[4:5], 0x0 (TLAS view at table +0x0)
-        // s_load_dwordx4 s[12:15], s[4:5], 0x20 (UAV at table +0x20)
-        words.extend_from_slice(&s_load_dwordx4(8, 4, 0));
-        words.extend_from_slice(&s_load_dwordx4(12, 4, 0x20));
-        words.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
-        // Unlisted view load negative test: load from view at offset +64 outside walk!
-        if opts.unlisted_view_load {
-            words.push(s_or_b32(0, sgpr(8), INLINE_0));
-            words.push(v_mov_b32_e32(1, sgpr(0)));
-            words.push(v_mov_b32_e32(2, sgpr(9)));
-            words.extend_from_slice(&global_load_dword(30, 1, 64));
-        }
+        let w64 = opts.wave64;
+
         // Root pointer load from header +48: s0 = s8 | 48, v1 = s0, v2 = s9, global_load v5, v[1:2]
-        words.push(s_or_b32(0, sgpr(8), INLINE_48));
+        words.push(s_or_mask(false, 0, sgpr(8), INLINE_48));
         words.push(v_mov_b32_e32(1, sgpr(0)));
         words.push(v_mov_b32_e32(2, sgpr(9)));
         words.extend_from_slice(&global_load_dword(5, 1, 0));
+
         // v3 = Hit (init 0), v4 = loopCond (init 3), v6 / s6 = tmin (if reg/sreg)
         words.push(v_mov_b32_e32(3, INLINE_0));
         words.push(v_mov_b32_e32(4, INLINE_3));
         if let Some(treg) = opts.tmin_reg {
             words.push(v_mov_b32_e32(treg, INLINE_0));
         }
-        if let Some(sreg) = opts.tmin_sreg {
+        if let Some(sreg) = opts.tmin_sreg
+            && !opts.cb_tmin
+        {
             words.push(s_mov_b32(sreg, 240)); // 0.5_f32
         }
-        // Ray inputs v[12..19]: v12=tmax, v13..15=orig, v16..18=dir, v19..21=invdir
+        let active_tmin_sreg = if opts.cb_tmin {
+            Some(6)
+        } else {
+            opts.tmin_sreg
+        };
+
+        // Ray inputs v[12..21]: v12=tmax, v13..15=orig, v16..18=dir, v19..21=invdir
         words.push(v_mov_b32_e32(12, 242)); // tmax = 1.0
-        for r in 13..=18u8 {
+        for r in 13..=21u8 {
             words.push(v_mov_b32_e32(r, INLINE_0));
         }
-        words.push(v_mov_b32_e32(18, 242)); // dz = 1.0
-        // Copy view base v10=s8, v11=s9 (taints image_bvh64 addr[0..1]!).
+        if dy_one {
+            words.push(v_mov_b32_e32(17, 242)); // dy = 1.0
+        } else {
+            words.push(v_mov_b32_e32(18, 242)); // dz = 1.0
+        }
+        // Copy view base v10=s8, v11=s9 (taints image_bvh64 addr[0..1]).
         words.push(v_mov_b32_e32(10, sgpr(8)));
         words.push(v_mov_b32_e32(11, sgpr(9)));
-        words.push(s_mov_b32(20, EXEC_LO)); // saved outer exec
-        words.push(s_mov_b32(21, EXEC_LO)); // outer loop exec mask
-        branch(&mut words, &mut fixups, s_branch, "E");
+        words.push(s_mov_mask(w64, 20, EXEC_LO)); // saved outer exec
+        words.push(s_mov_mask(w64, 22, EXEC_LO)); // outer loop exec mask
+        branch(words, fixups, s_branch, "E");
 
         // B_back (outer back-edge block before E):
-        mark(&mut labels, "B_back", &words);
-        words.push(s_and_b32(EXEC_LO as u8, sgpr(0), sgpr(21)));
+        mark(labels, "B_back", words);
+        if w64 {
+            words.push(s_mov_mask(true, EXEC_LO as u8, sgpr(22)));
+        } else {
+            words.push(s_and_mask(false, EXEC_LO as u8, sgpr(34), sgpr(22)));
+        }
         if opts.include_ahs_in_back {
-            // Simulate AHS candidate check/commit in B_back!
-            words.push(v_cmp_u32(0xC2, 129, 4)); // v_cmp_eq_u32 vcc_lo, 1, v4
+            words.push(v_cmp_u32(0xC2, INLINE_1, 4)); // v_cmp_eq_u32 vcc, 1, v4
             words.push(v_cndmask_b32(3, vgpr(5), 3));
         }
         words.push(S_NOP);
 
         // E (outer Proceed header):
-        mark(&mut labels, "E", &words);
-        words.push(v_cmp_u32(0xC5, INLINE_0, 4)); // v_cmp_ne_u32 vcc_lo, 0, v4
+        mark(labels, "E", words);
+        words.push(v_cmp_u32(0xC5, INLINE_0, 4)); // v_cmp_ne_u32 vcc, 0, v4
         words.push(v_mov_b32_e32(4, INLINE_0));
-        words.push(s_and_saveexec_b32(22, VCC_LO));
-        branch(&mut words, &mut fixups, s_cbranch_execz, "X");
-        words.push(s_mov_b32(23, EXEC_LO));
-        words.push(s_mov_b32(24, EXEC_LO));
-        branch(&mut words, &mut fixups, s_branch, "H_inner");
+        words.push(s_and_saveexec_mask(w64, 24, VCC_LO));
+        branch(words, fixups, s_cbranch_execz, "X");
+        words.push(s_mov_mask(w64, 26, EXEC_LO));
+        words.push(s_mov_mask(w64, 32, EXEC_LO));
+        branch(words, fixups, s_branch, "H_inner");
 
         // B_inner_back:
-        mark(&mut labels, "B_inner_back", &words);
-        words.push(s_and_b32(EXEC_LO as u8, sgpr(0), sgpr(24)));
+        mark(labels, "B_inner_back", words);
+        if w64 {
+            words.push(s_mov_mask(true, EXEC_LO as u8, sgpr(32)));
+        } else {
+            words.push(s_and_mask(false, EXEC_LO as u8, sgpr(34), sgpr(32)));
+        }
         words.push(S_NOP);
 
         // H_inner (inner Traverse_Step loop):
-        mark(&mut labels, "H_inner", &words);
+        mark(labels, "H_inner", words);
         words.push(v_mov_b32_e32(4, INLINE_3));
         if opts.iter_limit_clamp {
-            // Simulate SetMaxNumIterations clamp (`v_cndmask_b32 v4, 0, v4, vcc_lo`)!
             words.push(v_cmp_u32(0xC4, INLINE_3, 5));
             words.push(v_cndmask_b32(4, INLINE_0, 4));
         }
-        words.push(s_mov_b32(0, EXEC_LO));
+        words.push(s_mov_mask(w64, 34, EXEC_LO));
         if opts.clobber_ray_before_test {
             words.push(v_mov_b32_e32(13, INLINE_0));
         }
-        // v10 = v10 + v5 (uses root load v5 and view base v10)
         words.push(v_add_u32(10, vgpr(5), 10));
-        // image_bvh64_intersect_ray v[22:25], v[10:21], s[16:19]
         words.extend_from_slice(&image_bvh64_intersect_ray_v10(22, 16));
         if opts.store_in_walk {
             words.extend_from_slice(&buffer_store_dword(3, 0, 12));
         }
-        // Instance check block (`v_cmpx_eq_u32 exec_lo, 6, v5`)
-        words.push(v_cmp_u32(0xD2, INLINE_6, 5)); // v_cmpx_eq_u32 exec_lo, 6, v5
+        // Instance check block (`v_cmpx_eq_u32 exec, 6, v5`)
+        words.push(v_cmp_u32(0xD2, INLINE_6, 5));
         words.extend_from_slice(&global_load_dword(26, 10, 0));
-        if opts.mask == 0xFF {
-            words.extend_from_slice(&v_cmpx_u32_lit(0xD1, 0x00FF_FFFF, 26)); // v_cmpx_lt_u32
+        if opts.dynamic_mask {
+            words.push(v_and_b32(27, sgpr(7), 26));
+            words.push(v_cmp_u32(0xD5, INLINE_0, 27));
+        } else if opts.mask == 0xFF {
+            words.extend_from_slice(&v_cmpx_u32_lit(0xD1, 0x00FF_FFFF, 26));
         } else {
             words.extend_from_slice(&v_and_b32_lit(27, 26, opts.mask << 24));
-            words.push(v_cmp_u32(0xD5, INLINE_0, 27)); // v_cmpx_ne_u32 exec_lo, 0, v27
+            words.push(v_cmp_u32(0xD5, INLINE_0, 27));
         }
-        words.push(s_mov_b32(EXEC_LO as u8, sgpr(0)));
+        words.push(s_mov_mask(w64, EXEC_LO as u8, sgpr(34)));
 
         // Triangle hit test block `b_tri`:
+        match opts.opaque_mode {
+            SyntheticOpaque::ForceOpaque => {}
+            SyntheticOpaque::CullNonOpaque => {
+                words.extend_from_slice(&vop3(0x148, 30, vgpr(25), INLINE_4, INLINE_2));
+                words.extend_from_slice(&vop3(0x371, 30, vgpr(30), INLINE_1, INLINE_0));
+                words.push(v_cmp_u32(0xD2, INLINE_1, 30)); // v_cmpx_eq_u32 exec, 1, v30
+            }
+            SyntheticOpaque::DynamicNonOpaque => {
+                words.extend_from_slice(&vop3(0x148, 30, vgpr(25), INLINE_4, INLINE_2));
+                words.extend_from_slice(&vop3(0x371, 30, vgpr(30), INLINE_1, INLINE_0));
+                words.push(v_cmp_u32(0xC2, INLINE_1, 30)); // v_cmp_eq_u32 vcc, 1, v30
+                words.push(s_mov_mask(w64, 38, VCC_LO));
+            }
+            SyntheticOpaque::CullOpaque => {
+                words.extend_from_slice(&vop3(0x148, 30, vgpr(25), INLINE_4, INLINE_2));
+                words.extend_from_slice(&vop3(0x371, 30, vgpr(30), INLINE_1, INLINE_0));
+                words.push(v_cmp_u32(0xD5, INLINE_1, 30)); // v_cmpx_ne_u32 exec, 1, v30
+            }
+            SyntheticOpaque::DynamicCullOpaqueFlags => {
+                words.push(v_cmp_u32(0xC5, INLINE_0, 25));
+                words.extend_from_slice(&vop3_lit0(0x101, 30, 0x80, INLINE_64, VCC_LO));
+            }
+        }
+
+        match opts.cull_mode {
+            SyntheticCull::None => {}
+            SyntheticCull::BackFacing => {
+                words.push(v_mul_i32_i24(30, INLINE_1, 25));
+                words.extend_from_slice(&v_mul_i32_i24_sdwa_word1_sext(31, 23, 30));
+            }
+            SyntheticCull::FrontFacing => {
+                words.push(v_mul_i32_i24(30, INLINE_NEG1, 25));
+                words.extend_from_slice(&v_mul_i32_i24_sdwa_word1_sext(31, 23, 30));
+            }
+            SyntheticCull::DynamicFlags => {
+                words.push(v_mul_i32_i24(30, sgpr(7), 25));
+                words.extend_from_slice(&v_mul_i32_i24_sdwa_word1_sext(31, 23, 30));
+            }
+        }
+
         // v28 = 1.0 / v23 (den), v29 = v28 * v22 (hitT)
         words.push(v_rcp_f32(28, vgpr(23)));
         words.push(v_mul_legacy_f32(29, vgpr(28), 22));
@@ -3077,59 +3201,195 @@ mod tests {
             if let Some(treg) = opts.tmin_reg {
                 words.push(v_mov_b32_e32(treg, INLINE_0));
             }
-            if let Some(sreg) = opts.tmin_sreg {
+            if let Some(sreg) = active_tmin_sreg {
                 words.push(s_mov_b32(sreg, INLINE_0));
             }
         }
-        // tmin check (`tmin > v29` -> op 0x04 = v_cmp_gt_f32, or wrong polarity 0x01 = v_cmp_lt_f32)
         let tmin_op = if opts.wrong_tmin_polarity { 0x01 } else { 0x04 };
         if let Some(treg) = opts.tmin_reg {
             words.push(v_cmp_f32(tmin_op, vgpr(treg), 29));
-        } else if let Some(sreg) = opts.tmin_sreg {
+        } else if let Some(sreg) = active_tmin_sreg {
             words.push(v_cmp_f32(tmin_op, sgpr(sreg), 29));
         } else {
             words.extend_from_slice(&v_cmp_f32_lit(tmin_op, 0.25, 29));
         }
-        words.push(s_mov_b32(2, VCC_LO));
-        // tmax check (`v29 >= v12` -> op 0x06 = v_cmp_ge_f32), combined with tmin via `s_or_b32`
-        words.push(v_cmp_f32(0x06, vgpr(29), 12)); // v_cmp_ge_f32 vcc_lo, v29, v12
-        words.push(s_or_b32(VCC_LO as u8, VCC_LO, sgpr(2)));
-        if opts.accept_first_hit {
-            // v_cndmask_b32 v4, 0, 3, vcc_lo (VOP3)
-            words.push(0xD501_0004);
-            words.push(0x01A9_0680);
-        } else if !opts.iter_limit_clamp {
-            words.push(v_mov_b32_e32(4, INLINE_3));
+        words.push(s_mov_mask(w64, 36, VCC_LO));
+        words.push(v_cmp_f32(0x06, vgpr(29), 12)); // v_cmp_ge_f32 vcc, v29, v12
+        words.push(s_or_mask(w64, VCC_LO as u8, VCC_LO, sgpr(36)));
+
+        if opts.opaque_mode == SyntheticOpaque::DynamicNonOpaque {
+            words.push(s_or_mask(w64, 40, sgpr(38), VCC_LO));
+            words.extend_from_slice(&vop3(0x101, 4, INLINE_1, INLINE_3, sgpr(40)));
+            words.extend_from_slice(&vop3(0x101, 31, vgpr(3), vgpr(5), sgpr(38)));
+            words.push(v_cndmask_b32(3, vgpr(31), 3));
+        } else {
+            if opts.accept_first_hit {
+                words.extend_from_slice(&vop3(0x101, 4, INLINE_0, INLINE_3, VCC_LO));
+            } else if !opts.iter_limit_clamp {
+                words.push(v_mov_b32_e32(4, INLINE_3));
+            }
+            words.push(v_cndmask_b32(3, vgpr(5), 3));
         }
-        // Commit Hit v3 and tmax v12:
-        words.push(v_cndmask_b32(3, vgpr(5), 3));
         words.push(v_cndmask_b32(12, vgpr(29), 12));
-        // Inner latch (`v_cmpx_ne_u32 exec_lo, 3, v4`):
+
+        // Inner latch (`v_cmpx_ne_u32 exec, 3, v4`):
         words.push(v_cmp_u32(0xD5, INLINE_3, 4));
-        words.push(s_andn2_b32(24, sgpr(24), EXEC_LO));
-        branch(&mut words, &mut fixups, s_cbranch_scc1, "B_inner_back");
+        words.push(s_andn2_mask(w64, 32, sgpr(32), EXEC_LO));
+        if w64 {
+            words.push(s_mov_mask(true, EXEC_LO as u8, sgpr(32)));
+            branch(words, fixups, s_cbranch_execnz, "B_inner_back");
+        } else {
+            branch(words, fixups, s_cbranch_scc1, "B_inner_back");
+        }
 
         // Outer latch:
-        words.push(s_mov_b32(EXEC_LO as u8, sgpr(23)));
+        words.push(s_mov_mask(w64, EXEC_LO as u8, sgpr(26)));
         words.push(v_cmp_u32(0xC5, INLINE_0, 4));
-        // v_cndmask_b32 v27, 0, -1, vcc_lo (VOP3)
-        words.push(0xD501_001B);
-        words.push(0x01A9_8280);
-        words.push(s_mov_b32(EXEC_LO as u8, sgpr(22)));
+        words.extend_from_slice(&vop3(0x101, 27, INLINE_0, INLINE_NEG1, VCC_LO));
+        words.push(s_mov_mask(w64, EXEC_LO as u8, sgpr(24)));
         words.push(v_cmp_u32(0xC2, INLINE_NEG1, 27));
-        words.push(s_and_saveexec_b32(0, VCC_LO));
-        words.push(s_andn2_b32(21, sgpr(21), EXEC_LO));
-        branch(&mut words, &mut fixups, s_cbranch_scc1, "B_back");
+        if w64 {
+            words.push(s_andn2_mask(true, 22, sgpr(22), VCC_LO));
+            words.push(s_mov_mask(true, EXEC_LO as u8, sgpr(22)));
+            branch(words, fixups, s_cbranch_execnz, "B_back");
+        } else {
+            words.push(s_and_saveexec_mask(false, 34, VCC_LO));
+            words.push(s_andn2_mask(false, 22, sgpr(22), EXEC_LO));
+            branch(words, fixups, s_cbranch_scc1, "B_back");
+        }
 
         // X (post-walk exit):
-        mark(&mut labels, "X", &words);
+        mark(labels, "X", words);
         if !opts.drop_exec_restore_at_x {
-            words.push(s_mov_b32(EXEC_LO as u8, sgpr(20)));
+            words.push(s_mov_mask(w64, EXEC_LO as u8, sgpr(20)));
         }
+    }
+
+    fn finish_native(
+        mut words: Vec<u32>,
+        fixups: Vec<(usize, String)>,
+        labels: &std::collections::HashMap<String, usize>,
+        wave64: bool,
+        with_root_cbv: bool,
+    ) -> NativeProgram {
+        for (pos, label) in fixups {
+            let target = labels[&label] as isize;
+            let disp = (target - (pos as isize + 1)) as i16;
+            words[pos] = (words[pos] & 0xFFFF_0000) | (disp as u16 as u32);
+        }
+
+        let mut layout = Vec::new();
+        let mut used = Vec::new();
+        if with_root_cbv {
+            layout.push(RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 2,
+                slot: 0,
+            });
+            used.push(UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 2,
+                user_data: 2,
+                slot: 0,
+            });
+        }
+        layout.push(RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 1,
+        });
+        used.push(UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        });
+        used.push(UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        });
+
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 32,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 6 << 1,
+                threads: if wave64 { [64, 1, 1] } else { [32, 1, 1] },
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn emit_preamble(words: &mut Vec<u32>, cb_tmin: bool, load_dyn_s7: bool) {
+        words.push(s_mov_b32(5, INLINE_0));
+        words.extend_from_slice(&s_load_dwordx4(8, 4, 0));
+        words.extend_from_slice(&s_load_dwordx4(12, 4, 0x20));
+        if cb_tmin || load_dyn_s7 {
+            words.push(s_mov_b32(28, sgpr(2)));
+            words.push(s_mov_b32(29, sgpr(3)));
+            words.push(s_mov_b32(30, INLINE_NEG1));
+            words.extend_from_slice(&s_mov_b32_lit(31, 0x0080_7FAC));
+        }
+        if cb_tmin {
+            words.extend_from_slice(&s_buffer_load_dword(6, 28, 0));
+        }
+        if load_dyn_s7 {
+            words.extend_from_slice(&s_buffer_load_dword(7, 28, 4));
+        }
+        words.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+        // Valid 4-dword BVH resource descriptor in s[16:19] (`RETURN_BARYCENTRICS` set in word 3)
+        // so software-BVH fallback lowering also succeeds cleanly when discovery rejects a walk.
+        words.push(s_mov_b32(16, INLINE_0));
+        words.extend_from_slice(&s_mov_b32_lit(17, 0x8000_0000));
+        words.push(s_mov_b32(18, INLINE_0));
+        words.extend_from_slice(&s_mov_b32_lit(19, 0x8100_0000));
+    }
+
+    fn build_synthetic_rt_native(opts: SyntheticOpts) -> NativeProgram {
+        let mut words: Vec<u32> = Vec::new();
+        let mut fixups: Vec<(usize, String)> = Vec::new();
+        let mut labels = std::collections::HashMap::<String, usize>::new();
+        let load_dyn_s7 =
+            opts.dynamic_mask || opts.cull_mode == SyntheticCull::DynamicFlags;
+        let with_root_cbv = opts.cb_tmin || load_dyn_s7;
+
+        emit_preamble(&mut words, opts.cb_tmin, load_dyn_s7);
+        if opts.unlisted_view_load {
+            words.push(s_or_mask(false, 0, sgpr(8), INLINE_0));
+            words.push(v_mov_b32_e32(1, sgpr(0)));
+            words.push(v_mov_b32_e32(2, sgpr(9)));
+            words.extend_from_slice(&global_load_dword(30, 1, 64));
+        }
+
+        emit_single_walk(&mut words, &mut fixups, &mut labels, "s0", opts, false);
+
         if opts.leak_cond_after_x {
             words.extend_from_slice(&buffer_store_dword(4, 0, 12));
         } else if opts.bad_hit_use_after_x {
-            words.push(v_add_u32(1, INLINE_3, 3)); // invalid use of Hit node pointer!
+            words.push(v_add_u32(1, INLINE_3, 3));
             words.extend_from_slice(&buffer_store_dword(1, 0, 12));
         } else {
             words.push(v_cmp_u32(0xC5, INLINE_0, 3));
@@ -3138,53 +3398,178 @@ mod tests {
         }
         words.push(S_ENDPGM);
 
-        // Apply branch fixups (in dwords relative to PC+4).
-        for (pos, label) in fixups {
-            let target = labels[label] as isize;
-            let disp = (target - (pos as isize + 1)) as i16;
-            words[pos] = (words[pos] & 0xFFFF_0000) | (disp as u16 as u32);
+        finish_native(words, fixups, &labels, opts.wave64, with_root_cbv)
+    }
+
+    fn build_two_sequential_sites_native() -> NativeProgram {
+        let mut words: Vec<u32> = Vec::new();
+        let mut fixups: Vec<(usize, String)> = Vec::new();
+        let mut labels = std::collections::HashMap::<String, usize>::new();
+
+        emit_preamble(&mut words, false, false);
+
+        // Site 1: first-hit occlusion query (`FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH`, mask 0xFF).
+        emit_single_walk(
+            &mut words,
+            &mut fixups,
+            &mut labels,
+            "s1",
+            SyntheticOpts {
+                mask: 0xFF,
+                accept_first_hit: true,
+                ..Default::default()
+            },
+            false,
+        );
+        words.push(v_cmp_u32(0xC5, INLINE_0, 3));
+        words.extend_from_slice(&vop3(0x101, 7, INLINE_0, INLINE_1, VCC_LO));
+
+        // Site 2: closest-hit back-face-culled query (`FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES`, mask 0x55).
+        emit_single_walk(
+            &mut words,
+            &mut fixups,
+            &mut labels,
+            "s2",
+            SyntheticOpts {
+                mask: 0x55,
+                cull_mode: SyntheticCull::BackFacing,
+                ..Default::default()
+            },
+            true,
+        );
+        words.push(v_cmp_u32(0xC5, INLINE_0, 3));
+        words.push(v_cndmask_b32(1, vgpr(7), 12));
+        words.extend_from_slice(&buffer_store_dword(1, 0, 12));
+        words.push(S_ENDPGM);
+
+        finish_native(words, fixups, &labels, false, false)
+    }
+
+    /// Packages a synthetic compute [`NativeProgram`] into a console `DXBC`/`XDAT`/`XBCH`/`FSSM`
+    /// container for full end-to-end [`translate`] verification with zero external SDK dependency.
+    fn pack_native_compute(native: &NativeProgram) -> Vec<u8> {
+        fn write_u32(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn write_u64(bytes: &mut [u8], at: usize, value: u64) {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        fn raw_root(root: RootType) -> u32 {
+            match root {
+                RootType::Constants => 0,
+                RootType::Descriptor => 1,
+                RootType::Table => 3,
+                RootType::ImmediateSampler => 4,
+                RootType::ResourceHeap => 5,
+                RootType::SamplerHeap => 6,
+                RootType::Other(n) => n,
+            }
+        }
+        fn raw_kind(kind: ResourceType) -> u8 {
+            match kind {
+                ResourceType::Srv => 0,
+                ResourceType::Sampler => 1,
+                ResourceType::Cbv => 2,
+                ResourceType::Uav => 3,
+                ResourceType::Other(n) => n,
+            }
         }
 
-        NativeProgram {
-            stage: HwStage::Cs,
-            wave64: opts.wave64,
-            vgprs: 32,
-            layout: vec![RootParam {
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                sgprs: 1,
-                base_register: 0,
-                user_data: 4,
-                slot: 1,
-            }],
-            used: vec![
-                UsedResource {
-                    kind: ResourceType::Srv,
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    lower_bound: 0,
-                    stride: 4,
-                    dwords: 4,
-                    user_data: 4,
-                    slot: 1,
-                },
-                UsedResource {
-                    kind: ResourceType::Uav,
-                    root: RootType::Table,
-                    table_offset_dwords: 8,
-                    lower_bound: 0,
-                    stride: 4,
-                    dwords: 4,
-                    user_data: 4,
-                    slot: 1,
-                },
-            ],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 6 << 1,
-                threads: [32, 1, 1],
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        let StageIo::Cs(cs) = native.io else {
+            panic!("pack_native_compute expects a compute program");
+        };
+        const COMPUTE_RECORD: usize = 0x68;
+        const STAGE_DATA: usize = COMPUTE_RECORD + 0x54;
+        const ROOT_LAYOUT: usize = STAGE_DATA + 0x34;
+        let used_table = ROOT_LAYOUT + 20 * native.layout.len();
+        let code_at = used_table + 20 * native.used.len();
+
+        let mut payload = vec![0u8; code_at];
+        write_u64(&mut payload, 0, 6);
+        for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48] {
+            write_u64(&mut payload, slot, 0xDEAD_BEEF_DEAD_BEEF);
         }
+        write_u64(&mut payload, 0x60, COMPUTE_RECORD as u64);
+        write_u64(&mut payload, COMPUTE_RECORD, code_at as u64);
+        write_u64(&mut payload, COMPUTE_RECORD + 8, native.code.len() as u64);
+        write_u32(
+            &mut payload,
+            COMPUTE_RECORD + 0x14,
+            if native.wave64 { 0 } else { 1 << 5 },
+        );
+        write_u64(&mut payload, COMPUTE_RECORD + 0x28, ROOT_LAYOUT as u64);
+        write_u64(&mut payload, COMPUTE_RECORD + 0x30, used_table as u64);
+        write_u32(&mut payload, COMPUTE_RECORD + 0x38, native.layout.len() as u32);
+        write_u32(&mut payload, COMPUTE_RECORD + 0x3C, native.used.len() as u32);
+        write_u32(&mut payload, COMPUTE_RECORD + 0x50, u32::from(native.vgprs));
+        write_u32(&mut payload, STAGE_DATA + 0x24, cs.rsrc2);
+        write_u32(&mut payload, STAGE_DATA + 0x28, cs.threads[0]);
+        write_u32(&mut payload, STAGE_DATA + 0x2C, cs.threads[1]);
+        write_u32(&mut payload, STAGE_DATA + 0x30, cs.threads[2]);
+
+        for (idx, p) in native.layout.iter().enumerate() {
+            let at = ROOT_LAYOUT + 20 * idx;
+            write_u32(&mut payload, at, raw_root(p.root));
+            write_u32(&mut payload, at + 4, p.table_offset_dwords);
+            write_u32(&mut payload, at + 8, p.sgprs);
+            write_u32(&mut payload, at + 12, p.base_register);
+            payload[at + 16] = p.user_data;
+            payload[at + 17] = p.slot;
+        }
+        for (idx, u) in native.used.iter().enumerate() {
+            let at = used_table + 20 * idx;
+            payload[at] = raw_kind(u.kind);
+            payload[at + 1] = raw_root(u.root) as u8;
+            write_u32(&mut payload, at + 4, u.table_offset_dwords);
+            write_u32(&mut payload, at + 8, u.lower_bound);
+            write_u32(&mut payload, at + 12, u.stride);
+            payload[at + 16] = u.dwords;
+            payload[at + 17] = u.user_data;
+            payload[at + 18] = u.slot;
+        }
+        payload.extend_from_slice(&native.code);
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend(0x101_u32.to_le_bytes());
+        fssm.extend((payload.len() as u64).to_le_bytes());
+        fssm.extend(payload);
+        let mut compressed = vec![0; zlib_rs::compress_bound(fssm.len())];
+        let (packed, status) =
+            zlib_rs::compress_slice(&mut compressed, &fssm, Default::default());
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+
+        const DXIL_PART: usize = 36;
+        const PART_DATA: usize = DXIL_PART + 8;
+        const XDAT: usize = PART_DATA + 24;
+        const NATIVE_BLOB: usize = XDAT + 24;
+
+        let mut container = vec![0u8; NATIVE_BLOB];
+        container[..4].copy_from_slice(b"DXBC");
+        write_u32(&mut container, 20, 1);
+        write_u32(&mut container, 28, 1);
+        write_u32(&mut container, 32, DXIL_PART as u32);
+        container[DXIL_PART..DXIL_PART + 4].copy_from_slice(b"DXIL");
+        write_u32(&mut container, PART_DATA, 0x50066);
+        container[PART_DATA + 8..PART_DATA + 12].copy_from_slice(b"DXIL");
+        write_u32(&mut container, PART_DATA + 12, 0x106);
+        container[XDAT..XDAT + 4].copy_from_slice(b"XDAT");
+        write_u32(&mut container, XDAT + 4, 1);
+        write_u32(&mut container, XDAT + 8, 0x24);
+        write_u32(&mut container, XDAT + 12, 0x0d);
+        write_u32(&mut container, XDAT + 16, (NATIVE_BLOB - PART_DATA) as u32);
+        write_u32(&mut container, XDAT + 20, (24 + packed.len()) as u32);
+        container.extend(b"XBCH");
+        container.extend(3_u32.to_le_bytes());
+        container.extend((packed.len() as u64).to_le_bytes());
+        container.extend((fssm.len() as u64).to_le_bytes());
+        container.extend_from_slice(packed);
+
+        let size = container.len().next_multiple_of(4);
+        container.resize(size, 0);
+        write_u32(&mut container, 24, size as u32);
+        write_u32(&mut container, DXIL_PART + 4, (size - PART_DATA) as u32);
+        write_u32(&mut container, PART_DATA + 4, ((size - PART_DATA) / 4) as u32);
+        container
     }
 
     #[test]
@@ -3266,326 +3651,240 @@ mod tests {
         let no_bvh_prog = crate::spill::build(&no_bvh_native).unwrap();
         assert!(sites::plan(0xDEAD_0000, &no_bvh_native, &no_bvh_prog).is_none());
 
-        // Negative 1: Wave64 must be rejected cleanly.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            wave64: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0002, &n, &p).unwrap().is_err());
-
-        // Negative 2: AHS logic in B_back must be rejected cleanly.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            include_ahs_in_back: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0003, &n, &p).unwrap().is_err());
-
-        // Negative 3: Internal loop state live after X must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            leak_cond_after_x: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0004, &n, &p).unwrap().is_err());
-
-        // Negative 4: Disallowed store inside walk must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            store_in_walk: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0005, &n, &p).unwrap().is_err());
-
-        // Negative 5: Invalid pointer arithmetic on Hit output after X must be rejected by pointer_uses.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            bad_hit_use_after_x: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0006, &n, &p).unwrap().is_err());
-
-        // Negative 6: Missing EXEC restore at X must be rejected by exec_kept.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            drop_exec_restore_at_x: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0007, &n, &p).unwrap().is_err());
-
-        // Negative 7: Unlisted memory access derived from view outside walk must be rejected by memory_check.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            unlisted_view_load: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0008, &n, &p).unwrap().is_err());
-
-        // Negative 8: VGPR tmin written inside walk must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            tmin_reg: Some(6),
-            write_tmin_in_walk: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0009, &n, &p).unwrap().is_err());
-
-        // Negative 9: SGPR tmin written inside walk must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            tmin_sreg: Some(6),
-            write_tmin_in_walk: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0012, &n, &p).unwrap().is_err());
-
-        // Negative 10: Ray input overwritten on entry path `E -> b_test` must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            clobber_ray_before_test: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0013, &n, &p).unwrap().is_err());
-
-        // Negative 11: Upper-bound / inverted tmin compare polarity must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            wrong_tmin_polarity: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0014, &n, &p).unwrap().is_err());
-
-        // Negative 12: Iteration-limit `v_cndmask_b32 0, v_cond` clamp in inner loop must be rejected.
-        let n = build_synthetic_rt_native(SyntheticOpts {
-            iter_limit_clamp: true,
-            ..Default::default()
-        });
-        let p = crate::spill::build(&n).unwrap();
-        assert!(sites::plan(0xDEAD_0015, &n, &p).unwrap().is_err());
-    }
-
-    #[test]
-    fn gdk_scarlett_rt_autodiscovery_oracle() {
-        let dxc =
-            Path::new(r"C:\Program Files (x86)\Microsoft GDK\261000\GXDK\bin\Scarlett\dxc.exe");
-        let inc = Path::new(r"C:\Program Files (x86)\Microsoft GDK\261000\xbox\include\gen9");
-        if !dxc.exists() || !inc.join("XDXRStandaloneTraverseShortStack.hlsli").exists() {
-            eprintln!("skipping GDK Scarlett DXC oracle test (GDK 261000 not installed)");
-            return;
-        }
-
-        let dir = std::env::temp_dir().join(format!("larp_gdk_rt_oracle_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let compile = |name: &str, src: &str| -> Vec<u8> {
-            let hlsl = dir.join(format!("{name}.hlsl"));
-            let cso = dir.join(format!("{name}.cso"));
-            std::fs::write(&hlsl, src).unwrap();
-            let out = Command::new(dxc)
-                .args(["-T", "cs_6_6", "-HV", "2021", "-E", "main", "-I"])
-                .arg(inc)
-                .arg("-Fo")
-                .arg(&cso)
-                .arg(&hlsl)
-                .output()
-                .expect("run GDK dxc.exe");
-            assert!(
-                out.status.success(),
-                "{name} dxc failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            std::fs::read(&cso).unwrap()
-        };
-
-        let mut validator = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
-
-        let positive_cases: &[(&str, &str, usize)] = &[
+        // Negative 1..16: Structural / semantic violations must be rejected cleanly.
+        let negatives: &[(&str, SyntheticOpts)] = &[
             (
-                "shortstack_first_hit",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(0,0,0); ray.Direction = float3(0,0,1); ray.TMin = 0.0; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
-                1,
+                "wave64",
+                SyntheticOpts {
+                    wave64: true,
+                    ..Default::default()
+                },
             ),
             (
-                "shortstack_cb_tmin_committed_t",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-cbuffer CB : register(b0) { float cbTmin; float cbTmax; };
-[RootSignature("CBV(b0), DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = cbTmin; ray.TMax = cbTmax;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
-    q.TraceRayInline(tlas, 0, 0xAA, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? asuint(q.CommittedRayT()) : 0;
-}"#,
-                1,
+                "ahs_in_back",
+                SyntheticOpts {
+                    include_ahs_in_back: true,
+                    ..Default::default()
+                },
             ),
             (
-                "shortstack_no_multibox",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStackNoMultibox.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.0; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
-    q.TraceRayInline(tlas, 0, 0xAA, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
-                1,
+                "leak_cond_after_x",
+                SyntheticOpts {
+                    leak_cond_after_x: true,
+                    ..Default::default()
+                },
             ),
             (
-                "longstack_cb_tmin",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseLongStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-cbuffer CB : register(b0) { float cbTmin; float cbTmax; };
-[RootSignature("CBV(b0), DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = cbTmin; ray.TMax = cbTmax;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
-    q.TraceRayInline(tlas, 0, 0xAA, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? asuint(q.CommittedRayT()) : 0;
-}"#,
-                1,
+                "store_in_walk",
+                SyntheticOpts {
+                    store_in_walk: true,
+                    ..Default::default()
+                },
             ),
             (
-                "empty_proceed_no_opaque_flag",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-cbuffer CB : register(b0) { uint a; uint b; float c; float cbTmax; };
-[RootSignature("CBV(b0), DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.5; ray.TMax = cbTmax;
-    XboxRayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(tlas, 0, 0x7F, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
-                1,
+                "bad_hit_use_after_x",
+                SyntheticOpts {
+                    bad_hit_use_after_x: true,
+                    ..Default::default()
+                },
             ),
             (
-                "vgpr_tmin_cull_front",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-cbuffer CB : register(b0) { uint a; uint b; float c; float cbTmax; };
-[RootSignature("CBV(b0), DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = float(tid.x) * 0.01; ray.TMax = cbTmax;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? asuint(q.CommittedRayT()) : 0;
-}"#,
-                1,
+                "drop_exec_restore_at_x",
+                SyntheticOpts {
+                    drop_exec_restore_at_x: true,
+                    ..Default::default()
+                },
             ),
             (
-                "two_sequential_sites",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.0; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q1;
-    q1.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q1.Proceed()) {}
-    uint r = (q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-    if (r == 0) {
-        XboxRayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q2;
-        ray.Direction = float3(0, 1, 0);
-        q2.TraceRayInline(tlas, 0, 0x55, ray);
-        while (q2.Proceed()) {}
-        if (q2.CommittedStatus() == COMMITTED_TRIANGLE_HIT) r = 2;
-    }
-    outBuf[tid.x] = r;
-}"#,
-                2,
+                "unlisted_view_load",
+                SyntheticOpts {
+                    unlisted_view_load: true,
+                    ..Default::default()
+                },
             ),
             (
-                "shortstack_cull_non_opaque",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_CULL_NON_OPAQUE> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
-                1,
+                "vgpr_tmin_written_in_walk",
+                SyntheticOpts {
+                    tmin_reg: Some(6),
+                    write_tmin_in_walk: true,
+                    ..Default::default()
+                },
             ),
             (
-                "shortstack_cull_non_opaque_skip_proc",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
-                1,
+                "sgpr_tmin_written_in_walk",
+                SyntheticOpts {
+                    tmin_sreg: Some(6),
+                    write_tmin_in_walk: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "clobber_ray_before_test",
+                SyntheticOpts {
+                    clobber_ray_before_test: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "wrong_tmin_polarity",
+                SyntheticOpts {
+                    wrong_tmin_polarity: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "iter_limit_clamp",
+                SyntheticOpts {
+                    iter_limit_clamp: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "zero_instance_mask",
+                SyntheticOpts {
+                    mask: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "dynamic_instance_mask",
+                SyntheticOpts {
+                    dynamic_mask: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "dynamic_cull_ray_flags",
+                SyntheticOpts {
+                    cull_mode: SyntheticCull::DynamicFlags,
+                    ..Default::default()
+                },
+            ),
+            (
+                "dynamic_cull_opaque_ray_flags",
+                SyntheticOpts {
+                    opaque_mode: SyntheticOpaque::DynamicCullOpaqueFlags,
+                    ..Default::default()
+                },
+            ),
+            (
+                "cull_opaque_without_ahs",
+                SyntheticOpts {
+                    opaque_mode: SyntheticOpaque::CullOpaque,
+                    ..Default::default()
+                },
             ),
         ];
 
-        for &(name, src, expected_sites) in positive_cases {
-            let bytes = compile(name, src);
-            let c = crate::Container::parse(&bytes).expect("parse container");
-            let native = translated_program(&c).expect("parse native");
+        for (idx, &(name, opts)) in negatives.iter().enumerate() {
+            let n = build_synthetic_rt_native(opts);
+            let p = crate::spill::build(&n).unwrap_or_else(|e| panic!("{name}: build failed: {e}"));
+            assert!(
+                sites::plan(0xDEAD_0100 + idx as u64, &n, &p)
+                    .unwrap_or_else(|| panic!("{name}: expected Some(Err)"))
+                    .is_err(),
+                "{name}: negative control must be rejected by auto-discovery"
+            );
+        }
+    }
+
+    #[test]
+    fn autodiscover_synthetic_end_to_end_translation_and_fallbacks() {
+        let mut validator = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
+
+        let positive_cases: Vec<(&str, NativeProgram, usize, u32)> = vec![
+            (
+                "first_hit_ff",
+                build_synthetic_rt_native(SyntheticOpts {
+                    mask: 0xFF,
+                    accept_first_hit: true,
+                    ..Default::default()
+                }),
+                1,
+                sites::FORCE_OPAQUE | sites::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            ),
+            (
+                "cb_tmin_cull_back",
+                build_synthetic_rt_native(SyntheticOpts {
+                    mask: 0xAA,
+                    cb_tmin: true,
+                    cull_mode: SyntheticCull::BackFacing,
+                    ..Default::default()
+                }),
+                1,
+                sites::FORCE_OPAQUE | sites::CULL_BACK_FACING_TRIANGLES,
+            ),
+            (
+                "vgpr_tmin_cull_front",
+                build_synthetic_rt_native(SyntheticOpts {
+                    mask: 0xFF,
+                    tmin_reg: Some(6),
+                    cull_mode: SyntheticCull::FrontFacing,
+                    ..Default::default()
+                }),
+                1,
+                sites::FORCE_OPAQUE | sites::CULL_FRONT_FACING_TRIANGLES,
+            ),
+            (
+                "cull_non_opaque",
+                build_synthetic_rt_native(SyntheticOpts {
+                    mask: 0xFF,
+                    opaque_mode: SyntheticOpaque::CullNonOpaque,
+                    ..Default::default()
+                }),
+                1,
+                sites::CULL_NON_OPAQUE,
+            ),
+            (
+                "empty_proceed_no_opaque_flag",
+                build_synthetic_rt_native(SyntheticOpts {
+                    mask: 0x7F,
+                    opaque_mode: SyntheticOpaque::DynamicNonOpaque,
+                    ..Default::default()
+                }),
+                1,
+                0,
+            ),
+            (
+                "two_sequential_sites",
+                build_two_sequential_sites_native(),
+                2,
+                sites::FORCE_OPAQUE | sites::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            ),
+        ];
+
+        for (name, expected_native, expected_sites, expected_first_flags) in &positive_cases {
+            let bytes = pack_native_compute(expected_native);
+            let c = crate::Container::parse(&bytes).expect("parse synthetic container");
+            let native = translated_program(&c).expect("parse synthetic native program");
             let p = crate::spill::build(&native).expect("build SSA IR");
             let discovered = super::discover(&native, &p)
                 .unwrap_or_else(|e| panic!("{name}: discover failed: {e}"));
-            if name.contains("cull_non_opaque") {
-                assert_eq!(
-                    discovered[0].flags,
-                    sites::CULL_NON_OPAQUE,
-                    "{name}: expected CULL_NON_OPAQUE (0x80) without FORCE_OPAQUE, got {:#x}",
-                    discovered[0].flags
+            assert_eq!(discovered.len(), *expected_sites, "{name}: site count");
+            assert_eq!(
+                discovered[0].flags, *expected_first_flags,
+                "{name}: unexpected first site flags {:#x}",
+                discovered[0].flags
+            );
+            if *name == "cb_tmin_cull_back" {
+                assert!(
+                    matches!(discovered[0].tmin, sites::Tmin::SReg { reg: 6, .. }),
+                    "{name}: expected CBV-loaded Tmin::SReg(s6), got {:?}",
+                    discovered[0].tmin
                 );
             }
+            if *name == "two_sequential_sites" {
+                assert_eq!(
+                    discovered[1].flags,
+                    sites::FORCE_OPAQUE | sites::CULL_BACK_FACING_TRIANGLES
+                );
+                assert_eq!(discovered[1].mask, 0x55);
+            }
+
             let plan = sites::plan(crate::emit::by_hash::hash(&c), &native, &p)
                 .unwrap_or_else(|| panic!("{name}: expected auto-discovery plan"))
                 .unwrap_or_else(|e| panic!("{name}: auto-discovery failed: {e}"));
-            assert_eq!(plan.len(), expected_sites, "{name}: unexpected site count");
+            assert_eq!(plan.len(), *expected_sites, "{name}: plan site count");
 
             let mut shader =
                 translate(&bytes).unwrap_or_else(|e| panic!("{name}: translate failed: {e}"));
@@ -3606,178 +3905,94 @@ void main(uint3 tid : SV_DispatchThreadID) {
             }
         }
 
-        // Negative cases: MUST NOT auto-substitute, and MUST still translate cleanly via software BVH!
-        let negative_cases: &[(&str, &str)] = &[
+        // Negative end-to-end cases: MUST NOT auto-substitute, and MUST still translate cleanly
+        // via software BVH without binding host RTAS.
+        let negative_cases: &[(&str, SyntheticOpts)] = &[
             (
                 "neg_ahs_body",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.0; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && q.CandidateTriangleRayT() > 1.0)
-            q.CommitNonOpaqueTriangleHit();
-    }
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
+                SyntheticOpts {
+                    include_ahs_in_back: true,
+                    ..Default::default()
+                },
             ),
             (
-                "neg_dynamic_flags_and_mask",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-cbuffer CB : register(b0) { uint dynFlags; uint dynMask; };
-[RootSignature("CBV(b0), DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(tlas, dynFlags, dynMask, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
+                "neg_dynamic_cull_flags_and_mask",
+                SyntheticOpts {
+                    dynamic_mask: true,
+                    cull_mode: SyntheticCull::DynamicFlags,
+                    ..Default::default()
+                },
+            ),
+            (
+                "neg_dynamic_cull_opaque_flags",
+                SyntheticOpts {
+                    opaque_mode: SyntheticOpaque::DynamicCullOpaqueFlags,
+                    ..Default::default()
+                },
             ),
             (
                 "neg_dynamic_mask_only",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-cbuffer CB : register(b0) { uint dynMask; };
-[RootSignature("CBV(b0), DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(tlas, 0, dynMask, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
+                SyntheticOpts {
+                    dynamic_mask: true,
+                    ..Default::default()
+                },
             ),
             (
                 "neg_zero_instance_mask",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.0; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(tlas, 0, 0, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
+                SyntheticOpts {
+                    mask: 0,
+                    ..Default::default()
+                },
             ),
             (
-                "neg_unsupported_committed_field",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.0; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? q.CommittedPrimitiveIndex() : 0;
-}"#,
+                "neg_unsupported_hit_pointer_use",
+                SyntheticOpts {
+                    bad_hit_use_after_x: true,
+                    ..Default::default()
+                },
             ),
             (
                 "neg_wave64",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 64
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(64, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.0; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
-            ),
-            (
-                "neg_ht_hybrid_wavefront",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseHT.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.0; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
+                SyntheticOpts {
+                    wave64: true,
+                    ..Default::default()
+                },
             ),
             (
                 "neg_cull_opaque_no_ahs",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_CULL_OPAQUE> q;
-    q.TraceRayInlineNoAHS(tlas, 0, 0xFF, ray);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
+                SyntheticOpts {
+                    opaque_mode: SyntheticOpaque::CullOpaque,
+                    ..Default::default()
+                },
             ),
             (
-                "neg_iteration_limit_4",
-                r#"#define XDXR_TRAVERSAL_WAVE_SIZE 32
-#define XDXR_ENABLE_ITERATION_LIMIT 1
-#include "XDXRStandaloneTraverseShortStack.hlsli"
-RaytracingAccelerationStructure tlas : register(t0);
-RWStructuredBuffer<uint> outBuf : register(u0);
-[RootSignature("DescriptorTable(SRV(t0), UAV(u0))")]
-[numthreads(32, 1, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    RayDesc ray; ray.Origin = float3(tid.x, 0, 0); ray.Direction = float3(0, 0, 1); ray.TMin = 0.01; ray.TMax = 100.0;
-    XboxRayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(tlas, 0, 0xFF, ray);
-    q.SetMaxNumIterations(4);
-    while (q.Proceed()) {}
-    outBuf[tid.x] = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1 : 0;
-}"#,
+                "neg_iteration_limit",
+                SyntheticOpts {
+                    iter_limit_clamp: true,
+                    ..Default::default()
+                },
             ),
         ];
 
-        for &(name, src) in negative_cases {
-            let bytes = compile(name, src);
-            let c = crate::Container::parse(&bytes).expect("parse container");
-            let native = translated_program(&c).expect("parse native");
+        for &(name, opts) in negative_cases {
+            let bytes = pack_native_compute(&build_synthetic_rt_native(opts));
+            let c = crate::Container::parse(&bytes).expect("parse negative synthetic container");
+            let native = translated_program(&c).expect("parse negative synthetic native program");
             let p = crate::spill::build(&native).expect("build SSA IR");
             assert!(
                 sites::substituted(&c, &native, &p).is_none(),
-                "{name}: negative case MUST NOT be auto-substituted!"
+                "{name}: negative case MUST NOT be auto-substituted"
             );
-            let shader = translate(&bytes)
-                .unwrap_or_else(|e| panic!("{name}: fallback translate failed: {e}"));
+            let mut shader = translate(&bytes)
+                .unwrap_or_else(|e| panic!("{name}: software-BVH fallback translate failed: {e}"));
             assert!(
                 !shader.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
                 "{name}: negative case should fall back to software BVH without host RTAS"
             );
+            if let Some(ref mut v) = validator {
+                v.validate(&mut shader.dxil)
+                    .unwrap_or_else(|e| panic!("{name}: fallback dxil.dll validation failed: {e}"));
+            }
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

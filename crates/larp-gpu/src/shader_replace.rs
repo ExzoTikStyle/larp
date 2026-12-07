@@ -170,6 +170,29 @@ struct File {
 static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
     OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FOLDER: std::cell::Cell<
+        Option<&'static HashMap<(ReplacementHash, &'static str), File>>,
+    > = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_folder<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<&'static HashMap<(ReplacementHash, &'static str), File>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FOLDER.with(|slot| slot.set(self.0));
+        }
+    }
+    let map = read(dir).map(compact).expect("read test replacement folder");
+    let leaked: &'static HashMap<(ReplacementHash, &'static str), File> =
+        Box::leak(Box::new(map));
+    let prev = TEST_FOLDER.with(|slot| slot.replace(Some(leaked)));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -244,6 +267,10 @@ fn switched_off() -> bool {
 
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
+    #[cfg(test)]
+    if let Some(folder) = TEST_FOLDER.with(std::cell::Cell::get) {
+        return folder;
+    }
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
@@ -774,7 +801,11 @@ fn nvidia_shadow_policy(
 /// Whether the folder holds a usable replacement for program `hash` of `stage`
 /// (safe to call even before [`open`]).
 pub fn has_replacement(hash: &str, stage: &str) -> bool {
-    let Some(folder) = FOLDER.get().and_then(|f| f.as_ref().ok()) else {
+    #[cfg(test)]
+    let override_folder = TEST_FOLDER.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let override_folder: Option<&HashMap<(ReplacementHash, &'static str), File>> = None;
+    let Some(folder) = override_folder.or_else(|| FOLDER.get().and_then(|f| f.as_ref().ok())) else {
         return false;
     };
     let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
