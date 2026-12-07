@@ -347,6 +347,10 @@ impl Tables {
                 *v = (r.u16() >> 8) as u8;
             }
             let bits = [r.u8(), r.u8()];
+            // BC7 index widths are 0 or 2..=4 in valid tables; widths > 8
+            // (including 9..=16, ignored before) are rejected because `Bc7Hist`
+            // left-aligns indices in `u8` (`8 - b`) and `Bits::put_masked`
+            // writes unmasked bits directly into the accumulator.
             if bits[0] > 8 || bits[1] > 8 {
                 return Err(Error("invalid BC7 dictionary index width"));
             }
@@ -662,8 +666,57 @@ fn bucket_of_scalar(m: &Model, slot: u32) -> usize {
     b + usize::from(s > t[7])
 }
 
+#[cfg(any(target_arch = "x86_64", test))]
+fn is_fast_bmi2_cpuid(vendor: &[u8; 12], leaf1_eax: u32) -> bool {
+    match vendor {
+        b"GenuineIntel" => true,
+        b"AuthenticAMD" => {
+            let base_family = (leaf1_eax >> 8) & 0x0f;
+            let ext_family = (leaf1_eax >> 20) & 0xff;
+            let family = if base_family == 0x0f {
+                base_family + ext_family
+            } else {
+                base_family
+            };
+            // Excavator (0x15) and Zen 1/2 (0x17) microcode PDEP/PEXT;
+            // Zen 3+ (family >= 0x19) implements fast hardware BMI2.
+            family >= 0x19
+        }
+        _ => false,
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi1", enable = "bmi2")]
+#[inline]
+fn has_fast_bmi2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = uninitialized, 1 = slow/absent, 2 = fast hardware BMI2.
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let fast = std::arch::is_x86_feature_detected!("bmi2") && {
+                let leaf0 = std::arch::x86_64::__cpuid(0);
+                if leaf0.eax >= 1 {
+                    let mut vendor = [0u8; 12];
+                    vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+                    vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+                    vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+                    let leaf1 = std::arch::x86_64::__cpuid(1);
+                    is_fast_bmi2_cpuid(&vendor, leaf1.eax)
+                } else {
+                    false
+                }
+            };
+            STATE.store(if fast { 2 } else { 1 }, Ordering::Relaxed);
+            fast
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "bmi1")]
 unsafe fn advance_avx2<const LANES: usize, const PER: usize>(
     m: &mut LaneMachine<'_>,
     models: &[Model; MODELS],
@@ -674,11 +727,15 @@ unsafe fn advance_avx2<const LANES: usize, const PER: usize>(
         __m256i, _mm_blendv_epi8, _mm_cvtsi128_si64, _mm_loadl_epi64, _mm_loadu_si128,
         _mm_set_epi64x, _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_si128,
         _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm_unpacklo_epi64, _mm_xor_si128,
-        _mm256_cmpgt_epi32, _mm256_load_si256, _mm256_movemask_epi8, _mm256_set1_epi32, _pdep_u32,
+        _mm256_cmpgt_epi32, _mm256_load_si256, _mm256_movemask_epi8, _mm256_set1_epi32,
     };
 
     let full = ((1u32 << LANES) - 1) as u16;
     let stride = LANES * PER;
+    assert!(
+        records.len() >= blocks * stride + 4,
+        "records needs 4 bytes of slack"
+    );
     let total_pos = blocks * PER;
     let mut pos = 0usize;
     let mut at = 0usize;
@@ -767,13 +824,14 @@ unsafe fn advance_avx2<const LANES: usize, const PER: usize>(
                 // SAFETY: `j < 16`.
                 unsafe { *ctx.x.get_unchecked_mut(j) = x };
             } else {
+                // The fragment ends; a byte read in this step does not reach the carried state.
                 *ctx.phase3 &= !bit;
                 // SAFETY: `j < 16`.
                 unsafe { *ctx.phase.get_unchecked_mut(j) = 0 };
                 *ctx.need_set |= ((has_l_after as u16) ^ 1) << j;
-                // SAFETY: `j < 16`.
-                unsafe {
-                    *ctx.x.get_unchecked_mut(j) = if (ctx.reset & bit) != 0 { 0 } else { x };
+                if (ctx.reset & bit) != 0 {
+                    // SAFETY: `j < 16`.
+                    unsafe { *ctx.x.get_unchecked_mut(j) = 0 };
                 }
             }
         }
@@ -864,7 +922,16 @@ unsafe fn advance_avx2<const LANES: usize, const PER: usize>(
         let waiting = has_out & done;
         let want = need & !waiting;
         let (taken, io_stalled) = if src_pos + 16 <= src.len() {
-            let granted = _pdep_u32(0xff, u32::from(want)) as u16;
+            let mut g = want;
+            let mut granted = 0u16;
+            for _ in 0..ROUND_BYTES {
+                if g == 0 {
+                    break;
+                }
+                let b = g & g.wrapping_neg();
+                granted |= b;
+                g ^= b;
+            }
             let lo = (granted & 0xff) as usize;
             let hi = (granted >> 8) as usize;
             let cnt_lo = lo.count_ones() as usize;
@@ -1047,10 +1114,13 @@ fn advance_scalar(
                 if left_nz != 0 {
                     m.x[j] = x;
                 } else {
+                    // The fragment ends; a byte read in this step does not reach the carried state.
                     m.phase3 &= !bit;
                     m.phase[j] = 0;
                     need_set |= ((has_l_after as u16) ^ 1) << j;
-                    m.x[j] = if (m.reset & bit) != 0 { 0 } else { x };
+                    if (m.reset & bit) != 0 {
+                        m.x[j] = 0;
+                    }
                 }
             }
         }
@@ -1119,12 +1189,15 @@ fn lanes_advance(
     blocks: usize,
     records: &mut [u8],
 ) -> Result<(), Error> {
+    // With `PER == 1` (`stride == 12`), `advance_avx2` writes 16 bytes at `k * 12`,
+    // spilling 4 bytes past the last 12-byte record into trailing slack.
+    assert!(
+        records.len() >= blocks * machine.stride + 4,
+        "records needs 4 bytes of slack"
+    );
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("bmi1")
-        && std::arch::is_x86_feature_detected!("bmi2")
-    {
-        // SAFETY: runtime AVX2/BMI1/BMI2 check succeeded above.
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi1") {
+        // SAFETY: runtime AVX2/BMI1 check succeeded above, and `records` slack is asserted.
         return unsafe {
             match (machine.full, machine.per) {
                 (0x0fff, 1) => advance_avx2::<12, 1>(machine, &t.models, blocks, records),
@@ -1553,7 +1626,7 @@ const ANCHOR3B: [u8; 64] = [
 ];
 
 /// Anchor bitmask in nibble-packed 64-bit representation: bit `4 * a` is 1 for each anchor `a`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 const BC7_DROP_MASK: [[u64; 64]; 3] = {
     let mut t = [[0u64; 64]; 3];
     let mut p = 0usize;
@@ -1656,12 +1729,66 @@ const BC7_INFO: [Bc7ModeInfo; 32] = {
     t
 };
 
+/// Extracts `bits`-wide index fields (`bits` in `2..=4`) from 16 nibble-packed
+/// pixels in `nib`, dropping the MSB of each anchor pixel whose `4 * a` bit is
+/// set in `drop_mask` (matching `_pext_u64(nib, keep)` without BMI2 `PEXT`).
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline(always)]
+fn pext_nibbles_swar(nib: u64, bits: u8, drop_mask: u64) -> u64 {
+    let base = match bits {
+        2 => 0x3333_3333_3333_3333u64,
+        3 => 0x7777_7777_7777_7777u64,
+        _ => 0xffff_ffff_ffff_ffffu64,
+    };
+    let keep = base ^ (drop_mask << (bits - 1));
+    let x = nib & keep;
+    let mut y = match bits {
+        2 => {
+            let t = (x | (x >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
+            let t = (t | (t >> 4)) & 0x00ff_00ff_00ff_00ff;
+            let t = (t | (t >> 8)) & 0x0000_ffff_0000_ffff;
+            (t | (t >> 16)) & 0x0000_0000_ffff_ffff
+        }
+        3 => {
+            let t = (x & 0x0707_0707_0707_0707) | ((x >> 1) & 0x3838_3838_3838_3838);
+            let t = (t & 0x003f_003f_003f_003f) | ((t >> 2) & 0x0fc0_0fc0_0fc0_0fc0);
+            let t = (t & 0x0000_0fff_0000_0fff) | ((t >> 4) & 0x00ff_f000_00ff_f000);
+            (t & 0x0000_0000_00ff_ffff) | ((t >> 8) & 0x0000_ffff_ff00_0000)
+        }
+        _ => x,
+    };
+    let mut hi = drop_mask & !1;
+    while hi != 0 {
+        let top_bit = 63 - hi.leading_zeros();
+        hi ^= 1u64 << top_bit;
+        let pos = (top_bit >> 2) * u32::from(bits) + u32::from(bits - 1);
+        let m = (1u64 << pos) - 1;
+        y = (y & m) | ((y & !m) >> 1);
+    }
+    let m0 = (1u64 << (bits - 1)) - 1;
+    (y & m0) | ((y & !m0) >> 1)
+}
+
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi2")]
-unsafe fn pack_bc7_ix_bmi2(ix: &[u8; 16], bits: u8, drop_mask: u64) -> u64 {
+#[target_feature(enable = "bmi2")]
+#[inline]
+unsafe fn pext_nibbles_bmi2(nib: u64, bits: u8, drop_mask: u64) -> u64 {
+    let base = match bits {
+        2 => 0x3333_3333_3333_3333u64,
+        3 => 0x7777_7777_7777_7777u64,
+        _ => 0xffff_ffff_ffff_ffffu64,
+    };
+    let keep = base ^ (drop_mask << (bits - 1));
+    std::arch::x86_64::_pext_u64(nib, keep)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bc7_ix_to_nibbles_avx2(ix: &[u8; 16], bits: u8) -> u64 {
     use std::arch::x86_64::{
         _mm_and_si128, _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_or_si128,
-        _mm_packus_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_srl_epi16, _pext_u64,
+        _mm_packus_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_srl_epi16,
     };
     // SAFETY: `ix` is a valid 16-byte array.
     let v = unsafe { _mm_loadu_si128(ix.as_ptr().cast()) };
@@ -1669,17 +1796,10 @@ unsafe fn pack_bc7_ix_bmi2(ix: &[u8; 16], bits: u8, drop_mask: u64) -> u64 {
     let sh_o = _mm_cvtsi32_si128(i32::from(12 - bits));
     let even = _mm_and_si128(_mm_srl_epi16(v, sh_e), _mm_set1_epi16(0x000f));
     let odd = _mm_and_si128(_mm_srl_epi16(v, sh_o), _mm_set1_epi16(0x00f0));
-    let nib = _mm_cvtsi128_si64(_mm_packus_epi16(
+    _mm_cvtsi128_si64(_mm_packus_epi16(
         _mm_or_si128(even, odd),
         _mm_setzero_si128(),
-    )) as u64;
-    let base = match bits {
-        2 => 0x3333_3333_3333_3333u64,
-        3 => 0x7777_7777_7777_7777u64,
-        _ => 0xffff_ffff_ffff_ffffu64,
-    };
-    let keep = base ^ (drop_mask << (bits - 1));
-    _pext_u64(nib, keep)
+    )) as u64
 }
 
 #[inline(always)]
@@ -1732,160 +1852,230 @@ fn bc7_pack_header_and_eps(h: &Bc7Hist, info: Bc7ModeInfo) -> Bits {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bc7_reconstruct_block_avx2(
+    t: &Tables,
+    s: &[u8],
+    history: &mut [Bc7Hist; HISTORY],
+    i: usize,
+) -> Result<(Bits, usize, usize, u64, [u8; 2]), Error> {
+    use std::arch::x86_64::{
+        _mm_add_epi8, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_storeu_si128,
+    };
+
+    let (ep_ref, ix_ref) = references(s, true);
+    let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
+    if ctrl == 0 {
+        return Err(Error("unused BC7 control code"));
+    }
+    let mode = usize::from(ctrl & 7);
+    let subsets = usize::from((ctrl & 0xff) >> 6);
+    let info = BC7_INFO[usize::from(ctrl & 31)];
+    let three = subsets == 3;
+    let or0 = |v: u8| if three { 0 } else { v };
+    let if3 = |v: u8| if three { v } else { 0 };
+    let stored = [
+        [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
+        [
+            s[12],
+            s[13],
+            s[14],
+            s[15],
+            s[16],
+            s[17],
+            or0(s[18]),
+            or0(s[19]),
+        ],
+        [
+            s[20],
+            s[21],
+            if3(s[10]),
+            if3(s[11]),
+            if3(s[18]),
+            if3(s[19]),
+            0,
+            0,
+        ],
+    ];
+    let mut h = Bc7Hist {
+        ctrl,
+        bits: BC7_INDEX[mode],
+        ..Default::default()
+    };
+    let (r_subsets, r_rows) = if ep_ref == 0 {
+        (0usize, [[0u8; 8]; 3])
+    } else {
+        let r = &history[i.wrapping_sub(ep_ref) & 255];
+        (usize::from((r.ctrl & 0xff) >> 6), r.rows)
+    };
+    let common = subsets.min(r_subsets);
+    let p = info.prec;
+    let columns = if p[3] > 0 { 8 } else { 6 };
+    for row in 0..subsets {
+        let base = u64::from_le_bytes(r_rows[if row < common { row } else { 0 }]) & info.col_mask;
+        let st = &stored[row];
+        let res = [
+            ZZ_SHIFT[usize::from(p[0])][usize::from(st[0])],
+            ZZ_SHIFT[usize::from(p[0])][usize::from(st[1])],
+            ZZ_SHIFT[usize::from(p[1])][usize::from(st[2])],
+            ZZ_SHIFT[usize::from(p[1])][usize::from(st[3])],
+            ZZ_SHIFT[usize::from(p[2])][usize::from(st[4])],
+            ZZ_SHIFT[usize::from(p[2])][usize::from(st[5])],
+            if columns > 6 {
+                ZZ_SHIFT[usize::from(p[3])][usize::from(st[6])]
+            } else {
+                0
+            },
+            if columns > 6 {
+                ZZ_SHIFT[usize::from(p[3])][usize::from(st[7])]
+            } else {
+                0
+            },
+        ];
+        let base_bytes = base.to_le_bytes();
+        for c in 0..columns {
+            h.rows[row][c] = base_bytes[c].wrapping_add(res[c]);
+        }
+    }
+
+    let (rx_bits, rx_ix) = if ix_ref == 0 {
+        ([0u8; 2], &[[0u8; 16]; 2])
+    } else {
+        let rx = &history[i.wrapping_sub(ix_ref) & 255];
+        (rx.bits, &rx.ix)
+    };
+    let bits = h.bits;
+    let s0_bytes = [s[22], s[23], s[24], s[25], s[26], s[27], s[28], s[29]];
+    let cur0 = load_nibbles_16(&s0_bytes, bits[0]);
+    // SAFETY: `cur0`, `rx_ix[0]`, and `h.ix[0]` are 16-byte arrays.
+    unsafe {
+        let cur_v = _mm_loadu_si128(cur0.as_ptr().cast());
+        let sum_v = if rx_bits[0] != 0 {
+            _mm_add_epi8(cur_v, _mm_loadu_si128(rx_ix[0].as_ptr().cast()))
+        } else {
+            cur_v
+        };
+        let mask_v = _mm_set1_epi8((0xffu8 << (8 - bits[0])) as i8);
+        _mm_storeu_si128(h.ix[0].as_mut_ptr().cast(), _mm_and_si128(sum_v, mask_v));
+    }
+    if bits[1] != 0 {
+        let s1_bytes = [s[12], s[13], s[14], s[15], s[16], s[17], s[20], s[21]];
+        let cur1 = load_nibbles_16(&s1_bytes, bits[1]);
+        // SAFETY: `cur1`, `rx_ix[1]`, and `h.ix[1]` are 16-byte arrays.
+        unsafe {
+            let cur_v = _mm_loadu_si128(cur1.as_ptr().cast());
+            let sum_v = if rx_bits[1] != 0 {
+                _mm_add_epi8(cur_v, _mm_loadu_si128(rx_ix[1].as_ptr().cast()))
+            } else {
+                cur_v
+            };
+            let mask_v = _mm_set1_epi8((0xffu8 << (8 - bits[1])) as i8);
+            _mm_storeu_si128(h.ix[1].as_mut_ptr().cast(), _mm_and_si128(sum_v, mask_v));
+        }
+    }
+    let w = bc7_pack_header_and_eps(&h, info);
+    let part = usize::from((ctrl >> 8) & 63);
+    let drop0 = BC7_DROP_MASK[subsets - 1][part];
+    history[i & 255] = h;
+    Ok((w, mode, subsets, drop0, bits))
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "bmi2")]
-unsafe fn decode_bc7_chunk_avx2(
+unsafe fn decode_bc7_chunk_avx2_bmi2(
     t: &Tables,
     records: &[u8],
     out: &mut [u8],
     history: &mut [Bc7Hist; HISTORY],
     base_i: usize,
 ) -> Result<(), Error> {
-    use std::arch::x86_64::{
-        _mm_add_epi8, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_storeu_si128,
-    };
-
     for (k, (s, block)) in records
         .chunks_exact(32)
         .zip(out.chunks_exact_mut(16))
         .enumerate()
     {
         let i = base_i + k;
-        let (ep_ref, ix_ref) = references(s, true);
-        let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
-        if ctrl == 0 {
-            return Err(Error("unused BC7 control code"));
-        }
-        let mode = usize::from(ctrl & 7);
-        let subsets = usize::from((ctrl & 0xff) >> 6);
-        let info = BC7_INFO[usize::from(ctrl & 31)];
-        let three = subsets == 3;
-        let or0 = |v: u8| if three { 0 } else { v };
-        let if3 = |v: u8| if three { v } else { 0 };
-        let stored = [
-            [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
-            [
-                s[12],
-                s[13],
-                s[14],
-                s[15],
-                s[16],
-                s[17],
-                or0(s[18]),
-                or0(s[19]),
-            ],
-            [
-                s[20],
-                s[21],
-                if3(s[10]),
-                if3(s[11]),
-                if3(s[18]),
-                if3(s[19]),
-                0,
-                0,
-            ],
-        ];
-        let mut h = Bc7Hist {
-            ctrl,
-            bits: BC7_INDEX[mode],
-            ..Default::default()
-        };
-        let (r_subsets, r_rows) = if ep_ref == 0 {
-            (0usize, [[0u8; 8]; 3])
-        } else {
-            let r = &history[i.wrapping_sub(ep_ref) & 255];
-            (usize::from((r.ctrl & 0xff) >> 6), r.rows)
-        };
-        let common = subsets.min(r_subsets);
-        let p = info.prec;
-        let columns = if p[3] > 0 { 8 } else { 6 };
-        for row in 0..subsets {
-            let base =
-                u64::from_le_bytes(r_rows[if row < common { row } else { 0 }]) & info.col_mask;
-            let st = &stored[row];
-            let res = [
-                ZZ_SHIFT[usize::from(p[0])][usize::from(st[0])],
-                ZZ_SHIFT[usize::from(p[0])][usize::from(st[1])],
-                ZZ_SHIFT[usize::from(p[1])][usize::from(st[2])],
-                ZZ_SHIFT[usize::from(p[1])][usize::from(st[3])],
-                ZZ_SHIFT[usize::from(p[2])][usize::from(st[4])],
-                ZZ_SHIFT[usize::from(p[2])][usize::from(st[5])],
-                if columns > 6 {
-                    ZZ_SHIFT[usize::from(p[3])][usize::from(st[6])]
-                } else {
-                    0
-                },
-                if columns > 6 {
-                    ZZ_SHIFT[usize::from(p[3])][usize::from(st[7])]
-                } else {
-                    0
-                },
-            ];
-            let base_bytes = base.to_le_bytes();
-            for c in 0..columns {
-                h.rows[row][c] = base_bytes[c].wrapping_add(res[c]);
-            }
-        }
-
-        let (rx_bits, rx_ix) = if ix_ref == 0 {
-            ([0u8; 2], &[[0u8; 16]; 2])
-        } else {
-            let rx = &history[i.wrapping_sub(ix_ref) & 255];
-            (rx.bits, &rx.ix)
-        };
-        let bits = h.bits;
-        let s0_bytes = [s[22], s[23], s[24], s[25], s[26], s[27], s[28], s[29]];
-        let cur0 = load_nibbles_16(&s0_bytes, bits[0]);
-        // SAFETY: `cur0`, `rx_ix[0]`, and `h.ix[0]` are 16-byte arrays.
-        unsafe {
-            let cur_v = _mm_loadu_si128(cur0.as_ptr().cast());
-            let sum_v = if rx_bits[0] != 0 {
-                _mm_add_epi8(cur_v, _mm_loadu_si128(rx_ix[0].as_ptr().cast()))
-            } else {
-                cur_v
-            };
-            let mask_v = _mm_set1_epi8((0xffu8 << (8 - bits[0])) as i8);
-            _mm_storeu_si128(h.ix[0].as_mut_ptr().cast(), _mm_and_si128(sum_v, mask_v));
-        }
-        if bits[1] != 0 {
-            let s1_bytes = [s[12], s[13], s[14], s[15], s[16], s[17], s[20], s[21]];
-            let cur1 = load_nibbles_16(&s1_bytes, bits[1]);
-            // SAFETY: `cur1`, `rx_ix[1]`, and `h.ix[1]` are 16-byte arrays.
-            unsafe {
-                let cur_v = _mm_loadu_si128(cur1.as_ptr().cast());
-                let sum_v = if rx_bits[1] != 0 {
-                    _mm_add_epi8(cur_v, _mm_loadu_si128(rx_ix[1].as_ptr().cast()))
-                } else {
-                    cur_v
-                };
-                let mask_v = _mm_set1_epi8((0xffu8 << (8 - bits[1])) as i8);
-                _mm_storeu_si128(h.ix[1].as_mut_ptr().cast(), _mm_and_si128(sum_v, mask_v));
-            }
-        }
-        history[i & 255] = h;
-
-        let mut w = bc7_pack_header_and_eps(&h, info);
-        let part = usize::from((ctrl >> 8) & 63);
-        let drop0 = BC7_DROP_MASK[subsets - 1][part];
+        // SAFETY: AVX2+BMI2 verified by caller.
+        let (mut w, mode, subsets, drop0, bits) =
+            unsafe { bc7_reconstruct_block_avx2(t, s, history, i)? };
+        let ix = &history[i & 255].ix;
         match mode {
             4 => {
                 // SAFETY: AVX2+BMI2 verified by caller.
-                let p1 = unsafe { pack_bc7_ix_bmi2(&h.ix[1], bits[1], 1) };
+                let p1 = unsafe {
+                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[1], bits[1]), bits[1], 1)
+                };
                 w.put_masked(p1, 31);
-                let p0 = unsafe { pack_bc7_ix_bmi2(&h.ix[0], bits[0], drop0) };
+                let p0 = unsafe {
+                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[0], bits[0]), bits[0], drop0)
+                };
                 w.put_masked(p0, 47);
             }
             5 => {
                 // SAFETY: AVX2+BMI2 verified by caller.
-                let p0 = unsafe { pack_bc7_ix_bmi2(&h.ix[0], bits[0], drop0) };
+                let p0 = unsafe {
+                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[0], bits[0]), bits[0], drop0)
+                };
                 w.put_masked(p0, 31);
-                let p1 = unsafe { pack_bc7_ix_bmi2(&h.ix[1], bits[1], 1) };
+                let p1 = unsafe {
+                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[1], bits[1]), bits[1], 1)
+                };
                 w.put_masked(p1, 31);
             }
             _ => {
                 // SAFETY: AVX2+BMI2 verified by caller.
-                let p0 = unsafe { pack_bc7_ix_bmi2(&h.ix[0], bits[0], drop0) };
+                let p0 = unsafe {
+                    pext_nibbles_bmi2(bc7_ix_to_nibbles_avx2(&ix[0], bits[0]), bits[0], drop0)
+                };
                 let n0 = 16 * u32::from(bits[0]) - subsets as u32;
                 w.put_masked(p0, n0);
+            }
+        }
+        block.copy_from_slice(&w.v.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc7_chunk_avx2_swar(
+    t: &Tables,
+    records: &[u8],
+    out: &mut [u8],
+    history: &mut [Bc7Hist; HISTORY],
+    base_i: usize,
+) -> Result<(), Error> {
+    for (k, (s, block)) in records
+        .chunks_exact(32)
+        .zip(out.chunks_exact_mut(16))
+        .enumerate()
+    {
+        let i = base_i + k;
+        // SAFETY: AVX2 verified by caller.
+        let (mut w, mode, subsets, drop0, bits) =
+            unsafe { bc7_reconstruct_block_avx2(t, s, history, i)? };
+        let ix = &history[i & 255].ix;
+        match mode {
+            4 => {
+                // SAFETY: AVX2 verified by caller.
+                let nib1 = unsafe { bc7_ix_to_nibbles_avx2(&ix[1], bits[1]) };
+                w.put_masked(pext_nibbles_swar(nib1, bits[1], 1), 31);
+                let nib0 = unsafe { bc7_ix_to_nibbles_avx2(&ix[0], bits[0]) };
+                w.put_masked(pext_nibbles_swar(nib0, bits[0], drop0), 47);
+            }
+            5 => {
+                // SAFETY: AVX2 verified by caller.
+                let nib0 = unsafe { bc7_ix_to_nibbles_avx2(&ix[0], bits[0]) };
+                w.put_masked(pext_nibbles_swar(nib0, bits[0], drop0), 31);
+                let nib1 = unsafe { bc7_ix_to_nibbles_avx2(&ix[1], bits[1]) };
+                w.put_masked(pext_nibbles_swar(nib1, bits[1], 1), 31);
+            }
+            _ => {
+                // SAFETY: AVX2 verified by caller.
+                let nib0 = unsafe { bc7_ix_to_nibbles_avx2(&ix[0], bits[0]) };
+                let n0 = 16 * u32::from(bits[0]) - subsets as u32;
+                w.put_masked(pext_nibbles_swar(nib0, bits[0], drop0), n0);
             }
         }
         block.copy_from_slice(&w.v.to_le_bytes());
@@ -2024,9 +2214,13 @@ fn decode_bc7_chunk(
     base_i: usize,
 ) -> Result<(), Error> {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi2") {
-        // SAFETY: runtime AVX2 + BMI2 check succeeded above.
-        return unsafe { decode_bc7_chunk_avx2(t, records, out, history, base_i) };
+    if std::arch::is_x86_feature_detected!("avx2") {
+        if has_fast_bmi2() {
+            // SAFETY: runtime AVX2 and fast-BMI2 checks succeeded above.
+            return unsafe { decode_bc7_chunk_avx2_bmi2(t, records, out, history, base_i) };
+        }
+        // SAFETY: runtime AVX2 check succeeded above.
+        return unsafe { decode_bc7_chunk_avx2_swar(t, records, out, history, base_i) };
     }
     decode_bc7_chunk_scalar(t, records, out, history, base_i)
 }
@@ -2185,12 +2379,13 @@ fn wide_u16(a: u8, b: u8) -> u16 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi2")]
-unsafe fn pack_bc6_ix_bmi2(ix: &[u8; 16], bits: u8, drop_mask: u64) -> u64 {
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bc6_ix_to_nibbles_avx2(ix: &[u8; 16], bits: u8) -> u64 {
     use std::arch::x86_64::{
         _mm_and_si128, _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_or_si128,
         _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16, _mm_setzero_si128, _mm_srl_epi16,
-        _mm_xor_si128, _pext_u64,
+        _mm_xor_si128,
     };
     // SAFETY: `ix` is a valid 16-byte array.
     let v = _mm_xor_si128(
@@ -2201,144 +2396,176 @@ unsafe fn pack_bc6_ix_bmi2(ix: &[u8; 16], bits: u8, drop_mask: u64) -> u64 {
     let sh_o = _mm_cvtsi32_si128(i32::from(12 - bits));
     let even = _mm_and_si128(_mm_srl_epi16(v, sh_e), _mm_set1_epi16(0x000f));
     let odd = _mm_and_si128(_mm_srl_epi16(v, sh_o), _mm_set1_epi16(0x00f0));
-    let nib = _mm_cvtsi128_si64(_mm_packus_epi16(
+    _mm_cvtsi128_si64(_mm_packus_epi16(
         _mm_or_si128(even, odd),
         _mm_setzero_si128(),
-    )) as u64;
-    let base = if bits == 3 {
-        0x7777_7777_7777_7777u64
-    } else {
-        0xffff_ffff_ffff_ffffu64
-    };
-    let keep = base ^ (drop_mask << (bits - 1));
-    _pext_u64(nib, keep)
+    )) as u64
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi2")]
-unsafe fn decode_bc6_chunk_avx2(
-    records: &[u8],
-    out: &mut [u8],
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bc6_reconstruct_block_avx2(
+    s: &[u8],
     history: &mut [Bc6Hist; HISTORY],
-    base_i: usize,
-) -> Result<(), Error> {
+    i: usize,
+) -> Result<(Bits, bool, u8, u64), Error> {
     use std::arch::x86_64::{
         _mm_add_epi8, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_storeu_si128,
     };
 
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
     let zero_e = [[0u16; 3]; 4];
+    let (ep_ref, ix_ref) = references(s, true);
+    let mode = s[30].wrapping_add(1);
+    if !(1..=14).contains(&mode) {
+        return Err(Error("BC6H mode out of range"));
+    }
+    let two = mode < 11;
+    let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
+    let e0 = [
+        wide_u16(s[4], s[5]),
+        wide_u16(s[6], s[7]),
+        wide_u16(s[8], s[9]),
+    ]
+    .map(z);
+    let e1 = [
+        wide_u16(s[10], s[11]),
+        wide_u16(s[12], s[13]),
+        wide_u16(s[14], s[15]),
+    ]
+    .map(z);
+    let (e2, e3) = if two {
+        (
+            [s[16], s[18], s[20]].map(|v| z(v.into())),
+            [s[17], s[19], s[21]].map(|v| z(v.into())),
+        )
+    } else {
+        (e0, e1)
+    };
+    let r_e = if ep_ref == 0 {
+        &zero_e
+    } else {
+        &history[i.wrapping_sub(ep_ref) & 255].e
+    };
+    let mut h = Bc6Hist {
+        mode,
+        ..Default::default()
+    };
+    let mask = |sh: u32| 0xffffu16 << sh;
+    for c in 0..3 {
+        h.e[0][c] = r_e[0][c].wrapping_add(e0[c] << shift[0]) & mask(shift[0]);
+    }
+    for (ek, res) in [e1, e2, e3]
+        .iter()
+        .enumerate()
+        .take(if two { 3 } else { 1 })
+    {
+        for c in 0..3 {
+            h.e[ek + 1][c] =
+                r_e[ek + 1][c].wrapping_add(res[c] << shift[1 + c]) & mask(shift[1 + c]);
+        }
+    }
+    if !two {
+        for c in 0..3 {
+            h.e[2][c] = (h.e[0][c] >> shift[0]) << shift[1];
+        }
+        h.e[3] = h.e[1];
+    }
+    let bits = bc6_index_bits(mode);
+    let (rx_mode, rx_ix) = if ix_ref == 0 {
+        (11u8, &[0u8; 16])
+    } else {
+        let rx = &history[i.wrapping_sub(ix_ref) & 255];
+        (rx.mode, &rx.ix)
+    };
+    let rx_has = bc6_index_bits(rx_mode) != 0;
+    let s_bytes = [s[22], s[23], s[24], s[25], s[26], s[27], s[28], s[29]];
+    let cur = load_nibbles_16(&s_bytes, bits);
+    // SAFETY: `cur`, `rx_ix`, and `h.ix` are 16-byte arrays.
+    unsafe {
+        let cur_v = _mm_loadu_si128(cur.as_ptr().cast());
+        let sum_v = if rx_has {
+            _mm_add_epi8(cur_v, _mm_loadu_si128(rx_ix.as_ptr().cast()))
+        } else {
+            cur_v
+        };
+        let mask_v = _mm_set1_epi8((0xffu8 << (8 - bits)) as i8);
+        _mm_storeu_si128(h.ix.as_mut_ptr().cast(), _mm_and_si128(sum_v, mask_v));
+    }
+    let field = |ep_i: usize, c: usize| {
+        let sh = if ep_i == 0 { shift[0] } else { shift[1 + c] };
+        u64::from((h.e[ep_i][c] ^ 0x8000) >> sh)
+    };
+    let mut w = Bits::default();
+    let (code, n) = BC6_CODE[usize::from(mode)];
+    w.put_masked(code, n);
+    let part = s[31] & 31;
+    for run in BC6_LAYOUT[usize::from(mode)] {
+        if run.ch == 3 {
+            w.put_masked(part.into(), 5);
+        } else {
+            let len = u32::from(run.len);
+            let val = (field(run.ep.into(), run.ch.into()) >> run.first) & ((1u64 << len) - 1);
+            w.put_masked(val, len);
+        }
+    }
+    let drop_mask = if two {
+        BC7_DROP_MASK[1][usize::from(part)]
+    } else {
+        1
+    };
+    history[i & 255] = h;
+    Ok((w, two, bits, drop_mask))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "bmi2")]
+unsafe fn decode_bc6_chunk_avx2_bmi2(
+    records: &[u8],
+    out: &mut [u8],
+    history: &mut [Bc6Hist; HISTORY],
+    base_i: usize,
+) -> Result<(), Error> {
     for (k, (s, block)) in records
         .chunks_exact(32)
         .zip(out.chunks_exact_mut(16))
         .enumerate()
     {
         let i = base_i + k;
-        let (ep_ref, ix_ref) = references(s, true);
-        let mode = s[30].wrapping_add(1);
-        if !(1..=14).contains(&mode) {
-            return Err(Error("BC6H mode out of range"));
-        }
-        let two = mode < 11;
-        let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
-        let e0 = [
-            wide_u16(s[4], s[5]),
-            wide_u16(s[6], s[7]),
-            wide_u16(s[8], s[9]),
-        ]
-        .map(z);
-        let e1 = [
-            wide_u16(s[10], s[11]),
-            wide_u16(s[12], s[13]),
-            wide_u16(s[14], s[15]),
-        ]
-        .map(z);
-        let (e2, e3) = if two {
-            (
-                [s[16], s[18], s[20]].map(|v| z(v.into())),
-                [s[17], s[19], s[21]].map(|v| z(v.into())),
-            )
-        } else {
-            (e0, e1)
-        };
-        let r_e = if ep_ref == 0 {
-            &zero_e
-        } else {
-            &history[i.wrapping_sub(ep_ref) & 255].e
-        };
-        let mut h = Bc6Hist {
-            mode,
-            ..Default::default()
-        };
-        let mask = |sh: u32| 0xffffu16 << sh;
-        for c in 0..3 {
-            h.e[0][c] = r_e[0][c].wrapping_add(e0[c] << shift[0]) & mask(shift[0]);
-        }
-        for (ek, res) in [e1, e2, e3]
-            .iter()
-            .enumerate()
-            .take(if two { 3 } else { 1 })
-        {
-            for c in 0..3 {
-                h.e[ek + 1][c] =
-                    r_e[ek + 1][c].wrapping_add(res[c] << shift[1 + c]) & mask(shift[1 + c]);
-            }
-        }
-        if !two {
-            for c in 0..3 {
-                h.e[2][c] = (h.e[0][c] >> shift[0]) << shift[1];
-            }
-            h.e[3] = h.e[1];
-        }
-        let bits = bc6_index_bits(mode);
-        let (rx_mode, rx_ix) = if ix_ref == 0 {
-            (11u8, &[0u8; 16])
-        } else {
-            let rx = &history[i.wrapping_sub(ix_ref) & 255];
-            (rx.mode, &rx.ix)
-        };
-        let rx_has = bc6_index_bits(rx_mode) != 0;
-        let s_bytes = [s[22], s[23], s[24], s[25], s[26], s[27], s[28], s[29]];
-        let cur = load_nibbles_16(&s_bytes, bits);
-        // SAFETY: `cur`, `rx_ix`, and `h.ix` are 16-byte arrays.
-        unsafe {
-            let cur_v = _mm_loadu_si128(cur.as_ptr().cast());
-            let sum_v = if rx_has {
-                _mm_add_epi8(cur_v, _mm_loadu_si128(rx_ix.as_ptr().cast()))
-            } else {
-                cur_v
-            };
-            let mask_v = _mm_set1_epi8((0xffu8 << (8 - bits)) as i8);
-            _mm_storeu_si128(h.ix.as_mut_ptr().cast(), _mm_and_si128(sum_v, mask_v));
-        }
-        history[i & 255] = h;
-
-        let field = |ep_i: usize, c: usize| {
-            let sh = if ep_i == 0 { shift[0] } else { shift[1 + c] };
-            u64::from((h.e[ep_i][c] ^ 0x8000) >> sh)
-        };
-        let mut w = Bits::default();
-        let (code, n) = BC6_CODE[usize::from(mode)];
-        w.put_masked(code, n);
-        let part = s[31] & 31;
-        for run in BC6_LAYOUT[usize::from(mode)] {
-            if run.ch == 3 {
-                w.put_masked(part.into(), 5);
-            } else {
-                let len = u32::from(run.len);
-                let val = (field(run.ep.into(), run.ch.into()) >> run.first) & ((1u64 << len) - 1);
-                w.put_masked(val, len);
-            }
-        }
-        let drop_mask = if two {
-            BC7_DROP_MASK[1][usize::from(part)]
-        } else {
-            1
-        };
         // SAFETY: AVX2+BMI2 verified by caller.
-        let packed_ix = unsafe { pack_bc6_ix_bmi2(&h.ix, bits, drop_mask) };
-        let n_ix = if two { 46 } else { 63 };
-        w.put_masked(packed_ix, n_ix);
+        let (mut w, two, bits, drop_mask) = unsafe { bc6_reconstruct_block_avx2(s, history, i)? };
+        let ix = &history[i & 255].ix;
+        // SAFETY: AVX2+BMI2 verified by caller.
+        let packed_ix =
+            unsafe { pext_nibbles_bmi2(bc6_ix_to_nibbles_avx2(ix, bits), bits, drop_mask) };
+        w.put_masked(packed_ix, if two { 46 } else { 63 });
+        block.copy_from_slice(&w.v.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bc6_chunk_avx2_swar(
+    records: &[u8],
+    out: &mut [u8],
+    history: &mut [Bc6Hist; HISTORY],
+    base_i: usize,
+) -> Result<(), Error> {
+    for (k, (s, block)) in records
+        .chunks_exact(32)
+        .zip(out.chunks_exact_mut(16))
+        .enumerate()
+    {
+        let i = base_i + k;
+        // SAFETY: AVX2 verified by caller.
+        let (mut w, two, bits, drop_mask) = unsafe { bc6_reconstruct_block_avx2(s, history, i)? };
+        let ix = &history[i & 255].ix;
+        // SAFETY: AVX2 verified by caller.
+        let nib = unsafe { bc6_ix_to_nibbles_avx2(ix, bits) };
+        let packed_ix = pext_nibbles_swar(nib, bits, drop_mask);
+        w.put_masked(packed_ix, if two { 46 } else { 63 });
         block.copy_from_slice(&w.v.to_le_bytes());
     }
     Ok(())
@@ -2468,9 +2695,13 @@ fn decode_bc6_chunk(
     base_i: usize,
 ) -> Result<(), Error> {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi2") {
-        // SAFETY: runtime AVX2 + BMI2 check succeeded above.
-        return unsafe { decode_bc6_chunk_avx2(records, out, history, base_i) };
+    if std::arch::is_x86_feature_detected!("avx2") {
+        if has_fast_bmi2() {
+            // SAFETY: runtime AVX2 and fast-BMI2 checks succeeded above.
+            return unsafe { decode_bc6_chunk_avx2_bmi2(records, out, history, base_i) };
+        }
+        // SAFETY: runtime AVX2 check succeeded above.
+        return unsafe { decode_bc6_chunk_avx2_swar(records, out, history, base_i) };
     }
     decode_bc6_chunk_scalar(records, out, history, base_i)
 }
