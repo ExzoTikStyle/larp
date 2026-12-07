@@ -9577,34 +9577,53 @@ impl<'a> Lower<'a> {
             .is_some_and(|p| p.root == RootType::ResourceHeap)
     }
 
-    /// Whether `src` (or any branch/phi leaf within `depth` steps) names a
-    /// `ResourceHeap` descriptor whose enclosing joins already have lowered
-    /// predecessors ready for edge evaluation.
+    /// Whether every reachable branch or phi leaf of `src` within `depth` steps
+    /// names a `ResourceHeap` descriptor whose enclosing joins already have
+    /// lowered predecessors ready for edge evaluation.
     fn has_slot_word(&self, src: &Source, depth: u32) -> bool {
         match src {
             Source::Loaded { load, .. } | Source::Fetched { load, .. } => self.is_heap_load(*load),
             Source::Select { args, .. } | Source::Lanes { args, .. }
                 if depth > 0 && args.len() == 2 =>
             {
-                self.has_slot_word(&args[0], depth - 1) || self.has_slot_word(&args[1], depth - 1)
+                self.has_slot_word(&args[0], depth - 1) && self.has_slot_word(&args[1], depth - 1)
             }
             Source::LanePhi { block, args } if depth > 0 => {
-                self.block[*block].is_some()
-                    && self.x.p.blocks[*block]
-                        .preds
-                        .iter()
-                        .all(|&q| self.block[q].is_none() || self.tail[q].is_some())
-                    && args
-                        .iter()
-                        .any(|opt| opt.as_ref().is_some_and(|a| self.has_slot_word(a, depth - 1)))
+                if self.block[*block].is_none() {
+                    return false;
+                }
+                let mut any_some = false;
+                for (&q, opt) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    if self.tail[q].is_none() {
+                        return false;
+                    }
+                    if let Some(a) = opt {
+                        if !self.has_slot_word(a, depth - 1) {
+                            return false;
+                        }
+                        any_some = true;
+                    }
+                }
+                any_some
             }
             Source::Phi { block, args } if depth > 0 => {
-                self.block[*block].is_some()
-                    && self.x.p.blocks[*block]
-                        .preds
-                        .iter()
-                        .all(|&q| self.block[q].is_none() || self.tail[q].is_some())
-                    && args.iter().any(|a| self.has_slot_word(a, depth - 1))
+                if self.block[*block].is_none() {
+                    return false;
+                }
+                let mut any_pred = false;
+                for (&q, a) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    if self.tail[q].is_none() || !self.has_slot_word(a, depth - 1) {
+                        return false;
+                    }
+                    any_pred = true;
+                }
+                any_pred
             }
             _ => false,
         }
@@ -9635,9 +9654,10 @@ impl<'a> Lower<'a> {
         self.as_int(f)
     }
 
-    /// The host's dword for the buffer view `src` names, if the program
-    /// picks it from the view heap: its stride and kind
-    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
+    /// The host's dword for the buffer view `src` names, when every reachable
+    /// branch of `src` picks its descriptor from the view heap (`ResourceHeap`):
+    /// its stride and kind ([`super::shader::SLOT_STRIDES`]), in the current
+    /// block.
     fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
         self.slot_word_inner(src, 8)
     }
@@ -9690,9 +9710,12 @@ impl<'a> Lower<'a> {
                         _ => return Err("SCC without a value"),
                     }
                 };
-                let zero = self.s.m.i32(0);
-                let set = self.slot_word_inner(&args[0], depth - 1)?.unwrap_or(zero);
-                let clear = self.slot_word_inner(&args[1], depth - 1)?.unwrap_or(zero);
+                let (Some(set), Some(clear)) = (
+                    self.slot_word_inner(&args[0], depth - 1)?,
+                    self.slot_word_inner(&args[1], depth - 1)?,
+                ) else {
+                    return Ok(None);
+                };
                 Ok(Some(self.s.m.select(self.cur, cond, set, clear)))
             }
             Source::LanePhi { block, args } if depth > 0 => {
@@ -9712,7 +9735,10 @@ impl<'a> Lower<'a> {
                             let here = std::mem::replace(&mut self.cur, at);
                             let res = self.slot_word_inner(arg, depth - 1);
                             self.cur = here;
-                            res?.unwrap_or_else(|| self.s.m.i32(0))
+                            let Some(word) = res? else {
+                                return Ok(None);
+                            };
+                            word
                         }
                         None => self.s.m.i32(0),
                     };
@@ -9737,7 +9763,9 @@ impl<'a> Lower<'a> {
                     let here = std::mem::replace(&mut self.cur, at);
                     let res = self.slot_word_inner(arg, depth - 1);
                     self.cur = here;
-                    let word = res?.unwrap_or_else(|| self.s.m.i32(0));
+                    let Some(word) = res? else {
+                        return Ok(None);
+                    };
                     incoming.push((word, at));
                 }
                 let phi = self.s.m.phi(join, self.s.t.i32);
