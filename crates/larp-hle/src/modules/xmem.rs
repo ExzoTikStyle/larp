@@ -375,8 +375,7 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
-static RUNTIME_HOOKS_SET: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static RUNTIME_HOOKS_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RUNTIME_HOOKS: Mutex<[usize; 2]> = Mutex::new([0; 2]);
 
 /// Registers runtime hooks for [`XMemAlloc`] and [`XMemFree`]
@@ -450,6 +449,9 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    if size == 0 {
+        return std::ptr::null_mut();
+    }
     if attributes & ALLOC_32BIT != 0 {
         let align_bits = (attributes >> ALIGNMENT_SHIFT) & 0x1f;
         let page_size = (attributes >> PAGESIZE_SHIFT) & 0x3;
@@ -459,7 +461,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         }
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
-            size.max(1),
+            size,
             MEM_RESERVE | MEM_COMMIT,
             flags,
             PAGE_READWRITE,
@@ -1515,9 +1517,24 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     }
 }
 
-/// The oldest layout we know; newer GDK titles pass `XMEM_WORKING_SET_*`
-/// flags with bit 29 set (`0x2000_0000`, e.g. `XMEM_WORKING_SET_TITLE =
-/// 0x2000_0001`) using the 120-byte [`WorkingSetGdk`] layout.
+/// ERA / v0 working-set layout (`which & 0xF000_0000 == 0x0000_0000`, 72 bytes).
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct WorkingSetV0 {
+    pub title_limit: usize,
+    pub title_used: usize,
+    pub tools_limit: usize,
+    pub tools_used: usize,
+    pub stack_used: u32,
+    pub kernel_pool_used: u32,
+    pub gpu_optimal_limit: usize,
+    pub gpu_optimal_used: usize,
+    pub tools_gpu_optimal_limit: usize,
+    pub tools_gpu_optimal_used: usize,
+}
+
+/// Intermediate v1 working-set layout (`which & 0xF000_0000 == 0x1000_0000`,
+/// 80 bytes).
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct WorkingSet {
@@ -1536,7 +1553,7 @@ pub struct WorkingSet {
 }
 
 /// Full GDK `XMEM_WORKING_SET_STATISTICS` (`xmem.h`, 120 bytes) written when
-/// `WorkingSetFlags` includes the GDK `0x2000_0000` flag prefix.
+/// `which & 0xF000_0000 == 0x2000_0000`.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct WorkingSetGdk {
@@ -1560,7 +1577,10 @@ pub struct WorkingSetGdk {
     pub reserved1: [usize; 2],
 }
 
-const WORKING_SET_GDK_FLAG: u32 = 0x2000_0000;
+const WORKING_SET_VERSION_MASK: u32 = 0xF000_0000;
+const WORKING_SET_V0: u32 = 0x0000_0000;
+const WORKING_SET_V1: u32 = 0x1000_0000;
+const WORKING_SET_V2: u32 = 0x2000_0000;
 
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
@@ -1569,6 +1589,10 @@ const WORKING_SET_GDK_FLAG: u32 = 0x2000_0000;
 // allocations per class if a title budgets from that field.
 pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
+        return 0;
+    }
+    let version = which & WORKING_SET_VERSION_MASK;
+    if !matches!(version, WORKING_SET_V0 | WORKING_SET_V1 | WORKING_SET_V2) {
         return 0;
     }
     let mut counters = PROCESS_MEMORY_COUNTERS {
@@ -1599,25 +1623,39 @@ pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut Working
             "title memory: the title asked how much it uses"
         );
     }
-    if which & WORKING_SET_GDK_FLAG != 0 {
-        let stats = WorkingSetGdk {
-            title_limit,
-            title_used,
-            gpu_optimal_limit: gpu_optimal,
-            game_used_peak: counters.PeakPagefileUsage,
-            ..Default::default()
-        };
-        // SAFETY: caller passed GDK `XMEM_WORKING_SET_*` flags with room for `WorkingSetGdk`.
-        unsafe { out.cast::<WorkingSetGdk>().write(stats) };
-    } else {
-        let stats = WorkingSet {
-            title_limit,
-            title_used,
-            gpu_optimal_limit: gpu_optimal,
-            ..Default::default()
-        };
-        // SAFETY: checked non-null; legacy caller passes room for `WorkingSet`.
-        unsafe { out.write(stats) };
+    match version {
+        WORKING_SET_V2 => {
+            let stats = WorkingSetGdk {
+                title_limit,
+                title_used,
+                gpu_optimal_limit: gpu_optimal,
+                game_used_peak: counters.PeakPagefileUsage,
+                ..Default::default()
+            };
+            // SAFETY: caller passed v2 `0x2000_0000` flags with room for 120-byte `WorkingSetGdk`.
+            unsafe { out.cast::<WorkingSetGdk>().write(stats) };
+        }
+        WORKING_SET_V1 => {
+            let stats = WorkingSet {
+                title_limit,
+                title_used,
+                gpu_optimal_limit: gpu_optimal,
+                ..Default::default()
+            };
+            // SAFETY: caller passed v1 `0x1000_0000` flags with room for 80-byte `WorkingSet`.
+            unsafe { out.write(stats) };
+        }
+        WORKING_SET_V0 => {
+            let stats = WorkingSetV0 {
+                title_limit,
+                title_used,
+                gpu_optimal_limit: gpu_optimal,
+                ..Default::default()
+            };
+            // SAFETY: caller passed ERA/v0 `0x0000_0000` flags with room for 72-byte `WorkingSetV0`.
+            unsafe { out.cast::<WorkingSetV0>().write(stats) };
+        }
+        _ => return 0,
     }
     1
 }
@@ -1696,6 +1734,18 @@ mod tests {
             tag_code: 56,
             tag: 60,
         });
+        assert_layout!(WorkingSetV0, 72, {
+            title_limit: 0,
+            title_used: 8,
+            tools_limit: 16,
+            tools_used: 24,
+            stack_used: 32,
+            kernel_pool_used: 36,
+            gpu_optimal_limit: 40,
+            gpu_optimal_used: 48,
+            tools_gpu_optimal_limit: 56,
+            tools_gpu_optimal_used: 64,
+        });
         assert_layout!(WorkingSet, 80, {
             title_limit: 0,
             title_used: 8,
@@ -1754,16 +1804,34 @@ mod tests {
         let attrs_32_256k = make_xalloc_attributes(128, 1, 3, 0, 0x12, 1);
         let ptr_32 = XMemAllocDefault(4096, attrs_32_256k);
         assert!(!ptr_32.is_null());
-        assert!(ptr_32 as usize <= u32::MAX as usize, "expected <4GiB, got {ptr_32:p}");
-        assert_eq!((ptr_32 as usize) % (256 * 1024), 0, "expected 256K alignment");
+        assert!(
+            ptr_32 as usize <= u32::MAX as usize,
+            "expected <4GiB, got {ptr_32:p}"
+        );
+        assert_eq!(
+            (ptr_32 as usize) % (256 * 1024),
+            0,
+            "expected 256K alignment"
+        );
         XMemFreeDefault(ptr_32, attrs_32_256k);
 
         let attrs_32_2mb = make_xalloc_attributes(128, 1, 3, 2, 0, 1);
         let ptr_32_2m = XMemAllocDefault(4096, attrs_32_2mb);
         assert!(!ptr_32_2m.is_null());
         assert!(ptr_32_2m as usize <= u32::MAX as usize);
-        assert_eq!((ptr_32_2m as usize) % (2 * MIB), 0, "expected 2MB alignment");
+        assert_eq!(
+            (ptr_32_2m as usize) % (2 * MIB),
+            0,
+            "expected 2MB alignment"
+        );
         XMemFreeDefault(ptr_32_2m, attrs_32_2mb);
+
+        // GDK 261000 `xmem.dll` returns null when `Size == 0`.
+        let attrs_default = make_xalloc_attributes(129, 0x2a, 0, 0, 4, 0);
+        assert!(XMemAllocDefault(0, attrs_default).is_null());
+        assert!(XMemAllocDefault(0, attrs_32_256k).is_null());
+        XMemFreeDefault(std::ptr::null_mut(), attrs_default);
+        XMemFreeDefault(std::ptr::null_mut(), attrs_32_256k);
     }
 
     #[test]
@@ -1777,13 +1845,20 @@ mod tests {
             PAGE_READWRITE,
         );
         assert!(!ptr.is_null());
-        assert_eq!((ptr as usize) % (2 * MIB), 0, "XMEM_2MB_ALIGN must align to 2 MiB");
+        assert_eq!(
+            (ptr as usize) % (2 * MIB),
+            0,
+            "XMEM_2MB_ALIGN must align to 2 MiB"
+        );
         assert!(ptr as usize >= (1usize << 32));
         assert!((ptr as usize) < (1usize << 40));
 
         // XMemVirtualQuery returns 64-byte BasicInformation with GRAPHICS flag on committed memory.
         let mut info: BasicInformation = unsafe { std::mem::zeroed() };
-        assert_ne!(XMemVirtualQuery(unsafe { GetCurrentProcess() }, ptr, &mut info), 0);
+        assert_ne!(
+            XMemVirtualQuery(unsafe { GetCurrentProcess() }, ptr, &mut info),
+            0
+        );
         assert_eq!(info.flags, GRAPHICS);
         // SAFETY: allocated by XMemVirtualAlloc above.
         unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
@@ -1850,22 +1925,50 @@ mod tests {
     }
 
     #[test]
-    fn xmem_working_set_respects_legacy_and_gdk_buffer_sizes() {
-        // Legacy caller (no 0x2000_0000 bit): must not write past 80 bytes.
+    fn xmem_working_set_respects_v0_v1_v2_and_unknown_versions() {
+        assert_eq!(
+            XMemGetWorkingSetStatistics(0x2000_0001, std::ptr::null_mut()),
+            0
+        );
+
+        // ERA / v0 caller (`0x0000_0001`): writes 72 bytes (`0x48`), canary at `0x48` untouched.
         #[repr(C)]
-        struct GuardedLegacy {
+        struct GuardedV0 {
+            stats: WorkingSetV0,
+            canary: [u8; 48],
+        }
+        let mut v0 = GuardedV0 {
+            stats: WorkingSetV0 {
+                kernel_pool_used: 0xDEAD_BEEF,
+                ..Default::default()
+            },
+            canary: [0xA5; 48],
+        };
+        assert_ne!(
+            XMemGetWorkingSetStatistics(0x0000_0001, (&raw mut v0.stats).cast()),
+            0
+        );
+        assert!(v0.stats.title_limit > 0);
+        assert!(v0.stats.gpu_optimal_limit > 0);
+        assert_eq!(v0.stats.kernel_pool_used, 0);
+        assert_eq!(v0.canary, [0xA5; 48], "v0 must not write past offset 0x48");
+
+        // v1 caller (`0x1000_0001`): writes 80 bytes (`0x50`), canary at `0x50` untouched.
+        #[repr(C)]
+        struct GuardedV1 {
             stats: WorkingSet,
             canary: [u64; 5],
         }
-        let mut legacy = GuardedLegacy {
+        let mut v1 = GuardedV1 {
             stats: WorkingSet::default(),
             canary: [0xDEAD_BEEF_CAFE_BABE; 5],
         };
-        assert_ne!(XMemGetWorkingSetStatistics(0x1, &mut legacy.stats), 0);
-        assert!(legacy.stats.title_limit > 0);
-        assert_eq!(legacy.canary, [0xDEAD_BEEF_CAFE_BABE; 5]);
+        assert_ne!(XMemGetWorkingSetStatistics(0x1000_0001, &mut v1.stats), 0);
+        assert!(v1.stats.title_limit > 0);
+        assert!(v1.stats.gpu_optimal_limit > 0);
+        assert_eq!(v1.canary, [0xDEAD_BEEF_CAFE_BABE; 5]);
 
-        // GDK caller (0x2000_0001 = XMEM_WORKING_SET_TITLE): fills full 120-byte struct.
+        // GDK v2 caller (`0x2000_0001` = XMEM_WORKING_SET_TITLE): fills full 120-byte struct.
         let mut gdk = WorkingSetGdk {
             reserved1: [0x1234, 0x5678],
             ..Default::default()
@@ -1877,5 +1980,16 @@ mod tests {
         assert!(gdk.title_limit > 0);
         assert!(gdk.game_used_peak >= gdk.title_used);
         assert_eq!(gdk.reserved1, [0, 0]);
+
+        // Unknown version nibble (`0x3000_0000`, `0xF000_0001`): returns 0 without overwriting.
+        let mut untouched = [0xCCu8; 128];
+        for bad_which in [0x3000_0000u32, 0x3000_0001, 0x8000_0001, 0xF000_0001] {
+            assert_eq!(
+                XMemGetWorkingSetStatistics(bad_which, untouched.as_mut_ptr().cast()),
+                0,
+                "which={bad_which:#x}"
+            );
+            assert_eq!(untouched, [0xCCu8; 128]);
+        }
     }
 }

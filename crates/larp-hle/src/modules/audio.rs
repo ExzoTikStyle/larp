@@ -75,8 +75,8 @@ struct Heap {
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
     created: bool,
-    /// The cached and non-cached sizes `ApuCreateHeap` was given (0 for a
-    /// heap made by the first allocation).
+    /// The cached and non-cached sizes `ApuCreateHeap` was given (or the
+    /// 64 MiB / 1 MiB defaults for a heap made by the first allocation).
     sizes: [u32; 2],
 }
 
@@ -96,6 +96,7 @@ impl Heap {
     fn take(&mut self, size: u32, align: u32) -> Option<u32> {
         if self.free.is_empty() && !self.created {
             self.free.insert(APU_BASE, u32::MAX);
+            self.sizes = [64 << 20, 1 << 20];
         }
         self.created = true;
         let (start, end, apu) = self.free.iter().find_map(|(&start, &end)| {
@@ -421,8 +422,8 @@ pub struct ApuHeapState {
 
 /// `ApuHeapGetState(state out, APU_ALLOC_CACHED or _NONCACHED)`: what the
 /// title allocated from that heap; free is what is left of the size it
-/// created the heap with (nothing for a heap made by the first
-/// allocation), lost what blocks were rounded up by.
+/// created the heap with (or the 64 MiB / 1 MiB defaults if created by the
+/// first allocation), lost what blocks were rounded up by.
 // shortcut: blocks are separate host allocations, so the free space is one
 // block, as large as all of it.
 pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> HRESULT {
@@ -920,9 +921,12 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
-        let _ = slot
-            .state
-            .compare_exchange(SLOT_DRAINED, SLOT_ACTIVE, Ordering::AcqRel, Ordering::Relaxed);
+        let _ = slot.state.compare_exchange(
+            SLOT_DRAINED,
+            SLOT_ACTIVE,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         drop(taken);
         wake_decoder();
     }
@@ -974,17 +978,33 @@ impl Xma {
         });
         {
             let slot = &self.slots[index as usize];
-            let _ring = lock(&slot.ring);
-            for (w, &bits) in word_masks.iter().enumerate() {
+            let mut ring = lock(&slot.ring);
+            for (w, &bits) in word_masks[..9].iter().enumerate() {
                 if bits == u32::MAX {
                     context.set(w, src[w]);
                 } else if bits != 0 {
                     context.set(w, (context.get(w) & !bits) | (src[w] & bits));
                 }
             }
-            let _ = slot
-                .state
-                .compare_exchange(SLOT_DRAINED, SLOT_ACTIVE, Ordering::AcqRel, Ordering::Relaxed);
+            if word_masks[9] != 0 {
+                let size = context.field(0, 22, 5).max(1);
+                let prev_read = context.field(9, 0, 5) % size;
+                let read_offset = src[9] & 0x1f;
+                context.set(
+                    9,
+                    (context.get(9) & !word_masks[9]) | (src[9] & word_masks[9]),
+                );
+                if mask & 0x0000_2000 == 0 && read_offset % size != prev_read {
+                    context.set_field(1, 31, 1, 1);
+                    ring.blocks += ((read_offset % size + size - prev_read) % size) as usize;
+                }
+            }
+            let _ = slot.state.compare_exchange(
+                SLOT_DRAINED,
+                SLOT_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
         }
         wake_decoder();
     }
@@ -1025,9 +1045,12 @@ impl Xma {
                 }
             }
             context.set_field(0, 20 + buffer_index, 1, 1);
-            let _ = slot
-                .state
-                .compare_exchange(SLOT_DRAINED, SLOT_ACTIVE, Ordering::AcqRel, Ordering::Relaxed);
+            let _ = slot.state.compare_exchange(
+                SLOT_DRAINED,
+                SLOT_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
         }
         wake_decoder();
     }
@@ -1045,18 +1068,26 @@ impl Xma {
         if entry_count == 0 || entries_apu == 0 {
             return;
         }
-        let Some(entries) = heap_bytes(entries_apu, entry_count as usize * ENTRY_BYTES) else {
-            return;
-        };
-        let indices: Option<&[u8]> = if index_count > 0 {
-            let Some(bytes) = heap_bytes(indices_apu, index_count as usize * 2) else {
+        let (entries, indices, count): (&[u8], Option<&[u8]>, usize) = if index_count > 0 {
+            let count = index_count as usize;
+            let Some(idx_bytes) = heap_bytes(indices_apu, count * 2) else {
                 return;
             };
-            Some(bytes)
+            let max_idx = (0..count)
+                .map(|i| u16::from_le_bytes([idx_bytes[i * 2], idx_bytes[i * 2 + 1]]) as usize)
+                .max()
+                .unwrap_or(0);
+            let Some(entries) = heap_bytes(entries_apu, (max_idx + 1) * ENTRY_BYTES) else {
+                return;
+            };
+            (entries, Some(idx_bytes), count)
         } else {
-            None
+            let count = entry_count as usize;
+            let Some(entries) = heap_bytes(entries_apu, count * ENTRY_BYTES) else {
+                return;
+            };
+            (entries, None, count)
         };
-        let count = if index_count > 0 { index_count } else { entry_count } as usize;
         for i in 0..count {
             let entry_idx = match indices {
                 Some(idx_bytes) => {
@@ -1064,9 +1095,6 @@ impl Xma {
                 }
                 None => i,
             };
-            if entry_idx >= entry_count as usize {
-                continue;
-            }
             let e = &entries[entry_idx * ENTRY_BYTES..(entry_idx + 1) * ENTRY_BYTES];
             let index = u32::from_le_bytes(e[0..4].try_into().unwrap());
             let Some(context) = self.context(index) else {
@@ -1076,20 +1104,29 @@ impl Xma {
             let ptr1 = u32::from_le_bytes(e[8..12].try_into().unwrap());
             let size0 = u32::from(u16::from_le_bytes([e[12], e[13]]));
             let size1 = u32::from(u16::from_le_bytes([e[14], e[15]]));
-            let read_offset = u32::from(u16::from_le_bytes([e[16], e[17]]));
+            let read_offset = u32::from(u16::from_le_bytes([e[16], e[17]])) & 0x1f;
             let valid_or = u32::from(u16::from_le_bytes([e[18], e[19]])) & 0x3;
             let slot = &self.slots[index as usize];
-            let _ring = lock(&slot.ring);
+            let mut ring = lock(&slot.ring);
+            let size = context.field(0, 22, 5).max(1);
+            let prev_read = context.field(9, 0, 5) % size;
             context.set(5, ptr0);
             context.set(6, ptr1);
             context.set_field(0, 0, 12, size0);
             context.set_field(1, 0, 12, size1);
             context.set_field(9, 0, 5, read_offset);
+            if read_offset % size != prev_read {
+                context.set_field(1, 31, 1, 1);
+                ring.blocks += ((read_offset % size + size - prev_read) % size) as usize;
+            }
             let cur_valid = context.field(0, 20, 2);
             context.set_field(0, 20, 2, cur_valid | valid_or);
-            let _ = slot
-                .state
-                .compare_exchange(SLOT_DRAINED, SLOT_ACTIVE, Ordering::AcqRel, Ordering::Relaxed);
+            let _ = slot.state.compare_exchange(
+                SLOT_DRAINED,
+                SLOT_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
         }
         wake_decoder();
     }
@@ -1331,7 +1368,6 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         at = first;
     }
     let mut crossed_from_bits: Option<usize> = None;
-    let mut span_end_bits = data.len() * 8;
     let frame = match xma::read_frame_into(data, at, &mut voice.frame_buf) {
         Some(frame) => frame,
         None => {
@@ -1370,7 +1406,6 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 frame.start += base_bits;
                 frame.next = frame.next.map(|n| n + base_bits);
                 crossed_from_bits = Some(data.len() * 8);
-                span_end_bits = data.len() * 8 + other_data.len() * 8;
                 frame
             } else {
                 // This input is used up.
@@ -1379,7 +1414,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             }
         }
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
     voice.scratch.clear();
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
@@ -1398,7 +1435,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
     let ends_loop = loop_end != 0
-        && loop_end < span_end_bits
+        && loop_end < data.len() * 8
         && (frame.start == loop_end
             || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
     let looping = loops > 0 && ends_loop;
@@ -2795,7 +2832,10 @@ mod tests {
             apu: [0; 6],
         };
         assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
-        assert_eq!(AcpHalAllocateShapeContexts(&mut request), ACP_E_ALREADY_ALLOCATED);
+        assert_eq!(
+            AcpHalAllocateShapeContexts(&mut request),
+            ACP_E_ALREADY_ALLOCATED
+        );
         // Check exact GDK sizeof(SHAPE_*_CONTEXT) allocations inside the APU heap.
         for (i, expected) in [32usize, 160, 32, 16, 64, 32].iter().enumerate() {
             assert!(heap_bytes(request.apu[i], request.counts[i] as usize * expected).is_some());
@@ -2831,7 +2871,10 @@ mod tests {
         assert_eq!(ApuAlloc(&mut stage, &mut stage_apu, 64, 64, 1), S_OK);
         let src = Context(stage.cast());
         src.set(0, 7 | (3 << 12) | (0b10 << 20) | (8 << 22) | (2 << 27));
-        src.set(1, 5 | (2 << 12) | (3 << 17) | (4 << 20) | (1 << 24) | (2 << 27) | (1 << 29) | (1 << 31));
+        src.set(
+            1,
+            5 | (2 << 12) | (3 << 17) | (4 << 20) | (1 << 24) | (2 << 27) | (1 << 29) | (1 << 31),
+        );
         src.set(2, 0x1234);
         src.set(3, 0x2345);
         src.set(4, 0x3456 | (0x15 << 26) | (1 << 31));
@@ -2844,7 +2887,14 @@ mod tests {
         // 1) ACP_COMMAND_TYPE_UPDATE_XMA_CONTEXT (14) with full mask (0x01ff_ffff).
         let cmd14 = [0u32, 0x01ff_ffff, stage_apu];
         assert_eq!(
-            (m.submit)(acp, UPDATE_XMA_CONTEXT, 0, u32::MAX, cmd14.as_ptr().cast(), 0),
+            (m.submit)(
+                acp,
+                UPDATE_XMA_CONTEXT,
+                0,
+                u32::MAX,
+                cmd14.as_ptr().cast(),
+                0
+            ),
             S_OK
         );
         let w = observed_context(0);
@@ -2875,7 +2925,14 @@ mod tests {
         // 2) ACP_COMMAND_TYPE_UPDATE_XMA_READ_BUFFER (19): updates buffer 0 and sets valid bit 0.
         let cmd19 = [0u32, 0, 12, 1, 1, 0x5555_0800];
         assert_eq!(
-            (m.submit)(acp, UPDATE_XMA_READ_BUFFER, 0, u32::MAX, cmd19.as_ptr().cast(), 0),
+            (m.submit)(
+                acp,
+                UPDATE_XMA_READ_BUFFER,
+                0,
+                u32::MAX,
+                cmd19.as_ptr().cast(),
+                0
+            ),
             S_OK
         );
         let w = observed_context(0);
@@ -2886,7 +2943,10 @@ mod tests {
         // 3) ACP_COMMAND_TYPE_UPDATE_XMA_CONTEXTS (27) with indirect index.
         let (mut entries_ptr, mut entries_apu) = (std::ptr::null_mut(), 0);
         let (mut idx_ptr, mut idx_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut entries_ptr, &mut entries_apu, 40, 16, 1), S_OK);
+        assert_eq!(
+            ApuAlloc(&mut entries_ptr, &mut entries_apu, 40, 16, 1),
+            S_OK
+        );
         assert_eq!(ApuAlloc(&mut idx_ptr, &mut idx_apu, 4, 4, 1), S_OK);
         let mut entry = [0u8; 20];
         entry[0..4].copy_from_slice(&1u32.to_le_bytes()); // contextIndex = 1
@@ -2904,7 +2964,14 @@ mod tests {
         set_context_field(1, 0, 20, 2, 0b10); // OR'd with 0b01 -> 0b11
         let cmd27 = [2u32, entries_apu, 1, idx_apu];
         assert_eq!(
-            (m.submit)(acp, UPDATE_XMA_CONTEXTS, 0, u32::MAX, cmd27.as_ptr().cast(), 0),
+            (m.submit)(
+                acp,
+                UPDATE_XMA_CONTEXTS,
+                0,
+                u32::MAX,
+                cmd27.as_ptr().cast(),
+                0
+            ),
             S_OK
         );
         let w1 = observed_context(1);
@@ -2945,7 +3012,12 @@ mod tests {
         put_bits(&mut buf0, start_in_buf0, span_len as u32, 15);
         put_bits(&mut buf0, start_in_buf0 + 15, 1, 1); // bit 0 of 0b10 in buf0
         // Buf1: header says 1 frame starting after tail_bits_in_buf1.
-        put_bits(&mut buf1, 0, (1 << 26) | ((tail_bits_in_buf1 as u32) << 11), 32);
+        put_bits(
+            &mut buf1,
+            0,
+            (1 << 26) | ((tail_bits_in_buf1 as u32) << 11),
+            32,
+        );
         put_bits(&mut buf1, 32, 0, 15); // bit 1 of 0b10 + 14 zero bits in buf1
         let second_in_buf1 = 32 + tail_bits_in_buf1;
         put_bits(&mut buf1, second_in_buf1, 31, 15);
@@ -2954,8 +3026,14 @@ mod tests {
 
         let (mut in0, mut in0_apu) = (std::ptr::null_mut(), 0);
         let (mut in1, mut in1_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut in0, &mut in0_apu, xma::PACKET_BYTES as u32, 0x800, 1), S_OK);
-        assert_eq!(ApuAlloc(&mut in1, &mut in1_apu, xma::PACKET_BYTES as u32, 0x800, 1), S_OK);
+        assert_eq!(
+            ApuAlloc(&mut in0, &mut in0_apu, xma::PACKET_BYTES as u32, 0x800, 1),
+            S_OK
+        );
+        assert_eq!(
+            ApuAlloc(&mut in1, &mut in1_apu, xma::PACKET_BYTES as u32, 0x800, 1),
+            S_OK
+        );
         // SAFETY: allocated 2048 bytes each.
         unsafe {
             std::ptr::copy_nonoverlapping(buf0.as_ptr(), in0.cast(), xma::PACKET_BYTES);
@@ -3007,7 +3085,11 @@ mod tests {
         let mut decoding = DecoderContext::new(context, &ring);
         assert!(decode(&mut decoding, &mut voice));
         assert_eq!(context.field(2, 26, 6), 0);
-        assert_eq!(context.field(0, 20, 2), 0b10, "buffer 0 consumed, buffer 1 still valid");
+        assert_eq!(
+            context.field(0, 20, 2),
+            0b10,
+            "buffer 0 consumed, buffer 1 still valid"
+        );
         assert_eq!(context.field(4, 31, 1), 1, "switched to buffer 1");
         assert_eq!(context.field(2, 0, 26) as usize, second_in_buf1);
         assert_eq!(voice.pcm.len(), xma::FRAME_SAMPLES);
@@ -3024,8 +3106,385 @@ mod tests {
         // instead of jumping to bit 32 + 0x7FFF.
         let mut cont = vec![0xffu8; 2 * xma::PACKET_BYTES];
         put_bits(&mut cont, 0, 0x7fff << 11, 32);
-        put_bits(&mut cont, xma::PACKET_BYTES * 8, (1u32 << 26) | (64 << 11), 32);
-        assert_eq!(first_frame_offset(&cont), Some(xma::PACKET_BYTES * 8 + 32 + 64));
+        put_bits(
+            &mut cont,
+            xma::PACKET_BYTES * 8,
+            (1u32 << 26) | (64 << 11),
+            32,
+        );
+        assert_eq!(
+            first_frame_offset(&cont),
+            Some(xma::PACKET_BYTES * 8 + 32 + 64)
+        );
+    }
+
+    #[test]
+    fn implicit_apu_heap_reports_default_64mb_and_1mb_sizes() {
+        let _serial = lock(&CONTEXT_TESTS);
+        // Trigger implicit heap creation if this test runs first.
+        let (mut init_ptr, mut init_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut init_ptr, &mut init_apu, 64, 64, 1), S_OK);
+        ApuFree(init_ptr);
+
+        let (mut base_cached, mut base_non_cached) =
+            (ApuHeapState::default(), ApuHeapState::default());
+        assert_eq!(ApuHeapGetState(&mut base_cached, 1), S_OK);
+        assert_eq!(ApuHeapGetState(&mut base_non_cached, 2), S_OK);
+        assert_eq!(
+            base_cached.bytes_free + base_cached.bytes_allocated + base_cached.bytes_lost,
+            64 << 20
+        );
+        assert_eq!(
+            base_non_cached.bytes_free
+                + base_non_cached.bytes_allocated
+                + base_non_cached.bytes_lost,
+            1 << 20
+        );
+
+        let mut cached_ptr = std::ptr::null_mut();
+        let mut non_cached_ptr = std::ptr::null_mut();
+        assert_eq!(
+            ApuAlloc(&mut cached_ptr, std::ptr::null_mut(), 4096, 64, 1),
+            S_OK
+        );
+        assert_eq!(
+            ApuAlloc(&mut non_cached_ptr, std::ptr::null_mut(), 256, 64, 2),
+            S_OK
+        );
+
+        let (mut cur_cached, mut cur_non_cached) =
+            (ApuHeapState::default(), ApuHeapState::default());
+        assert_eq!(ApuHeapGetState(&mut cur_cached, 1), S_OK);
+        assert_eq!(ApuHeapGetState(&mut cur_non_cached, 2), S_OK);
+        assert_eq!(cur_cached.bytes_free, base_cached.bytes_free - 4096);
+        assert_eq!(cur_cached.largest_free_block, cur_cached.bytes_free);
+        assert_eq!(cur_non_cached.bytes_free, base_non_cached.bytes_free - 256);
+        assert_eq!(cur_non_cached.largest_free_block, cur_non_cached.bytes_free);
+
+        ApuFree(cached_ptr);
+        ApuFree(non_cached_ptr);
+    }
+
+    #[test]
+    fn full_output_ring_recovers_via_update_context_and_update_contexts_and_wakes_drained() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 256, 2),
+            S_OK
+        );
+        let (mut stage, mut stage_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut stage, &mut stage_apu, 64, 64, 1), S_OK);
+        let (mut entries_ptr, mut entries_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut entries_ptr, &mut entries_apu, 20, 16, 1),
+            S_OK
+        );
+
+        let mut words = [0u32; 32];
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: (0..2).map(|_| Slot::default()).collect(),
+        };
+        let ctx0 = state.context(0).unwrap();
+        // 2 packets, input 0 valid, 4-block output ring, writable, 48 kHz mono.
+        ctx0.set(0, 2 | (1 << 20) | (4 << 22));
+        ctx0.set(1, (1 << 31) | (3 << 27));
+        ctx0.set(2, 32);
+        ctx0.set(5, input_apu);
+        ctx0.set(7, output_apu);
+
+        state.enable(0);
+        let mut busy = Vec::new();
+        state.pump(&mut busy);
+        // Output ring is now full: offsetWrite == 0 == writeBufferOffsetRead, validWrite == 0.
+        assert_eq!(ctx0.field(0, 27, 5), 0);
+        assert_eq!(ctx0.field(9, 0, 5), 0);
+        assert_eq!(ctx0.field(1, 31, 1), 0);
+
+        // 1) Recover from full ring via `update_context` (cmd 14) updating ONLY `writeBufferOffsetRead`
+        // (`mask = 0x0080_0000`, `validWrite` bit in staging word 1 left 0).
+        let stage_ctx = Context(stage.cast());
+        stage_ctx.set(1, 0);
+        stage_ctx.set(9, 2);
+        state.update_context(0, 0x0080_0000, stage_apu);
+        assert_eq!(ctx0.field(9, 0, 5), 2);
+        assert_eq!(
+            ctx0.field(1, 31, 1),
+            1,
+            "update_context must set validWrite = 1"
+        );
+        assert_eq!(lock(&state.slots[0].ring).blocks, 2);
+
+        // Pump fills the 2 freed blocks and marks the ring full again at block 2.
+        state.pump(&mut busy);
+        assert_eq!(ctx0.field(0, 27, 5), 2);
+        assert_eq!(ctx0.field(1, 31, 1), 0);
+
+        // 2) Recover from full ring via `update_contexts` (cmds 20/27) wrapping `read_offset` 2 -> 1
+        // (`(1 + 4 - 2) % 4 = 3` blocks freed).
+        let mut entry = [0u8; 20];
+        entry[0..4].copy_from_slice(&0u32.to_le_bytes());
+        entry[4..8].copy_from_slice(&input_apu.to_le_bytes());
+        entry[8..12].copy_from_slice(&0u32.to_le_bytes());
+        entry[12..14].copy_from_slice(&2u16.to_le_bytes());
+        entry[14..16].copy_from_slice(&0u16.to_le_bytes());
+        entry[16..18].copy_from_slice(&1u16.to_le_bytes()); // writeBufferOffsetRead = 1
+        entry[18..20].copy_from_slice(&0u16.to_le_bytes());
+        // SAFETY: allocated 20 bytes in APU heap.
+        unsafe { std::ptr::copy_nonoverlapping(entry.as_ptr(), entries_ptr.cast(), 20) };
+        state.update_contexts(1, entries_apu, 0, 0);
+        assert_eq!(ctx0.field(9, 0, 5), 1);
+        assert_eq!(
+            ctx0.field(1, 31, 1),
+            1,
+            "update_contexts must set validWrite = 1"
+        );
+        assert_eq!(lock(&state.slots[0].ring).blocks, 5);
+
+        // 3) Drain voice 0 completely so `slot.state` becomes `SLOT_DRAINED`, then verify
+        // `update_read_buffer`, `update_context`, `update_contexts`, and `advance_read` all
+        // transition `SLOT_DRAINED -> SLOT_ACTIVE` while leaving inactive slot 1 `SLOT_INACTIVE`.
+        for _ in 0..20 {
+            state.advance_read(0, 4);
+            state.pump(&mut busy);
+            if state.slots[0].state.load(Ordering::Acquire) == SLOT_DRAINED {
+                break;
+            }
+        }
+        assert_eq!(state.slots[0].state.load(Ordering::Acquire), SLOT_DRAINED);
+        assert_eq!(state.slots[1].state.load(Ordering::Acquire), SLOT_INACTIVE);
+
+        state.slots[0].state.store(SLOT_DRAINED, Ordering::Release);
+        state.advance_read(0, 1);
+        assert_eq!(state.slots[0].state.load(Ordering::Acquire), SLOT_ACTIVE);
+
+        state.slots[0].state.store(SLOT_DRAINED, Ordering::Release);
+        state.update_context(0, 0x0080_0000, stage_apu);
+        assert_eq!(state.slots[0].state.load(Ordering::Acquire), SLOT_ACTIVE);
+        state.update_context(1, 0x0080_0000, stage_apu);
+        assert_eq!(state.slots[1].state.load(Ordering::Acquire), SLOT_INACTIVE);
+
+        state.slots[0].state.store(SLOT_DRAINED, Ordering::Release);
+        state.update_contexts(1, entries_apu, 0, 0);
+        assert_eq!(state.slots[0].state.load(Ordering::Acquire), SLOT_ACTIVE);
+
+        state.slots[0].state.store(SLOT_DRAINED, Ordering::Release);
+        state.update_read_buffer(0, 1, 2, 1, 1, input_apu);
+        assert_eq!(state.slots[0].state.load(Ordering::Acquire), SLOT_ACTIVE);
+        state.pump(&mut busy);
+        assert_eq!(
+            ctx0.field(4, 31, 1),
+            1,
+            "refilled drained voice decoded from buffer 1"
+        );
+
+        state.disable(0);
+        ApuFree(input);
+        ApuFree(output);
+        ApuFree(stage);
+        ApuFree(entries_ptr);
+    }
+
+    #[test]
+    fn sparse_indirect_update_contexts_resolves_entries_past_entry_and_index_counts() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 2, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: just created.
+        let m = unsafe { (*acp).vtable };
+        assert_eq!((m.connect)(acp, 64, 64), S_OK);
+
+        // Pool of 8 entries (160 bytes); only sparse indices [5, 7] are referenced, with
+        // `entry_count = 2` and `index_count = 2` (`5 >= 2` and `7 >= 2`).
+        let (mut entries_ptr, mut entries_apu) = (std::ptr::null_mut(), 0);
+        let (mut idx_ptr, mut idx_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut entries_ptr, &mut entries_apu, 8 * 20, 16, 1),
+            S_OK
+        );
+        assert_eq!(ApuAlloc(&mut idx_ptr, &mut idx_apu, 4, 4, 1), S_OK);
+
+        // Configure both contexts with `sizeWrite = 8` and `validWrite = 0`.
+        for ctx_idx in [0u32, 1] {
+            set_context_field(ctx_idx, 0, 22, 5, 8);
+            set_context_field(ctx_idx, 1, 31, 1, 0);
+            set_context_field(ctx_idx, 9, 0, 5, 1);
+        }
+
+        let write_entry =
+            |slot_idx: usize, ctx_idx: u32, p0: u32, s0: u16, roff: u16, valid: u16| {
+                let mut e = [0u8; 20];
+                e[0..4].copy_from_slice(&ctx_idx.to_le_bytes());
+                e[4..8].copy_from_slice(&p0.to_le_bytes());
+                e[12..14].copy_from_slice(&s0.to_le_bytes());
+                e[16..18].copy_from_slice(&roff.to_le_bytes());
+                e[18..20].copy_from_slice(&valid.to_le_bytes());
+                // SAFETY: `slot_idx < 8` inside 160-byte APU allocation.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        e.as_ptr(),
+                        entries_ptr.cast::<u8>().add(slot_idx * 20),
+                        20,
+                    );
+                }
+            };
+        write_entry(5, 0, 0x1234_0800, 6, 4, 0b01);
+        write_entry(7, 1, 0x5678_0800, 10, 6, 0b10);
+        // SAFETY: 4-byte allocation holds two `u16` indices.
+        unsafe {
+            idx_ptr.cast::<u16>().write(5);
+            idx_ptr.cast::<u16>().add(1).write(7);
+        }
+
+        let mut cmd20 = [0u32; 28];
+        cmd20[6] = 2; // xmaEntryCount = 2 (< sparse indices 5 and 7)
+        cmd20[13] = entries_apu;
+        cmd20[20] = 2; // xmaIndexCount = 2
+        cmd20[27] = idx_apu;
+        assert_eq!(
+            (m.submit)(
+                acp,
+                UPDATE_ALL_CONTEXTS,
+                0,
+                u32::MAX,
+                cmd20.as_ptr().cast(),
+                0
+            ),
+            S_OK
+        );
+
+        let w0 = observed_context(0);
+        assert_eq!(w0.get(5), 0x1234_0800);
+        assert_eq!(w0.field(0, 0, 12), 6);
+        assert_eq!(w0.field(9, 0, 5), 4);
+        assert_eq!(w0.field(1, 31, 1), 1, "validWrite set on context 0");
+        assert_eq!(w0.field(0, 20, 2), 0b01);
+
+        let w1 = observed_context(1);
+        assert_eq!(w1.get(5), 0x5678_0800);
+        assert_eq!(w1.field(0, 0, 12), 10);
+        assert_eq!(w1.field(9, 0, 5), 6);
+        assert_eq!(w1.field(1, 31, 1), 1, "validWrite set on context 1");
+        assert_eq!(w1.field(0, 20, 2), 0b10);
+
+        ApuFree(entries_ptr);
+        ApuFree(idx_ptr);
+        (m.release)(acp);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn xma_spanning_frame_does_not_loop_when_loop_end_exceeds_current_buffer_bits() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let put_bits = |buf: &mut [u8], at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                buf[p / 8] = (buf[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+
+        let mut buf0 = vec![0xffu8; xma::PACKET_BYTES];
+        let mut buf1 = vec![0xffu8; xma::PACKET_BYTES];
+        let start_in_buf0 = xma::PACKET_BYTES * 8 - 16; // 16,368
+        let first_in_buf0 = start_in_buf0 - 32;
+        let span_len = 31usize;
+        let tail_bits_in_buf1 = span_len - 16; // 15
+        put_bits(&mut buf0, 0, (1 << 26) | ((first_in_buf0 as u32) << 11), 32);
+        put_bits(&mut buf0, start_in_buf0, span_len as u32, 15);
+        put_bits(&mut buf0, start_in_buf0 + 15, 1, 1);
+        put_bits(
+            &mut buf1,
+            0,
+            (1 << 26) | ((tail_bits_in_buf1 as u32) << 11),
+            32,
+        );
+        put_bits(&mut buf1, 32, 0, 15);
+        let second_in_buf1 = 32 + tail_bits_in_buf1; // 47 (stitched `frame.next` = 16,431)
+        put_bits(&mut buf1, second_in_buf1, 31, 15);
+        put_bits(&mut buf1, second_in_buf1 + 15, 0b10, 2);
+        put_bits(&mut buf1, second_in_buf1 + 17, 0, 14);
+
+        let (mut in0, mut in0_apu) = (std::ptr::null_mut(), 0);
+        let (mut in1, mut in1_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut in0, &mut in0_apu, xma::PACKET_BYTES as u32, 0x800, 1),
+            S_OK
+        );
+        assert_eq!(
+            ApuAlloc(&mut in1, &mut in1_apu, xma::PACKET_BYTES as u32, 0x800, 1),
+            S_OK
+        );
+        // SAFETY: allocated 2048 bytes each.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf0.as_ptr(), in0.cast(), xma::PACKET_BYTES);
+            std::ptr::copy_nonoverlapping(buf1.as_ptr(), in1.cast(), xma::PACKET_BYTES);
+        }
+
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Both buffers valid, `numLoops = 2`, `loopSubframeEnd = 0` (would truncate to 128 samples
+        // if looping triggered!), and `loopEndOffset = 16_400` (`>= data.len() * 8` = 16_384,
+        // `< stitched frame.next` = 16_431).
+        context.set(0, 1 | (2 << 12) | (0b11 << 20) | (4 << 22));
+        context.set(1, 1 | (1 << 31) | (3 << 27));
+        context.set(2, 0);
+        context.set(3, 32);
+        context.set(4, (xma::PACKET_BYTES * 8 + 16) as u32);
+        context.set(5, in0_apu);
+        context.set(6, in1_apu);
+
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            scratch: Vec::new(),
+            frame_buf: Vec::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        let ring = Mutex::new(Taken::default());
+        let mut decoding = DecoderContext::new(context, &ring);
+
+        assert!(decode(&mut decoding, &mut voice));
+        assert_eq!(
+            context.field(0, 12, 8),
+            2,
+            "must not decrement loop count past data.len() * 8"
+        );
+        assert_eq!(
+            context.field(4, 31, 1),
+            1,
+            "must advance into buffer 1 instead of looping"
+        );
+        assert_eq!(context.field(2, 0, 26) as usize, second_in_buf1);
+        assert_eq!(
+            voice.pcm.len(),
+            xma::FRAME_SAMPLES,
+            "must not truncate frame to loopSubframeEnd"
+        );
+
+        ApuFree(in0);
+        ApuFree(in1);
     }
 }
 

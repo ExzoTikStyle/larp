@@ -322,8 +322,17 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
-                Some(Stream { decoder: Some(d), converter: None }) => {
-                    process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
+                Some(Stream {
+                    decoder: Some(d),
+                    converter: None,
+                }) => {
+                    process(
+                        d,
+                        connection.options,
+                        &command,
+                        &mut state_ref.pcm_scratch,
+                        &mut result,
+                    );
                 }
                 Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
                 None => result.error = INVALID_STREAM,
@@ -468,15 +477,17 @@ impl Stream {
                             converter.input.push(f32::from_le_bytes(chunks[count + i]));
                         }
                     } else {
-                        converter
-                            .input
-                            .extend(chunks[..count * channels].iter().map(|b| f32::from_le_bytes(*b)));
+                        converter.input.extend(
+                            chunks[..count * channels]
+                                .iter()
+                                .map(|b| f32::from_le_bytes(*b)),
+                        );
                     }
                 }
             }
         }
         let total_input_frames = converter.input_frames();
-        let used = converter.run(command.target_pitch, command.pitch_ramp);
+        let used = converter.run(command.target_pitch, command.pitch_ramp, flush);
         let used_here = used.min(total_input_frames);
 
         let chunk = connection.chunk;
@@ -598,9 +609,10 @@ impl Converter {
         (self.input.len() - self.input_head) / self.channels
     }
 
-    /// Converts as far as the input reaches (an output frame needs the
-    /// input frame after its position); returns the input frames used up.
-    fn run(&mut self, target: f32, ramp: f32) -> usize {
+    /// Converts as far as the input reaches (holding `[frames - 2, frames - 1)`
+    /// for 4-tap continuity when `t > 0.0` unless `flush` is set); returns the
+    /// input frames used up.
+    fn run(&mut self, target: f32, ramp: f32, flush: bool) -> usize {
         let channels = self.channels;
         let active = &self.input[self.input_head..];
         let frames = active.len() / channels;
@@ -610,7 +622,15 @@ impl Converter {
             self.pitch
         };
         let ramp = if ramp.is_finite() { ramp.abs() } else { 0.0 };
-        while (self.pos as usize) + 1 < frames {
+        if ramp == 0.0 {
+            self.pitch = target;
+        }
+        while if flush {
+            (self.pos as usize) + 1 < frames
+        } else {
+            (self.pos as usize) + 2 < frames
+                || ((self.pos as usize) + 1 < frames && self.pos.fract() == 0.0)
+        } {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
             for c in 0..channels {
@@ -631,14 +651,13 @@ impl Converter {
                 self.output.push_back(catmull_rom(y0, y1, y2, y3, t));
             }
             self.pos += f64::from(self.pitch);
-            // No ramp: straight to the target.
-            self.pitch = if ramp == 0.0 {
-                target
-            } else if self.pitch < target {
-                (self.pitch + ramp).min(target)
-            } else {
-                (self.pitch - ramp).max(target)
-            };
+            if ramp != 0.0 {
+                self.pitch = if self.pitch < target {
+                    (self.pitch + ramp).min(target)
+                } else {
+                    (self.pitch - ramp).max(target)
+                };
+            }
         }
         let used = (self.pos as usize).min(frames);
         if used > 0 {
@@ -804,6 +823,35 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
     state.results.len() as u32
 }
 
+/// `XApuUtilization` (`xapu.h:278-282`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Utilization {
+    pub available: u32,
+    pub maximum: u32,
+}
+
+pub extern "system" fn XApuGetUtilization(
+    process: u32,
+    channels: u32,
+    out: *mut Utilization,
+) -> HRESULT {
+    if out.is_null()
+        || !(1..=2).contains(&channels)
+        || !matches!(process, DECODE_OPUS | DECODE_CONVERT_OPUS | CONVERT_PCM)
+    {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; `write_unaligned` matches `#pragma pack(1)` in `xapu.h`.
+    unsafe {
+        out.write_unaligned(Utilization {
+            available: 500,
+            maximum: 500,
+        });
+    }
+    S_OK
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "apu",
@@ -814,6 +862,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XApuEnqueueCommand),
             hle_export!(XApuDequeueResult),
             hle_export!(XApuGetResultCount),
+            hle_export!(XApuGetUtilization),
         ],
     }
 }
@@ -838,26 +887,42 @@ mod tests {
         // Pitch 1: the input as it is (behind by the one frame it needs).
         let mut c = Converter::new(1, 1.0);
         c.input.extend((0..100).map(|i| i as f32));
-        assert_eq!(c.run(1.0, 0.0), 99);
-        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..99).map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(c.run(1.0, 0.0, false), 99);
+        assert_eq!(
+            c.output.iter().copied().collect::<Vec<_>>(),
+            (0..99).map(|i| i as f32).collect::<Vec<_>>()
+        );
         // Pitch 2: every other frame; half as many.
         let mut c = Converter::new(2, 2.0);
-        c.input.extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
-        c.run(2.0, 0.0);
+        c.input
+            .extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
+        c.run(2.0, 0.0, false);
         assert_eq!(c.output.len() / 2, 100);
         assert_eq!((c.output[2], c.output[3]), (2.0, -2.0));
-        // Pitch 0.5: between frames, twice as many.
+        // Pitch 0.5: between frames, twice as many (holds fractional tail until flushed).
         let mut c = Converter::new(1, 0.5);
         c.input.extend([0.0, 1.0, 2.0]);
-        c.run(0.5, 0.0);
-        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), [0.0, 0.5, 1.0, 1.5]);
+        c.run(0.5, 0.0, false);
+        assert_eq!(
+            c.output.iter().copied().collect::<Vec<_>>(),
+            [0.0, 0.5, 1.0]
+        );
+        c.run(0.5, 0.0, true);
+        assert_eq!(
+            c.output.iter().copied().collect::<Vec<_>>(),
+            [0.0, 0.5, 1.0, 1.5]
+        );
         // A ramp moves the pitch by its rate per output frame, up to the target.
         let mut c = Converter::new(1, 1.0);
         c.input.extend(std::iter::repeat_n(0.0, 50));
-        c.run(1.5, 0.01);
-        assert!((c.pitch - 1.4).abs() < 0.02 || c.pitch == 1.5, "{}", c.pitch);
+        c.run(1.5, 0.01, false);
+        assert!(
+            (c.pitch - 1.4).abs() < 0.02 || c.pitch == 1.5,
+            "{}",
+            c.pitch
+        );
         c.input.extend(std::iter::repeat_n(0.0, 500));
-        c.run(1.5, 0.01);
+        c.run(1.5, 0.01, false);
         assert_eq!(c.pitch, 1.5);
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
@@ -868,20 +933,23 @@ mod tests {
         // Impulse response at half-sample spacing (pitch = 0.5).
         let mut c = Converter::new(1, 0.5);
         c.input.extend([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
-        c.run(0.5, 0.0);
+        c.run(0.5, 0.0, true);
         let expected_half_impulse = [
             0.0, 0.0, 0.0, -0.0625, 0.0, 0.5625, 1.0, 0.5625, 0.0, -0.0625, 0.0, 0.0, 0.0, 0.0,
         ];
         assert_eq!(c.output.len(), expected_half_impulse.len());
         for (i, (&got, &want)) in c.output.iter().zip(&expected_half_impulse).enumerate() {
-            assert!((got - want).abs() < 1e-6, "impulse[{i}]: got {got}, want {want}");
+            assert!(
+                (got - want).abs() < 1e-6,
+                "impulse[{i}]: got {got}, want {want}"
+            );
         }
 
         // DC preservation across non-integer pitches.
         for pitch in [0.37f32, 0.73, 1.37] {
             let mut dc = Converter::new(1, pitch);
             dc.input.extend(std::iter::repeat_n(0.75f32, 64));
-            dc.run(pitch, 0.0);
+            dc.run(pitch, 0.0, false);
             assert!(!dc.output.is_empty());
             for (i, &s) in dc.output.iter().enumerate() {
                 assert!((s - 0.75).abs() < 1e-6, "pitch={pitch} dc[{i}]={s}");
@@ -891,12 +959,17 @@ mod tests {
         // Chunked linear ramp continuity at fractional pitch (tests `prev` history carry).
         let mut chunked = Converter::new(1, 0.75);
         for chunk in 0..4 {
-            chunked.input.extend((0..10).map(|k| (chunk * 10 + k) as f32));
-            chunked.run(0.75, 0.0);
+            chunked
+                .input
+                .extend((0..10).map(|k| (chunk * 10 + k) as f32));
+            chunked.run(0.75, 0.0, false);
         }
         for (i, &s) in chunked.output.iter().enumerate() {
             let expected = i as f32 * 0.75;
-            assert!((s - expected).abs() < 1e-5, "chunked[{i}]: got {s}, want {expected}");
+            assert!(
+                (s - expected).abs() < 1e-5,
+                "chunked[{i}]: got {s}, want {expected}"
+            );
         }
     }
 
@@ -913,16 +986,23 @@ mod tests {
             let n_in = 1024usize;
             let omega = std::f64::consts::TAU * freq_hz / 48_000.0;
             // Feed in two chunks to also exercise cross-chunk history continuity.
-            c.input.extend((0..512).map(|k| (omega * k as f64).sin() as f32));
-            c.run(pitch, 0.0);
-            c.input.extend((512..n_in).map(|k| (omega * k as f64).sin() as f32));
-            c.run(pitch, 0.0);
+            c.input
+                .extend((0..512).map(|k| (omega * k as f64).sin() as f32));
+            c.run(pitch, 0.0, false);
+            c.input
+                .extend((512..n_in).map(|k| (omega * k as f64).sin() as f32));
+            c.run(pitch, 0.0, false);
 
             let out: Vec<f32> = c.output.into_iter().collect();
             let mut sig = 0.0f64;
             let mut err = 0.0f64;
             // Skip 4 boundary samples on each side, evaluate interior steady state.
-            for (idx, &got) in out.iter().enumerate().skip(4).take(out.len().saturating_sub(8)) {
+            for (idx, &got) in out
+                .iter()
+                .enumerate()
+                .skip(4)
+                .take(out.len().saturating_sub(8))
+            {
                 let t_in = idx as f64 * f64::from(pitch);
                 let want = (omega * t_in).sin();
                 sig += want * want;
@@ -975,7 +1055,10 @@ mod tests {
             if res.frames > 0 {
                 // SAFETY: inside connection memory.
                 let out = unsafe {
-                    std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), res.frames as usize)
+                    std::slice::from_raw_parts(
+                        base.wrapping_add(0x1_0000).cast::<f32>(),
+                        res.frames as usize,
+                    )
                 };
                 assert!(out.iter().all(|s| s.is_finite() && s.abs() < 1.25));
                 total_out += res.frames as usize;
@@ -1020,8 +1103,18 @@ mod tests {
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {
-        let input = ConnectInput { process, streams: 2, commands_per_stream: 4, memory: 0x4_0000, frames_per_output: chunk, options };
-        let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+        let input = ConnectInput {
+            process,
+            streams: 2,
+            commands_per_stream: 4,
+            memory: 0x4_0000,
+            frames_per_output: chunk,
+            options,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
         let mut handle = std::ptr::null_mut();
         assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
         (handle, output.memory.cast())
@@ -1391,9 +1484,12 @@ mod tests {
         }
         let cap_before = conv.input.capacity();
         // Advance halfway: input_head < len / 2 until consumed >= len / 2.
-        let used = conv.run(1.0, 0.0);
+        let used = conv.run(1.0, 0.0, false);
         assert_eq!(used, 7);
-        assert_eq!(conv.input_head, 0, ">= half consumed should trigger compaction");
+        assert_eq!(
+            conv.input_head, 0,
+            ">= half consumed should trigger compaction"
+        );
         assert_eq!(conv.input_frames(), 1);
         assert_eq!(&conv.input, &[7.0, -7.0]);
         assert_eq!(conv.input.capacity(), cap_before);
@@ -1439,7 +1535,130 @@ mod tests {
             .expect("second decode");
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
-        assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+        assert_eq!(
+            scratch.as_ptr(),
+            ptr,
+            "scratch buffer should be reused in place"
+        );
+    }
+
+    #[test]
+    fn catmull_rom_immediate_zero_ramp_and_cross_packet_continuity_vs_flush() {
+        // 1) `ramp == 0.0` switches pitch BEFORE the first output step (and even on 0/1 frames).
+        let mut idle = Converter::new(1, 1.0);
+        assert_eq!(idle.run(1.75, 0.0, false), 0);
+        assert_eq!(idle.pitch, 1.75);
+
+        let mut step = Converter::new(1, 1.0);
+        step.input.extend([0.0, 10.0, 20.0, 30.0, 40.0]);
+        step.run(2.0, 0.0, false);
+        let step_out: Vec<f32> = step.output.iter().copied().collect();
+        // At immediate pitch 2.0 from pos 0.0: positions 0.0 and 2.0 (pos 4.0 stops at frames=5).
+        assert_eq!(step_out, [0.0, 20.0]);
+        assert_eq!(step.pitch, 2.0);
+
+        // 2) Non-flush cross-packet C1 continuity matches single-buffer Catmull-Rom exactly,
+        // while premature flush between packets uses linear tail extrapolation (`y3 = 2*y2 - y1`).
+        let n_in = 128usize;
+        let omega = std::f64::consts::TAU * 3_500.0 / 48_000.0;
+        let signal: Vec<f32> = (0..n_in).map(|k| (omega * k as f64).sin() as f32).collect();
+        let pitch = 0.73f32;
+
+        let mut single = Converter::new(1, pitch);
+        single.input.extend_from_slice(&signal);
+        single.run(pitch, 0.0, false);
+        let non_flush_len = single.output.len();
+        single.run(pitch, 0.0, true);
+        let single_flushed: Vec<f32> = single.output.into_iter().collect();
+        assert!(
+            single_flushed.len() > non_flush_len,
+            "flush must emit held [frames-2, frames-1) tail"
+        );
+
+        let mut chunked = Converter::new(1, pitch);
+        for pkt in signal.chunks(8) {
+            chunked.input.extend_from_slice(pkt);
+            chunked.run(pitch, 0.0, false);
+        }
+        assert_eq!(chunked.output.len(), non_flush_len);
+        chunked.run(pitch, 0.0, true);
+        let chunked_flushed: Vec<f32> = chunked.output.into_iter().collect();
+        assert_eq!(chunked_flushed.len(), single_flushed.len());
+        for (i, (&got, &want)) in chunked_flushed.iter().zip(&single_flushed).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "cross-packet mismatch at sample {i}: got {got}, want {want}"
+            );
+        }
+
+        // Verify that flushing each 8-frame packet early uses the extrapolated tail instead.
+        let mut flushed_each = Converter::new(1, pitch);
+        for pkt in signal.chunks(8) {
+            flushed_each.input.extend_from_slice(pkt);
+            flushed_each.run(pitch, 0.0, true);
+        }
+        let max_diff = flushed_each
+            .output
+            .iter()
+            .zip(&single_flushed)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-4,
+            "expected extrapolated flush tail difference, got {max_diff}"
+        );
+    }
+
+    #[test]
+    fn xapu_get_utilization_validates_args_and_reports_streams() {
+        assert!(
+            module()
+                .exports
+                .iter()
+                .any(|e| e.name == "XApuGetUtilization")
+        );
+        assert_eq!(
+            XApuGetUtilization(DECODE_OPUS, 1, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        for bad_proc in [0u32, 4, u32::MAX] {
+            let mut u = Utilization::default();
+            assert_eq!(XApuGetUtilization(bad_proc, 1, &mut u), E_INVALIDARG);
+        }
+        for bad_ch in [0u32, 3, u32::MAX] {
+            let mut u = Utilization::default();
+            assert_eq!(
+                XApuGetUtilization(DECODE_OPUS, bad_ch, &mut u),
+                E_INVALIDARG
+            );
+        }
+        // Test aligned and 1-byte misaligned output buffers across all valid combinations.
+        let mut raw = [0u8; 16];
+        for process in [DECODE_OPUS, DECODE_CONVERT_OPUS, CONVERT_PCM] {
+            for channels in [1u32, 2] {
+                let mut u = Utilization::default();
+                assert_eq!(XApuGetUtilization(process, channels, &mut u), S_OK);
+                assert_eq!(
+                    u,
+                    Utilization {
+                        available: 500,
+                        maximum: 500
+                    }
+                );
+
+                let unaligned_ptr = raw.as_mut_ptr().wrapping_add(1).cast::<Utilization>();
+                assert_eq!(XApuGetUtilization(process, channels, unaligned_ptr), S_OK);
+                // SAFETY: 8 bytes written at `raw[1..9]`.
+                let got = unsafe { unaligned_ptr.read_unaligned() };
+                assert_eq!(
+                    got,
+                    Utilization {
+                        available: 500,
+                        maximum: 500
+                    }
+                );
+            }
+        }
     }
 }
 
@@ -1467,5 +1686,6 @@ mod abi {
             id: 0, state: 24, state_data: 28, usec: 36, error: 44, frames: 48, output_length: 52,
             output: 56, pitch: 64, input_length: 68, input: 72,
         });
+        assert_layout!(Utilization, 8, { available: 0, maximum: 4 });
     }
 }
