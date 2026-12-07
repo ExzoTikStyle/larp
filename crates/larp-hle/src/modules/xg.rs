@@ -566,8 +566,8 @@ extern "system" fn tiling(
         _ => 0,
     };
     let block = l.desc.block;
-    // SAFETY: each output is null or room for its value; `out` has room
-    // for `*count` entries.
+    // SAFETY: each output is null or room for its value; `out` is null or
+    // has room for `*count` entries.
     unsafe {
         if let Some(t) = tiles.as_mut() {
             *t = (l.size / TILE) as u32;
@@ -584,29 +584,33 @@ extern "system" fn tiling(
             *s = [l.block[0] * block, l.block[1] * block, l.block[2]];
         }
         if let Some(n) = count.as_mut() {
-            let slices = if tail { l.slices.min(2) } else { l.slices };
-            let wanted = (standard * slices).saturating_sub(first).min(*n);
-            for i in 0..wanted {
-                let (slice, mip) = ((first + i) / standard, (first + i) % standard);
-                let m = &l.mips[mip as usize];
-                let entry = if tail && slice > 0 {
-                    SubresourceTiling {
-                        width: 0,
-                        height: 0,
-                        depth: 0,
-                        start: 0,
-                    }
-                } else {
-                    SubresourceTiling {
-                        width: m.pitch / l.block[0],
-                        height: (m.rows / l.block[1]) as u16,
-                        depth: 1,
-                        start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
-                    }
-                };
-                out.add(i as usize).write(entry);
+            if out.is_null() {
+                *n = 0;
+            } else {
+                let slices = if tail { l.slices.min(2) } else { l.slices };
+                let wanted = (standard * slices).saturating_sub(first).min(*n);
+                for i in 0..wanted {
+                    let (slice, mip) = ((first + i) / standard, (first + i) % standard);
+                    let m = &l.mips[mip as usize];
+                    let entry = if tail && slice > 0 {
+                        SubresourceTiling {
+                            width: 0,
+                            height: 0,
+                            depth: 0,
+                            start: 0,
+                        }
+                    } else {
+                        SubresourceTiling {
+                            width: m.pitch / l.block[0],
+                            height: (m.rows / l.block[1]) as u16,
+                            depth: 1,
+                            start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
+                        }
+                    };
+                    out.add(i as usize).write(entry);
+                }
+                *n = wanted;
             }
-            *n = wanted;
         }
     }
     S_OK
@@ -663,7 +667,10 @@ extern "system" fn mip_level_offset_bytes(this: This, plane: u32, mip: u32) -> u
 }
 
 extern "system" fn is_tiled_resource(this: This) -> bool {
-    computer(this).desc.layout == LAYOUT_64KB_UNDEFINED_SWIZZLE
+    matches!(
+        computer(this).desc.layout,
+        LAYOUT_64KB_UNDEFINED_SWIZZLE | 0x110..=0x113
+    )
 }
 
 /// Slots the title does not call: coordinates, view descriptor, swizzle pattern info.
@@ -874,6 +881,69 @@ mod tests {
     }
 
     #[test]
+    fn tiling_handles_null_subresource_buffer_and_prt_layouts_report_tiled() {
+        let desc = ResourceDesc {
+            mips: 0,
+            layout: LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            ..desc_base(TEXTURE_2D, 512, 512, 28, 0)
+        };
+        let mut comp: This = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut comp), S_OK);
+
+        let mut total_tiles = 0u32;
+        let mut packed = PackedMips::default();
+        let mut shape = [0u32; 3];
+        let mut count = 16u32;
+        assert_eq!(
+            tiling(
+                comp,
+                &mut total_tiles,
+                &mut packed,
+                &mut shape,
+                &mut count,
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert!(total_tiles > 0);
+        assert!(packed.standard > 0);
+        assert_eq!(count, 0);
+        assert_eq!(release(comp), 0);
+
+        for prt_layout in [0x111u32, 0x112] {
+            let prt_desc = ResourceDesc {
+                layout: prt_layout,
+                ..desc_base(TEXTURE_2D, 512, 512, 28, 0)
+            };
+            let mut prt_comp: This = std::ptr::null_mut();
+            assert_eq!(XGCreateTextureComputer(&prt_desc, &mut prt_comp), S_OK);
+            assert!(
+                is_tiled_resource(prt_comp),
+                "layout {prt_layout:#x} must be tiled"
+            );
+            assert_eq!(release(prt_comp), 0);
+        }
+
+        for non_tiled_layout in [
+            SWIZZLED | Swizzle::SW_64KB_S.0,
+            SWIZZLED | Swizzle::SW_64KB_D_X.0,
+        ] {
+            let non_prt = ResourceDesc {
+                layout: non_tiled_layout,
+                ..desc_base(TEXTURE_2D, 512, 512, 28, 0)
+            };
+            let mut non_prt_comp: This = std::ptr::null_mut();
+            assert_eq!(XGCreateTextureComputer(&non_prt, &mut non_prt_comp), S_OK);
+            assert!(
+                !is_tiled_resource(non_prt_comp),
+                "layout {non_tiled_layout:#x} must not be tiled"
+            );
+            assert_eq!(release(non_prt_comp), 0);
+        }
+    }
+
+    #[test]
     fn gdk_xg_xs_dll_oracle_matches_suggest_and_layouts() {
         use std::ffi::c_void;
         use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -1054,9 +1124,18 @@ mod tests {
             ResourceDesc { mips: 4, ..desc_base(TEXTURE_2D, 512, 512, 55, ALLOW_DEPTH_STENCIL | DENY_HTILE) }, // D16 multi mip
             ResourceDesc { layout: LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc_base(TEXTURE_2D, 512, 512, 28, 0) },
             ResourceDesc { layout: ROW_MAJOR, ..desc_base(TEXTURE_2D, 64, 64, 28, 0) },
-            ResourceDesc { depth_or_array: 64, mips: 0, ..desc_base(TEXTURE_3D, 64, 64, 28, 0) },
+            // Thin 3D (`SW_64KB_R_X`); thick 3D mip chains (`SW_4KB_S` / `SW_64KB_S`) are
+            // intentionally packed mip-major on host by `larp_formats` (#1436).
             ResourceDesc { depth_or_array: 64, mips: 0, ..desc_base(TEXTURE_3D, 64, 64, 28, ALLOW_RENDER_TARGET | DENY_CC) },
             ResourceDesc { depth_or_array: 2, mips: 0, layout: LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc_base(TEXTURE_2D, 1024, 1024, 98, 0) }, // BC7 tiled array
+            ResourceDesc {
+                layout: 0x111,
+                ..desc_base(TEXTURE_2D, 512, 512, 28, 0)
+            }, // PRT 64KB_S_T
+            ResourceDesc {
+                layout: 0x112,
+                ..desc_base(TEXTURE_2D, 512, 512, 28, 0)
+            }, // PRT 64KB_D_T
         ];
 
         for (idx, d) in layout_cases.iter().enumerate() {
@@ -1136,7 +1215,12 @@ mod tests {
         let offset_cases = [
             ResourceDesc { mips: 0, layout: SWIZZLED | Swizzle::SW_4KB_S.0, ..desc_base(TEXTURE_2D, 256, 256, 98, 0) },
             ResourceDesc { depth_or_array: 2, mips: 0, layout: LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc_base(TEXTURE_2D, 512, 512, 28, 0) },
-            ResourceDesc { depth_or_array: 64, mips: 0, layout: SWIZZLED | Swizzle::SW_4KB_S.0, ..desc_base(TEXTURE_3D, 64, 64, 28, 0) },
+            ResourceDesc {
+                depth_or_array: 64,
+                mips: 1,
+                layout: SWIZZLED | Swizzle::SW_4KB_S.0,
+                ..desc_base(TEXTURE_3D, 64, 64, 28, 0)
+            },
         ];
         for (idx, d) in offset_cases.iter().enumerate() {
             let mut ours_ptr: This = std::ptr::null_mut();
@@ -1153,7 +1237,12 @@ mod tests {
                     *mut c_void, *mut u32, *mut PackedMips, *mut [u32; 3], *mut u32, u32, *mut SubresourceTiling,
                 ) -> HRESULT = std::mem::transmute(*vt.add(10));
 
-                for &(mip, x, y, z) in &[(0u32, 0u64, 0u32, 0u32), (0, 17, 23, 0), (3, 3, 5, 0)] {
+                let coords: &[(u32, u64, u32, u32)] = if d.mips == 1 {
+                    &[(0, 0, 0, 0), (0, 17, 23, 0), (0, 17, 23, 19)]
+                } else {
+                    &[(0, 0, 0, 0), (0, 17, 23, 0), (3, 3, 5, 0)]
+                };
+                for &(mip, x, y, z) in coords {
                     let mut obit = 1u32;
                     let mut gbit = 1u32;
                     let oo = element_offset(ours_ptr, 0, mip, x, y, z, 0, &mut obit);
@@ -1189,6 +1278,29 @@ mod tests {
                             "tiling sub[{i}] case {idx}"
                         );
                     }
+                    let (mut ocnt_null, mut gcnt_null) = (16u32, 16u32);
+                    assert_eq!(
+                        tiling(
+                            ours_ptr,
+                            &mut otiles,
+                            &mut opacked,
+                            &mut oshape,
+                            &mut ocnt_null,
+                            0,
+                            std::ptr::null_mut()
+                        ),
+                        gdk_tiling(
+                            gdk_ptr,
+                            &mut gtiles,
+                            &mut gpacked,
+                            &mut gshape,
+                            &mut gcnt_null,
+                            0,
+                            std::ptr::null_mut()
+                        ),
+                        "tiling null out hr case {idx}"
+                    );
+                    assert_eq!(ocnt_null, gcnt_null, "tiling null out count case {idx}");
                 }
                 gdk_release(gdk_ptr);
                 release(ours_ptr);

@@ -25,9 +25,11 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, CString, OsString, c_char, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
@@ -135,12 +137,14 @@ const E_DSTORAGE_INVALID_SWIZZLE_MODE: HRESULT = 0x8924_000E_u32 as i32;
 const E_DSTORAGE_INVALID_QUEUE_PRIORITY: HRESULT = 0x8924_0013_u32 as i32;
 const E_DSTORAGE_INDEX_BOUND: HRESULT = 0x8924_0015_u32 as i32;
 const E_DSTORAGE_INVALID_SOURCE_TYPE: HRESULT = 0x8924_001B_u32 as i32;
+const E_DSTORAGE_INVALID_MEMORY_QUEUE_PRIORITY: HRESULT = 0x8924_0024_u32 as i32;
 
 // `dstorage_xs.h` constants and enum values.
 const DSTORAGE_PRIORITY_LOW: i8 = -1;
 const DSTORAGE_PRIORITY_REALTIME: i8 = 2;
 const DSTORAGE_PRIORITY_COUNT: usize = 4;
 
+const DSTORAGE_REQUEST_SOURCE_FILE: u64 = 0;
 const DSTORAGE_REQUEST_SOURCE_MEMORY: u64 = 1;
 
 const DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED: u64 = 1;
@@ -296,10 +300,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
-    let name = unsafe {
+    let path_slice = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+        std::slice::from_raw_parts(path, len)
     };
+    let path_buf = PathBuf::from(OsString::from_wide(path_slice));
+    let name = String::from_utf16_lossy(path_slice);
     if handle as isize == -1 {
         let error = std::io::Error::last_os_error();
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
@@ -313,6 +319,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         Object::new("dstorage file", &FILE_VTABLE),
         File {
             file: RwLock::new(Some(file)),
+            path: path_buf,
             id,
         },
     );
@@ -436,6 +443,11 @@ fn create_queue_with_desc(desc: QueueDesc1, iid: *const Guid, out: Out) -> HRESU
     if !(DSTORAGE_PRIORITY_LOW..=DSTORAGE_PRIORITY_REALTIME).contains(&desc.priority) {
         return E_DSTORAGE_INVALID_QUEUE_PRIORITY;
     }
+    if desc.source_type == DSTORAGE_REQUEST_SOURCE_MEMORY
+        && desc.priority != DSTORAGE_PRIORITY_REALTIME
+    {
+        return E_DSTORAGE_INVALID_MEMORY_QUEUE_PRIORITY;
+    }
     if desc.options & DSTORAGE_QUEUE_OPTION_RESERVED != 0 {
         return E_DSTORAGE_RESERVED_FIELDS;
     }
@@ -462,7 +474,8 @@ fn create_queue_with_desc(desc: QueueDesc1, iid: *const Guid, out: Out) -> HRESU
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity, Arc::clone(&error));
+    let mut lane = Lane::new(desc.priority, desc.capacity, Arc::clone(&error));
+    lane.source_type = desc.source_type;
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -590,18 +603,44 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: RwLock<Option<std::fs::File>>,
+    path: PathBuf,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
 }
 
-type FileRef = *mut Instance<File>;
+type FilePtr = *mut Instance<File>;
 
-extern "system" fn file_query_interface(this: FileRef, iid: *const Guid, out: Out) -> HRESULT {
+/// RAII reference on an `IDStorageFileX` held by queued and in-flight reads so
+/// `Close()` + `Release()` while a request is pending cannot UAF the instance.
+struct FileRef(*mut Instance<File>);
+
+// SAFETY: `Instance<File>` uses atomic refcounting and `Send + Sync` interior state.
+unsafe impl Send for FileRef {}
+
+impl FileRef {
+    fn retain(ptr: *mut Instance<File>) -> Self {
+        add_ref_instance(ptr);
+        Self(ptr)
+    }
+
+    fn state(&self) -> &File {
+        // SAFETY: `FileRef` owns a live COM reference until `Drop`.
+        &unsafe { &*self.0 }.state
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
+extern "system" fn file_query_interface(this: FilePtr, iid: *const Guid, out: Out) -> HRESULT {
     query_instance(this, iid, out, &FILE_IIDS)
 }
 
-extern "system" fn file_close(this: FileRef) {
+extern "system" fn file_close(this: FilePtr) {
     // SAFETY: a file object we created and the title still holds.
     let file = unsafe { &*this };
     file.state
@@ -611,7 +650,7 @@ extern "system" fn file_close(this: FileRef) {
         .take();
 }
 
-extern "system" fn file_get_handle(this: FileRef) -> *mut c_void {
+extern "system" fn file_get_handle(this: FilePtr) -> *mut c_void {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: a file object we created and the title still holds.
@@ -799,7 +838,12 @@ struct ErrorState {
 unsafe impl Send for ErrorState {}
 
 impl ErrorState {
-    fn record_request_failure(&mut self, hr: HRESULT, request: &Request) {
+    fn record_request_failure(
+        &mut self,
+        hr: HRESULT,
+        request: &Request,
+        file: Option<&FileRef>,
+    ) -> usize {
         self.record.failure_count = self.record.failure_count.saturating_add(1);
         if self.record.failure_count == 1 {
             let mut name = [0u8; DSTORAGE_REQUEST_MAX_NAME];
@@ -809,6 +853,15 @@ impl ErrorState {
                 let copy = bytes.len().min(DSTORAGE_REQUEST_MAX_NAME - 1);
                 name[..copy].copy_from_slice(&bytes[..copy]);
             }
+            let mut filename = [0u16; MAX_PATH_WCHARS];
+            if let Some(file) = file {
+                for (dst, ch) in filename[..MAX_PATH_WCHARS - 1]
+                    .iter_mut()
+                    .zip(file.state().path.as_os_str().encode_wide())
+                {
+                    *dst = ch;
+                }
+            }
             self.record.first_failure = ErrorFailure {
                 hresult: hr,
                 command_type: DSTORAGE_COMMAND_TYPE_REQUEST,
@@ -817,7 +870,7 @@ impl ErrorState {
                         options: request.options,
                         destination: request.destination,
                         destination_size: request.destination_size,
-                        filename: [0; MAX_PATH_WCHARS],
+                        filename,
                         file_offset: if request.options & MEMORY_SOURCE == 0 {
                             request.offset
                         } else {
@@ -835,10 +888,7 @@ impl ErrorState {
                 },
             };
         }
-        if self.event != 0 {
-            // SAFETY: Win32 event handle created by `get_error_event`.
-            unsafe { windows_sys::Win32::System::Threading::SetEvent(self.event as *mut c_void) };
-        }
+        self.event
     }
 }
 
@@ -891,6 +941,7 @@ struct Lanes {
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
+    source_type: u64,
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
@@ -899,7 +950,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), completion
     /// barriers not flushed, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, Request, Option<FileRef>, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Completion)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -910,15 +961,17 @@ struct Lane {
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// valid until the title has seen them complete; status arrays and files count
+// their references atomically.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
     lane: u64,
     seq: u64,
+    source_type: u64,
     request: Request,
+    file: Option<FileRef>,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -1065,7 +1118,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute(&job.request, job.into.as_ref(), job.source_type);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1124,7 +1177,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
+                let (seq, req, ..) = l.reads.front()?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -1154,7 +1207,7 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
+                    let (seq, req, ..) = l.reads.front()?;
                     fits(staging_bytes(req)).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
@@ -1171,7 +1224,8 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let source_type = lane.source_type;
+        let (seq, request, file, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -1183,7 +1237,9 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            source_type,
             request,
+            file,
             into,
             staging,
             queued,
@@ -1197,16 +1253,24 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
+            if let Some(dest) = lane.running.remove(&job.seq) {
+                self.destinations.remove(dest);
+            }
+            let mut error_event = 0;
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
-            }
-            lane.flush();
-            if let Err(hr) = result {
-                lane.error
+                error_event = lane
+                    .error
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .record_request_failure(hr, &job.request);
+                    .record_request_failure(hr, &job.request, job.file.as_ref());
+            }
+            lane.flush();
+            if error_event != 0 {
+                // SAFETY: Win32 event handle created by `get_error_event`.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetEvent(error_event as *mut c_void);
+                }
             }
         }
     }
@@ -1237,7 +1301,9 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, file, into) => {
+                    lane.reads.push_back((seq, request, file, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, Completion::Status(status)));
@@ -1257,6 +1323,7 @@ impl Lane {
             class: priority
                 .clamp(DSTORAGE_PRIORITY_LOW, DSTORAGE_PRIORITY_REALTIME)
                 .wrapping_add(1) as usize,
+            source_type: DSTORAGE_REQUEST_SOURCE_FILE,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1325,9 +1392,13 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, ..) = command {
+            destinations.remove(r.address_destination());
+        }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, ..) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -1398,13 +1469,13 @@ const PAGE_SOURCE: u64 = 1 << 23;
 const RESERVED_OPTIONS: u64 = !((1u64 << 24) - 1);
 
 enum Command {
-    /// A read, with where its address destination lies, asked at its
-    /// enqueue (`larp_gpu::mips::destination`; none for page
-    /// destinations): from then on the request names that memory, and one
-    /// in a mip handle's transient buffer holds the buffer's memory until
-    /// the request has run (`larp_gpu::mips::landed`) or is dropped
-    /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    /// A read, with its retained file reference (when file-backed) and where
+    /// its address destination lies, asked at its enqueue
+    /// (`larp_gpu::mips::destination`; none for page destinations): from then
+    /// on the request names that memory, and one in a mip handle's transient
+    /// buffer holds the buffer's memory until the request has run
+    /// (`larp_gpu::mips::landed`) or is dropped unrun (a queue closed).
+    Read(Request, Option<FileRef>, Option<Destination>),
     Status(Status),
     Signal(FenceSignal),
     Event(EventSignal),
@@ -1510,10 +1581,16 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    // SAFETY: a queue we created and the title still holds.
+    let queue_source_type = unsafe { &*this }.state.source_type;
+    let file = (queue_source_type == DSTORAGE_REQUEST_SOURCE_FILE
+        && request.options & (MEMORY_SOURCE | PAGE_SOURCE) == 0
+        && !request.source.is_null())
+    .then(|| FileRef::retain(request.source.cast::<Instance<File>>().cast_mut()));
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(request, file, into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1572,7 +1649,7 @@ extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u6
         return;
     };
     lane.unsubmitted.retain(|command| {
-        if let Command::Read(r, _) = command
+        if let Command::Read(r, ..) = command
             && (r.tag & mask) == value
         {
             destinations.remove(r.address_destination());
@@ -1580,7 +1657,7 @@ extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u6
         }
         true
     });
-    lane.reads.retain(|(_, r, _, _)| {
+    lane.reads.retain(|(_, r, ..)| {
         if (r.tag & mask) == value {
             destinations.remove(r.address_destination());
             return false;
@@ -1749,7 +1826,9 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = queues.get_mut(&id) else {
         return;
     };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
+    if let Command::Read(r, ..) = &command {
+        destinations.add(r.address_destination());
+    }
     lane.unsubmitted.push(command);
 }
 
@@ -1793,7 +1872,11 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(
+    request: &Request,
+    into: Option<&Destination>,
+    queue_source_type: u64,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1821,12 +1904,31 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if bc > DSTORAGE_BCPACK_MODE_MAX {
         return Err(fail(E_DSTORAGE_INVALID_BCPACK_MODE, "invalid BCPack mode"));
     }
+    if u64::from(options & MEMORY_SOURCE != 0) != queue_source_type {
+        return Err(fail(
+            E_DSTORAGE_INVALID_SOURCE_TYPE,
+            "request source type does not match queue",
+        ));
+    }
     if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
         debug_assert!(swizzle != 0 || options & PAGE_SOURCE != 0);
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
+    }
+    if options & MEMORY_SOURCE == 0 {
+        // SAFETY: validated file source above; queued jobs hold a `FileRef` until completion.
+        let file = unsafe { &*request.source.cast::<Instance<File>>() };
+        if file
+            .state
+            .file
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            return Err(fail(E_DSTORAGE_FILE_NOT_OPEN, "file is closed"));
+        }
     }
     let size = request.destination_size as usize;
     if options & (ZLIB | BCPACK) == 0 {
@@ -2251,9 +2353,9 @@ mod queue_tests {
 
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc1 {
-            source_type: 0,
+            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
             capacity: 8,
-            priority: 0,
+            priority: DSTORAGE_PRIORITY_REALTIME,
             name: std::ptr::null(),
             options: DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED,
         };
@@ -2348,6 +2450,34 @@ mod queue_tests {
             ),
             E_DSTORAGE_RESERVED_FIELDS
         );
+        for non_rt_prio in [DSTORAGE_PRIORITY_LOW, 0, 1] {
+            assert_eq!(
+                create_queue1(
+                    std::ptr::null(),
+                    &QueueDesc1 {
+                        source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+                        priority: non_rt_prio,
+                        ..desc1
+                    },
+                    &IID_IDSTORAGE_QUEUE_X2,
+                    &mut bad,
+                ),
+                E_DSTORAGE_INVALID_MEMORY_QUEUE_PRIORITY
+            );
+            assert_eq!(
+                create_queue(
+                    std::ptr::null(),
+                    &QueueDesc {
+                        source_type: DSTORAGE_REQUEST_SOURCE_MEMORY,
+                        priority: non_rt_prio,
+                        ..desc0
+                    },
+                    &IID_IDSTORAGE_QUEUE_X,
+                    &mut bad,
+                ),
+                E_DSTORAGE_INVALID_MEMORY_QUEUE_PRIORITY
+            );
+        }
 
         // `Factory` methods: SetCpuAffinity, SetDebugFlags, GetStats.
         assert_eq!(set_cpu_affinity(std::ptr::null(), 0xff), S_OK);
@@ -2396,23 +2526,74 @@ mod queue_tests {
         };
         // Invalid BCPack mode (8 > BC7=7)
         assert_eq!(
-            execute(&Request { options: MEMORY_SOURCE | (8 << 1), ..base }, Some(&Destination::Title)).err(),
+            execute(
+                &Request {
+                    options: MEMORY_SOURCE | (8 << 1),
+                    ..base
+                },
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_MEMORY,
+            )
+            .err(),
             Some(E_DSTORAGE_INVALID_BCPACK_MODE)
         );
         // Invalid swizzle mode (5 == DSTORAGE_SWIZZLE_MODE_MAX)
         assert_eq!(
-            execute(&Request { options: MEMORY_SOURCE | (5 << 5), ..base }, Some(&Destination::Title)).err(),
+            execute(
+                &Request {
+                    options: MEMORY_SOURCE | (5 << 5),
+                    ..base
+                },
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_MEMORY,
+            )
+            .err(),
             Some(E_DSTORAGE_INVALID_SWIZZLE_MODE)
         );
         // Valid swizzle mode (1..4) is unsupported -> E_NOTIMPL
         assert_eq!(
-            execute(&Request { options: MEMORY_SOURCE | (1 << 5), ..base }, Some(&Destination::Title)).err(),
+            execute(
+                &Request {
+                    options: MEMORY_SOURCE | (1 << 5),
+                    ..base
+                },
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_MEMORY,
+            )
+            .err(),
             Some(E_NOTIMPL)
         );
         // Reserved high bit set
         assert_eq!(
-            execute(&Request { options: MEMORY_SOURCE | (1 << 24), ..base }, Some(&Destination::Title)).err(),
+            execute(
+                &Request {
+                    options: MEMORY_SOURCE | (1 << 24),
+                    ..base
+                },
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_MEMORY,
+            )
+            .err(),
             Some(E_DSTORAGE_RESERVED_FIELDS)
+        );
+        // Mismatched request `MEMORY_SOURCE` vs `queue_source_type`
+        assert_eq!(
+            execute(
+                &base,
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_FILE
+            )
+            .err(),
+            Some(E_DSTORAGE_INVALID_SOURCE_TYPE)
+        );
+        assert_eq!(
+            execute(
+                &Request { options: 0, ..base },
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_MEMORY,
+            )
+            .err(),
+            Some(E_DSTORAGE_INVALID_SOURCE_TYPE)
         );
     }
 
@@ -2565,7 +2746,7 @@ mod queue_tests {
             open_file(std::ptr::null(), wide.as_ptr(), &IID_IDSTORAGE_FILE_X, &mut file_raw),
             S_OK
         );
-        let file: FileRef = file_raw.cast();
+        let file: FilePtr = file_raw.cast();
 
         let dup = file_get_handle(file);
         assert_ne!(dup, INVALID_HANDLE_VALUE);
@@ -2588,7 +2769,15 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        assert_eq!(execute(&req, Some(&Destination::Title)).err(), Some(E_DSTORAGE_FILE_NOT_OPEN));
+        assert_eq!(
+            execute(
+                &req,
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_FILE
+            )
+            .err(),
+            Some(E_DSTORAGE_FILE_NOT_OPEN)
+        );
 
         release(file);
         let _ = std::fs::remove_file(&path);
@@ -2687,7 +2876,7 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
+            .push(Command::Read(test_req(source_size, 0), None, None));
         lanes.submit(id);
     }
 
@@ -2850,5 +3039,384 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn start_orders_priorities_realtime_high_normal_low() {
+        let mut lanes = test_lanes(32 << 20);
+        // Insert in LOW..REALTIME order so sequence numbers oppose priority.
+        lanes
+            .lanes
+            .insert(10, Lane::new(DSTORAGE_PRIORITY_LOW, 16, Arc::default()));
+        lanes.lanes.insert(11, Lane::new(0, 16, Arc::default()));
+        lanes.lanes.insert(12, Lane::new(1, 16, Arc::default()));
+        lanes.lanes.insert(
+            13,
+            Lane::new(DSTORAGE_PRIORITY_REALTIME, 16, Arc::default()),
+        );
+
+        for id in [10, 11, 12, 13] {
+            push_read(&mut lanes, id, 1024);
+        }
+
+        let order: Vec<u64> = (0..4)
+            .map(|_| {
+                let job = lanes.start().expect("queued read");
+                let lane = job.lane;
+                lanes.finish(&job, Ok(()));
+                lane
+            })
+            .collect();
+        assert_eq!(order, vec![13, 12, 11, 10]);
+
+        // Also check non-zero virtual-time tie-breaking: 10 x 1 KiB at REALTIME
+        // (cost 1 -> clock 10_240) ties 1 x 1 KiB at HIGH (cost 10 -> clock 10_240),
+        // and REALTIME still wins the tie.
+        for _ in 0..9 {
+            push_read(&mut lanes, 13, 1024);
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, 13);
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(lanes.clock[3], lanes.clock[2]);
+        push_read(&mut lanes, 12, 1024);
+        push_read(&mut lanes, 13, 1024);
+        let winner = lanes.start().unwrap();
+        assert_eq!(winner.lane, 13);
+        lanes.finish(&winner, Ok(()));
+        let next = lanes.start().unwrap();
+        assert_eq!(next.lane, 12);
+        lanes.finish(&next, Ok(()));
+    }
+
+    #[test]
+    fn finish_records_error_record_before_flushing_completion_barriers() {
+        #[repr(C)]
+        struct ObserverFence {
+            vtable: *const [*const (); 11],
+            refs: AtomicU32,
+            error: Arc<Mutex<ErrorState>>,
+            name_buf: *mut u8,
+            name_len: usize,
+            observed_failures: AtomicU32,
+            observed_hr: AtomicI32,
+            observed_name_ok: AtomicBool,
+        }
+        extern "system" fn obs_qi(_: *const c_void, _: *const Guid, _: Out) -> HRESULT {
+            E_NOINTERFACE
+        }
+        extern "system" fn obs_add_ref(this: *const ObserverFence) -> u32 {
+            unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        extern "system" fn obs_release(this: *const ObserverFence) -> u32 {
+            unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+        extern "system" fn obs_unused() -> HRESULT {
+            E_NOTIMPL
+        }
+        extern "system" fn obs_signal(this: *const ObserverFence, _value: u64) -> HRESULT {
+            let f = unsafe { &*this };
+            // Simulate title immediately reusing/scrubbing `request.Name` once notified.
+            unsafe { std::ptr::write_bytes(f.name_buf, b'X', f.name_len - 1) };
+            let rec = f.error.lock().unwrap().record;
+            f.observed_failures
+                .store(rec.failure_count, Ordering::Release);
+            f.observed_hr
+                .store(rec.first_failure.hresult, Ordering::Release);
+            let ok = unsafe { &rec.first_failure.details.request.name[..11] == b"before-free" };
+            f.observed_name_ok.store(ok, Ordering::Release);
+            S_OK
+        }
+        static OBS_VT: Methods<11> = Methods([
+            obs_qi as *const (),
+            obs_add_ref as *const (),
+            obs_release as *const (),
+            obs_unused as *const (),
+            obs_unused as *const (),
+            obs_unused as *const (),
+            obs_unused as *const (),
+            obs_unused as *const (),
+            obs_unused as *const (),
+            obs_unused as *const (),
+            obs_signal as *const (),
+        ]);
+
+        let error = Arc::new(Mutex::new(ErrorState::default()));
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8, Arc::clone(&error)));
+
+        let mut name_bytes = b"before-free\0".to_vec();
+        let fence = ObserverFence {
+            vtable: &OBS_VT.0,
+            refs: AtomicU32::new(1),
+            error: Arc::clone(&error),
+            name_buf: name_bytes.as_mut_ptr(),
+            name_len: name_bytes.len(),
+            observed_failures: AtomicU32::new(0),
+            observed_hr: AtomicI32::new(0),
+            observed_name_ok: AtomicBool::new(false),
+        };
+
+        let mut req = test_req(16, MEMORY_SOURCE);
+        req.name = name_bytes.as_ptr().cast();
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            lane.unsubmitted.push(Command::Read(req, None, None));
+            lane.unsubmitted.push(Command::Signal(FenceSignal::new(
+                std::ptr::from_ref(&fence).cast(),
+                1,
+            )));
+        }
+        lanes.submit(1);
+        let job = lanes.start().expect("job started");
+        lanes.finish(&job, Err(E_DSTORAGE_INVALID_SOURCE_TYPE));
+
+        assert_eq!(fence.observed_failures.load(Ordering::Acquire), 1);
+        assert_eq!(
+            fence.observed_hr.load(Ordering::Acquire),
+            E_DSTORAGE_INVALID_SOURCE_TYPE
+        );
+        assert!(fence.observed_name_ok.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn closed_file_rejects_store_cache_hit_and_retains_ref_while_queued() {
+        use std::io::Write;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base_dir = std::env::temp_dir().join(format!(
+            "larp-dstorage-closed-cache-{}-{stamp}",
+            std::process::id()
+        ));
+        let cache_dir = base_dir.join("cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        use_cache(cache_dir);
+
+        let path = base_dir.join("cached.bin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&[0x11u8; 32]).unwrap();
+        drop(f);
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut file_raw = std::ptr::null_mut();
+        assert_eq!(
+            open_file(
+                std::ptr::null(),
+                wide.as_ptr(),
+                &IID_IDSTORAGE_FILE_X,
+                &mut file_raw
+            ),
+            S_OK
+        );
+        let file: FilePtr = file_raw.cast();
+
+        // 1. Seed the decoded-result store for a BC1 file request, verify `Served::Stored`
+        //    while open, then verify `Close()` rejects the cache hit with
+        //    `E_DSTORAGE_FILE_NOT_OPEN`.
+        let mut dst = [0u8; 16];
+        let bc_req = Request {
+            options: 1 << 1, // BC1, file source
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: file.cast(),
+            offset: 0,
+            source_size: 8,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let seeded = loop {
+            if let Some(w) = store::wanted(&bc_req, file_id(&bc_req)) {
+                if w.get().is_some() {
+                    break true;
+                }
+                if let Some(kept) = w.keep(&[0xA5u8; 16]) {
+                    w.put(kept);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert!(seeded, "store must publish seeded BC1 entry");
+
+        assert!(matches!(
+            execute(
+                &bc_req,
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_FILE
+            ),
+            Ok(Served::Stored)
+        ));
+        assert_eq!(dst, [0xA5u8; 16]);
+
+        file_close(file);
+        dst.fill(0);
+        assert_eq!(
+            execute(
+                &bc_req,
+                Some(&Destination::Title),
+                DSTORAGE_REQUEST_SOURCE_FILE
+            )
+            .err(),
+            Some(E_DSTORAGE_FILE_NOT_OPEN)
+        );
+        assert_eq!(dst, [0u8; 16]);
+        release(file);
+
+        // 2. Verify `FileRef` keeps `Instance<File>` alive across cancel, queue close,
+        //    and `Close()` + `Release()` before worker execution, and populates
+        //    `ErrorRequest::filename`.
+        let mut file2_raw = std::ptr::null_mut();
+        assert_eq!(
+            open_file(
+                std::ptr::null(),
+                wide.as_ptr(),
+                &IID_IDSTORAGE_FILE_X,
+                &mut file2_raw
+            ),
+            S_OK
+        );
+        let file2: FilePtr = file2_raw.cast();
+
+        let fdesc = QueueDesc1 {
+            source_type: DSTORAGE_REQUEST_SOURCE_FILE,
+            capacity: 8,
+            priority: 0,
+            name: std::ptr::null(),
+            options: DSTORAGE_QUEUE_OPTION_AUTO_SUBMIT_DISABLED,
+        };
+        let (mut q1_raw, mut q2_raw) = (std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(
+            create_queue1(
+                std::ptr::null(),
+                &fdesc,
+                &IID_IDSTORAGE_QUEUE_X2,
+                &mut q1_raw
+            ),
+            S_OK
+        );
+        assert_eq!(
+            create_queue1(
+                std::ptr::null(),
+                &fdesc,
+                &IID_IDSTORAGE_QUEUE_X2,
+                &mut q2_raw
+            ),
+            S_OK
+        );
+        let (q1, q2): (*mut Instance<Queue>, *mut Instance<Queue>) = (q1_raw.cast(), q2_raw.cast());
+
+        let file_req = Request {
+            options: 0,
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: file2.cast(),
+            offset: 0,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0x1,
+            name: c"closed-file-req".as_ptr(),
+        };
+        enqueue_request(q1, &file_req);
+        enqueue_request(
+            q1,
+            &Request {
+                tag: 0x2,
+                ..file_req
+            },
+        );
+        enqueue_request(q2, &file_req);
+        assert_eq!(unsafe { &*file2 }.refs.load(Ordering::Acquire), 4);
+
+        cancel_requests_with_tag(q1, 0xff, 0x2);
+        assert_eq!(unsafe { &*file2 }.refs.load(Ordering::Acquire), 3);
+
+        close(q2);
+        assert_eq!(unsafe { &*file2 }.refs.load(Ordering::Acquire), 2);
+
+        // Title closes AND releases its own reference while `q1` still holds a queued request!
+        file_close(file2);
+        assert_eq!(release(file2), 1);
+
+        let mut status_raw = std::ptr::null_mut();
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                1,
+                std::ptr::null(),
+                &IID_IDSTORAGE_STATUS_ARRAY_X,
+                &mut status_raw,
+            ),
+            S_OK
+        );
+        let status_arr: Array = status_raw.cast();
+        let done_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!done_event.is_null());
+
+        enqueue_status(q1, status_arr, 0);
+        enqueue_set_event(q1, done_event);
+        submit(q1);
+        assert_eq!(
+            unsafe { WaitForSingleObject(done_event, 5_000) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(status_result(status_arr, 0), E_DSTORAGE_FILE_NOT_OPEN);
+
+        let mut rec = ErrorRecord::default();
+        retrieve_error_record(q1, &mut rec);
+        assert_eq!(rec.failure_count, 1);
+        assert_eq!(rec.first_failure.hresult, E_DSTORAGE_FILE_NOT_OPEN);
+        unsafe {
+            let fname = &rec.first_failure.details.request.filename;
+            let len = fname.iter().take_while(|&&c| c != 0).count();
+            assert_eq!(fname[..len], wide[..wide.len() - 1]);
+        }
+
+        // Also verify submitting a file-marked request on a memory queue fails with
+        // `E_DSTORAGE_INVALID_SOURCE_TYPE` without touching `source` as an `Instance<File>`.
+        let mem_q = queue_for_test();
+        let raw_buf = [0x77u8; 32];
+        let bad_src_req = Request {
+            options: 0, // missing MEMORY_SOURCE on a memory queue
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: raw_buf.as_ptr().cast(),
+            offset: 0,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let done_event2 = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        enqueue_request(mem_q, &bad_src_req);
+        enqueue_status(mem_q, status_arr, 0);
+        enqueue_set_event(mem_q, done_event2);
+        submit(mem_q);
+        assert_eq!(
+            unsafe { WaitForSingleObject(done_event2, 5_000) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(status_result(status_arr, 0), E_DSTORAGE_INVALID_SOURCE_TYPE);
+        assert_eq!(raw_buf, [0x77u8; 32]);
+
+        unsafe {
+            CloseHandle(done_event);
+            CloseHandle(done_event2);
+        }
+        release(status_arr);
+        release(q1);
+        release(q2);
+        release(mem_q);
+        let _ = std::fs::remove_file(&path);
     }
 }
