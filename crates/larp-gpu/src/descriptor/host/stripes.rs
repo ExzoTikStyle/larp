@@ -1,10 +1,25 @@
-//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
-//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
-//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
+//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. Mode 0 uses 64
+//! low-bit locks. Modes 1 and 2 hash the slot into at most 1,024 and 16,384
+//! cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
 
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
 // reader, writer, eviction check and try-lock must choose the same stripe.
+
+/// Default stripe mode when `LARP_DESCRIPTOR_STRIPES` is unset.
+pub(super) const DEFAULT_MODE: u8 = 2;
+
+/// Parses `LARP_DESCRIPTOR_STRIPES`: unset (`NotPresent`) uses [`DEFAULT_MODE`],
+/// valid integers select that mode, and unrecognized or non-Unicode values
+/// fall back to mode 0 (`64` locks).
+pub(super) fn parse_mode(value: Result<String, std::env::VarError>) -> u8 {
+    match value {
+        Ok(v) => v.trim().parse::<u8>().unwrap_or(0),
+        Err(std::env::VarError::NotPresent) => DEFAULT_MODE,
+        Err(std::env::VarError::NotUnicode(_)) => 0,
+    }
+}
+
 pub(super) struct Stripes {
     bits: u32,
     hash: bool,
@@ -77,5 +92,23 @@ mod tests {
         }
         assert_eq!(Stripes::new(1_000_000, 1).len(), 1024);
         assert_eq!(Stripes::new(1_000_000, 2).len(), 16384);
+    }
+
+    #[test]
+    fn parse_mode_uses_default_when_unset_and_parses_overrides() {
+        use std::env::VarError;
+        use std::ffi::OsString;
+
+        assert_eq!(parse_mode(Err(VarError::NotPresent)), 2);
+        assert_eq!(parse_mode(Err(VarError::NotUnicode(OsString::from("bad")))), 0);
+        assert_eq!(parse_mode(Ok("0".to_owned())), 0);
+        assert_eq!(parse_mode(Ok("1".to_owned())), 1);
+        assert_eq!(parse_mode(Ok("2".to_owned())), 2);
+        assert_eq!(parse_mode(Ok(" 2 ".to_owned())), 2);
+        assert_eq!(parse_mode(Ok("\t0\n".to_owned())), 0);
+        assert_eq!(parse_mode(Ok("invalid".to_owned())), 0);
+        assert_eq!(parse_mode(Ok(String::new())), 0);
+        assert_eq!(parse_mode(Ok("-1".to_owned())), 0);
+        assert_eq!(parse_mode(Ok("999".to_owned())), 0);
     }
 }

@@ -191,7 +191,7 @@ fn mirror(handle: u64, by: host::By) {
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by(index, handle, by);
+            host.mirror_by_discard(index, handle, by);
         }
         return;
     }
@@ -201,9 +201,79 @@ fn mirror(handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by(index, handle, by);
+                host.mirror_by_discard(index, handle, by);
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeHeap {
+    None,
+    Single(usize),
+    Fallback,
+}
+
+/// Classifies `[dst, end)` against `heaps` while preserving [`shader_slot`]'s
+/// first-match semantics: batches only when the first intersecting entry
+/// covers the entire range `[dst, end)`.
+fn batch_heap(heaps: &[(u64, u64, usize)], dst: u64, end: u64) -> RangeHeap {
+    let Some(&(start, heap_end, at)) = heaps.iter().find(|&&(start, heap_end, _)| start < end && heap_end > dst) else {
+        return RangeHeap::None;
+    };
+    if start <= dst && end <= heap_end {
+        RangeHeap::Single(at)
+    } else {
+        RangeHeap::Fallback
+    }
+}
+
+/// Mirrors `count` consecutive descriptors starting at `dst` (each `step` bytes).
+/// Avoids per-slot heap scans when `[dst, dst + count * step)` does not overlap
+/// any shader-visible heap or stays within the first matching host heap.
+fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
+    if count == 0 || step == 0 {
+        return;
+    }
+    // SAFETY: null, or a list published for the run.
+    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        return;
+    };
+    let Some(len) = u64::from(count).checked_mul(step) else {
+        for i in 0..u64::from(count) {
+            mirror(dst.wrapping_add(i.wrapping_mul(step)), by);
+        }
+        return;
+    };
+    let Some(end) = dst.checked_add(len) else {
+        for i in 0..u64::from(count) {
+            mirror(dst.wrapping_add(i.wrapping_mul(step)), by);
+        }
+        return;
+    };
+    match batch_heap(heaps, dst, end) {
+        RangeHeap::None => return,
+        RangeHeap::Single(at) => {
+            // SAFETY: a heap stays in the list until dropped, and the title
+            // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
+            let heap = unsafe { &*(at as *const Heap) };
+            if u64::from(increment(heap.desc.kind).unwrap_or(0)) == step
+                && let Some(base) = heap.index(dst)
+                && u64::from(base) + u64::from(count) <= u64::from(heap.desc.count)
+                && let Some(host) = heap.host.get()
+            {
+                if let Some(host) = host {
+                    for i in 0..count {
+                        host.mirror_by_discard(base + i, dst + u64::from(i) * step, by);
+                    }
+                }
+                return;
+            }
+        }
+        RangeHeap::Fallback => {}
+    }
+    for i in 0..u64::from(count) {
+        mirror(dst + i * step, by);
     }
 }
 
@@ -1480,6 +1550,22 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// Whether record words `(i, generation)` still name a live view without
+/// cloning or reconstructing its [`View`].
+pub(super) fn view_alive(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => VIEWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list
+            .get(i as usize)
+            .is_some_and(|&(_, current)| current == generation),
+        CONSTANT => true,
+        PLACED | MIP => shape_at((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize).is_some(),
+        _ => false,
+    }
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
@@ -1754,29 +1840,51 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+#[inline(always)]
+fn copy_fixed_slots<const N: usize>(count: u32, dst: u64, src: u64, back: bool) {
+    for k in 0..u64::from(count) {
+        let at = (if back { u64::from(count) - 1 - k } else { k }) * N as u64;
+        let _writing = writing(dst + at);
+        // SAFETY: both ranges are descriptor slots the title owns; `ptr::copy`
+        // preserves overlap semantics and uninitialized trailing bytes (e.g.
+        // 16-byte sampler slots whose 12-byte record leaves 4 bytes untouched).
+        unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, N) };
+    }
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
-    let step = u64::from(increment(kind).unwrap_or(0));
-    let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
-        // Slot by slot, each write counted in its stripe ([`writing`]); from
-        // the last slot back where the destination overlaps the source past
-        // its start, as a copy of the whole range would.
-        let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+    if count == 0 || dst == 0 || src == 0 {
+        return;
+    }
+    let Some(step_u32) = increment(kind) else {
+        return;
+    };
+    let step = u64::from(step_u32);
+    let Some(len) = u64::from(count).checked_mul(step) else {
+        return;
+    };
+    // Slot by slot, each write counted in its stripe ([`writing`]); from
+    // the last slot back where the destination overlaps the source past
+    // its start, as a copy of the whole range would.
+    let back = dst > src && dst < src.saturating_add(len);
+    match step_u32 {
+        32 => copy_fixed_slots::<32>(count, dst, src, back),
+        16 => copy_fixed_slots::<16>(count, dst, src, back),
+        _ => {
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+            }
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
-        // The only writes into the title's persistent tables.
-        if kind == VIEWS_KIND {
-            crate::tablefill::written(dst, len);
-        }
+    }
+    mirror_range(dst, count, step, host::By::Write);
+    // The only writes into the title's persistent tables.
+    if kind == VIEWS_KIND {
+        crate::tablefill::written(dst, len);
     }
 }
 
@@ -2016,5 +2124,150 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn view_alive_matches_table_constant_and_placed_records() {
+        use super::{SAMPLERS, VIEWS_KIND, View, copy_simple, forget, view_alive, view_at, words_for};
+
+        // Constant buffer view encodes whole in the record words.
+        let [ci, cg] = words_for(View::Constant(0x1_0000, 256));
+        assert!(view_alive(ci, cg));
+        assert!(view_at(ci, cg).is_some());
+
+        // Placed buffer view encodes shape + address without VIEWS table lock.
+        let mut res = [0u32; 14];
+        res[0] = 1; // Buffer
+        res[4] = 64;
+        let mut desc = [0u32; 16];
+        desc[1] = 1;
+        desc[10] = 0x2_0000;
+        let [pi, pg] = words_for(View::Placed(false, res, desc));
+        assert!(view_alive(pi, pg));
+        assert!(view_at(pi, pg).is_some());
+
+        // Resource-backed table entry transitions live -> gone on forget().
+        let sentinel_resource = 0xDEAD_BEEF_1000usize;
+        let [ti, tg] = words_for(View::Shader(sentinel_resource, None));
+        assert!(view_alive(ti, tg));
+        assert!(view_at(ti, tg).is_some());
+        forget(sentinel_resource);
+        assert!(!view_alive(ti, tg));
+        assert!(view_at(ti, tg).is_none());
+
+        // Invalid generation 0 is never live.
+        assert!(!view_alive(ti, 0));
+
+        // Keep `copy_simple` tested cleanly alongside descriptor constants.
+        copy_simple(std::ptr::null(), 0, 0x1000, 0x2000, VIEWS_KIND);
+        copy_simple(std::ptr::null(), 1, 0, 0x2000, SAMPLERS);
+    }
+
+    #[test]
+    fn copy_simple_copies_forward_overlapping_backward_and_samplers() {
+        use super::{SAMPLERS, VIEWS_KIND, copy_simple};
+
+        // Views (32 bytes/slot): disjoint forward, self-copy, overlapping backward & forward.
+        let mut buf = vec![0u8; 32 * 8 + 15];
+        let off = (16 - (buf.as_ptr() as usize & 15)) & 15;
+        for s in 0..4usize {
+            for b in 0..32usize {
+                buf[off + s * 32 + b] = ((s * 31 + b) & 0xFF) as u8;
+            }
+        }
+        // Disjoint forward copy of 4 view slots (0..4 -> 4..8).
+        let base = unsafe { buf.as_mut_ptr().add(off) } as u64;
+        copy_simple(std::ptr::null(), 4, base + 4 * 32, base, VIEWS_KIND);
+        for s in 0..4usize {
+            assert_eq!(
+                &buf[off + s * 32..off + (s + 1) * 32],
+                &buf[off + (s + 4) * 32..off + (s + 5) * 32]
+            );
+        }
+        // Self-copy (`dst == src`) preserves slots cleanly.
+        let expected_self = buf[off..off + 4 * 32].to_vec();
+        let base = unsafe { buf.as_mut_ptr().add(off) } as u64;
+        copy_simple(std::ptr::null(), 4, base, base, VIEWS_KIND);
+        assert_eq!(&buf[off..off + 4 * 32], &expected_self[..]);
+
+        // Overlapping backward copy (`dst > src`, `dst = src + 32`, count = 4).
+        let expected_back = buf[off..off + 4 * 32].to_vec();
+        let base = unsafe { buf.as_mut_ptr().add(off) } as u64;
+        copy_simple(std::ptr::null(), 4, base + 32, base, VIEWS_KIND);
+        assert_eq!(&buf[off + 32..off + 5 * 32], &expected_back[..]);
+
+        // Overlapping forward copy (`dst < src`, slots `1..5 -> 0..4`).
+        let expected_fwd = buf[off + 32..off + 5 * 32].to_vec();
+        let base = unsafe { buf.as_mut_ptr().add(off) } as u64;
+        copy_simple(std::ptr::null(), 4, base, base + 32, VIEWS_KIND);
+        assert_eq!(&buf[off..off + 4 * 32], &expected_fwd[..]);
+
+        // Unaligned 32-byte view copy (+4 offset).
+        let mut unaligned = vec![0u8; 32 * 4 + 8];
+        for i in 0..64usize {
+            unaligned[4 + i] = (i as u8).wrapping_mul(3);
+        }
+        let ubase = unsafe { unaligned.as_mut_ptr().add(4) } as u64;
+        copy_simple(std::ptr::null(), 2, ubase + 64, ubase, VIEWS_KIND);
+        for i in 0..64usize {
+            assert_eq!(unaligned[4 + 64 + i], (i as u8).wrapping_mul(3));
+        }
+
+        // Samplers (16 bytes/slot): forward + overlapping backward.
+        let mut sbuf = [0u8; 16 * 6];
+        for (i, byte) in sbuf[..48].iter_mut().enumerate() {
+            *byte = (i as u8) ^ 0x5A;
+        }
+        let sbase = sbuf.as_mut_ptr() as u64;
+        copy_simple(std::ptr::null(), 3, sbase + 48, sbase, SAMPLERS);
+        assert_eq!(&sbuf[..48], &sbuf[48..96]);
+        let s_expected = sbuf[..48].to_vec();
+        let sbase = sbuf.as_mut_ptr() as u64;
+        copy_simple(std::ptr::null(), 3, sbase + 16, sbase, SAMPLERS);
+        assert_eq!(&sbuf[16..64], &s_expected[..]);
+
+        // Placed sampler slot with only its 12-byte record initialized (bytes 12..16 uninit).
+        let mut uninit_sampler = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 3];
+        for (i, slot) in uninit_sampler[..12].iter_mut().enumerate() {
+            slot.write((i as u8) ^ 0xA5);
+        }
+        let usbase = uninit_sampler.as_mut_ptr() as u64;
+        copy_simple(std::ptr::null(), 1, usbase + 16, usbase, SAMPLERS);
+        for (i, slot) in uninit_sampler[16..28].iter().enumerate() {
+            // SAFETY: bytes 0..12 were initialized and copied verbatim to 16..28.
+            assert_eq!(unsafe { slot.assume_init_read() }, (i as u8) ^ 0xA5);
+        }
+    }
+
+    #[test]
+    fn batch_heap_preserves_first_match_order_on_overlapping_heaps() {
+        use super::{RangeHeap, batch_heap};
+
+        let p = 0x10_0000u64;
+        // B/A/B overlap: slot 0 & 2 match heap B, slot 1 matches earlier heap A.
+        // Batching B would wrongly skip A, so batch_heap must fall back.
+        let bab = [(p + 32, p + 64, 0xA), (p, p + 96, 0xB)];
+        assert_eq!(batch_heap(&bab, p, p + 96), RangeHeap::Fallback);
+
+        // When the containing heap B comes first, first-match picks B for every slot.
+        let b_first = [(p, p + 96, 0xB), (p + 32, p + 64, 0xA)];
+        assert_eq!(batch_heap(&b_first, p, p + 96), RangeHeap::Single(0xB));
+
+        // Adjacent heaps split the range across two entries -> fall back.
+        let split = [(p, p + 64, 0xA), (p + 64, p + 128, 0xB)];
+        assert_eq!(batch_heap(&split, p + 32, p + 96), RangeHeap::Fallback);
+
+        // Completely disjoint -> skip mirroring.
+        let disjoint = [(p + 128, p + 256, 0xA)];
+        assert_eq!(batch_heap(&disjoint, p, p + 96), RangeHeap::None);
+    }
+
+    #[test]
+    fn mirror_range_handles_empty_and_overflow_inputs() {
+        use super::{host, mirror_range};
+
+        mirror_range(0, 0, 32, host::By::Write);
+        mirror_range(0x1000, 4, 0, host::By::Write);
+        mirror_range(u64::MAX - 16, 2, 32, host::By::Write);
     }
 }
