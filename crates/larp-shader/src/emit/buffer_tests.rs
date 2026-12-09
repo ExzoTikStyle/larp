@@ -1880,4 +1880,85 @@ mod gpu {
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
+
+    /// `v_fmac_f16` applies bit 2 of `v.abs` and `v.neg` to the implicit
+    /// destination accumulator and writes only the selected half (GFX10 has no
+    /// `v_mac_f16` opcode).
+    #[test]
+    fn v_fmac_f16_applies_accumulator_abs_and_neg_modifiers() {
+        let v_fmac_f16 = |opsel: u8, abs: u8, neg: u8| -> [u32; 2] {
+            let w0 = (0x35u32 << 26)
+                | (0x136u32 << 16)
+                | (u32::from(opsel & 0xF) << 11)
+                | (u32::from(abs & 7) << 8);
+            let w1 = (u32::from(neg & 7) << 29) | vgpr(1) as u32 | ((vgpr(2) as u32) << 9);
+            [w0, w1]
+        };
+        let prog = |opsel, abs, neg| {
+            let mut body = vec![vop1(0x001, 0, vgpr(3))]; // v_mov_b32 v0, v3 (initial acc)
+            body.extend(v_fmac_f16(opsel, abs, neg));
+            build_valu_cs(&body)
+        };
+        // a = 2.0h (0x4000), b = 3.0h (0x4200) -> a*b = 6.0h.
+        let cases = [
+            // (opsel, abs, neg, initial v3, expected v0)
+            (0u8, 0u8, 0b100u8, 0x1234_4500u32, 0x1234_3C00u32), // 6 + (-5.0) = +1.0h; hi preserved
+            (0, 0b100, 0, 0x0000_C500, 0x0000_4980),             // 6 + |-5.0| = +11.0h
+            (0, 0b100, 0b100, 0x0000_C500, 0x0000_3C00),         // 6 + (-|-5.0|) = +1.0h
+            (0, 0b100, 0b100, 0x0000_4500, 0x0000_3C00),         // 6 + (-|+5.0|) = +1.0h
+            (0b1000, 0, 0b100, 0x4500_1234, 0x3C00_1234),        // hi half: 6 + (-5.0) = 1.0h; lo kept
+        ];
+        for (opsel, abs, neg, acc, want) in cases {
+            let shader = prog(opsel, abs, neg);
+            let input = [0x4000, 0x4200, acc, 0];
+            run_cases(&shader, &[input], |backend, _, got| {
+                assert_eq!(
+                    got, want,
+                    "{backend}: opsel={opsel:#x} abs={abs:#b} neg={neg:#b} acc={acc:#010x}: got {got:#010x}, want {want:#010x}"
+                );
+            });
+        }
+    }
+
+    /// `v_fmac_f32` / `v_mac_f32` / `v_mac_legacy_f32` apply bit 2 of `v.abs`
+    /// and `v.neg` to the implicit destination accumulator in VOP3 form.
+    #[test]
+    fn v_fmac_f32_applies_accumulator_abs_and_neg_modifiers() {
+        let vop3_mac = |opcode: u32, abs: u8, neg: u8| -> [u32; 2] {
+            let w0 = (0x35u32 << 26) | (opcode << 16) | (u32::from(abs & 7) << 8);
+            let w1 = (u32::from(neg & 7) << 29) | vgpr(1) as u32 | ((vgpr(2) as u32) << 9);
+            [w0, w1]
+        };
+        let prog = |opcode, abs, neg| {
+            let mut body = vec![vop1(0x001, 0, vgpr(3))]; // v_mov_b32 v0, v3 (initial acc)
+            body.extend(vop3_mac(opcode, abs, neg));
+            build_valu_cs(&body)
+        };
+        let opcodes = [
+            ("v_fmac_f32", 0x12bu32),
+            ("v_mac_f32", 0x11fu32),
+            ("v_mac_legacy_f32", 0x106u32),
+        ];
+        // a = 2.0f32, b = 3.0f32 -> a * b = 6.0f32.
+        let cases = [
+            // (abs, neg, initial acc, expected result)
+            (0u8, 0b100u8, 5.0f32, 1.0f32),   // 6 + (-5.0) = +1.0
+            (0b100, 0, -5.0f32, 11.0f32),     // 6 + |-5.0| = +11.0
+            (0b100, 0b100, -5.0f32, 1.0f32),  // 6 + (-|-5.0|) = +1.0
+            (0b100, 0b100, 5.0f32, 1.0f32),   // 6 + (-|+5.0|) = +1.0
+        ];
+        for (name, opcode) in opcodes {
+            for (abs, neg, acc, want) in cases {
+                let shader = prog(opcode, abs, neg);
+                let input = [2.0f32.to_bits(), 3.0f32.to_bits(), acc.to_bits(), 0];
+                let want_bits = want.to_bits();
+                run_cases(&shader, &[input], |backend, _, got| {
+                    assert_eq!(
+                        got, want_bits,
+                        "{backend} ({name}): abs={abs:#b} neg={neg:#b} acc={acc}: got {got:#010x}, want {want_bits:#010x}"
+                    );
+                });
+            }
+        }
+    }
 }

@@ -526,6 +526,80 @@ mod tests {
     }
 
     #[test]
+    fn vop2_fmac_and_mac_never_set_acc_modifiers_while_vop3_decodes_bit2() {
+        let to_bytes =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let decode_first = |words: &[u32]| -> (Instruction, Valu) {
+            let mut prog = words.to_vec();
+            prog.push(0xBF81_0000); // s_endpgm
+            let list = decode(&to_bytes(&prog)).expect("decode");
+            assert_eq!(list.len(), 2, "expected 1 instruction + s_endpgm");
+            let inst = list.into_iter().next().expect("first instruction");
+            let Fields::Valu(v) = inst.fields(false) else {
+                panic!("expected Valu fields, got {:?}", inst.fields(false));
+            };
+            assert_eq!(
+                inst.fields(true),
+                Fields::Valu(v.clone()),
+                "fmac/mac fields must be wave-size invariant"
+            );
+            (inst, v)
+        };
+
+        let opcodes = [
+            (0x006u16, "v_mac_legacy_f32"),
+            (0x01fu16, "v_mac_f32"),
+            (0x02bu16, "v_fmac_f32"),
+            (0x036u16, "v_fmac_f16"),
+        ];
+
+        for (vop2_op, expected_name) in opcodes {
+            // Plain 32-bit VOP2 encoding (`v0, v1, v2`): always `v.abs == 0 && v.neg == 0`.
+            let w0 = (u32::from(vop2_op) << 25) | (2u32 << 9) | 257u32;
+            let (inst, v) = decode_first(&[w0]);
+            assert_eq!(inst.encoding, Encoding::Vop2);
+            assert_eq!(inst.name(), Some(expected_name));
+            assert_eq!(v.abs, 0, "{expected_name} VOP2 must decode abs == 0");
+            assert_eq!(v.neg, 0, "{expected_name} VOP2 must decode neg == 0");
+
+            // VOP2 + literal (`src0 = 0xFF`) and VOP2 + DPP8 (`src0 = 0xE9`) with all-ones
+            // extension word: still `v.abs == 0 && v.neg == 0`.
+            for src0 in [0xFFu32, 0xE9u32] {
+                let w0 = (u32::from(vop2_op) << 25) | (2u32 << 9) | src0;
+                let (inst, v) = decode_first(&[w0, 0xFFFF_FFFF]);
+                assert_eq!(inst.encoding, Encoding::Vop2);
+                assert_eq!(inst.name(), Some(expected_name));
+                assert_eq!(v.abs, 0, "{expected_name} VOP2 src0={src0:#x} abs == 0");
+                assert_eq!(v.neg, 0, "{expected_name} VOP2 src0={src0:#x} neg == 0");
+            }
+
+            // VOP2 + SDWA (`src0 = 0xF9`) and VOP2 + DPP16 (`src0 = 0xFA`) with all-ones
+            // extension word: only bits 0..=1 (`src0`/`src1`) can be set; bit 2 is always 0.
+            for src0 in [0xF9u32, 0xFAu32] {
+                let w0 = (u32::from(vop2_op) << 25) | (2u32 << 9) | src0;
+                let (inst, v) = decode_first(&[w0, 0xFFFF_FFFF]);
+                assert_eq!(inst.encoding, Encoding::Vop2);
+                assert_eq!(inst.name(), Some(expected_name));
+                assert_eq!(v.abs >> 2, 0, "{expected_name} VOP2 src0={src0:#x} abs bit 2 == 0");
+                assert_eq!(v.neg >> 2, 0, "{expected_name} VOP2 src0={src0:#x} neg bit 2 == 0");
+            }
+
+            // 64-bit VOP3 encoding (`0x100 + vop2_op`): bit 2 of `v.abs`/`v.neg` carries the
+            // implicit src2 accumulator modifiers.
+            let vop3_op = 0x100u32 + u32::from(vop2_op);
+            for (abs, neg) in [(0u8, 0u8), (0b100, 0), (0, 0b100), (0b100, 0b100)] {
+                let w0 = (0x35u32 << 26) | (vop3_op << 16) | (u32::from(abs) << 8);
+                let w1 = (u32::from(neg) << 29) | 257u32 | (258u32 << 9);
+                let (inst, v) = decode_first(&[w0, w1]);
+                assert_eq!(inst.encoding, Encoding::Vop3);
+                assert_eq!(inst.name(), Some(expected_name));
+                assert_eq!(v.abs, abs, "{expected_name} VOP3 abs mismatch");
+                assert_eq!(v.neg, neg, "{expected_name} VOP3 neg mismatch");
+            }
+        }
+    }
+
+    #[test]
     fn scan_features_detects_bvh_perm_movrel_and_backward_branch_fail_closed() {
         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
 
