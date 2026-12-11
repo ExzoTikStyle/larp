@@ -871,7 +871,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, effects: &[Effect], changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -1290,7 +1290,7 @@ impl Module {
                         let yes = self.bool(true);
                         self.insts[i as usize].op = Op::Bin(Bin::Xor, c, yes);
                         *changed = true;
-                        return self.simplify(i, changed);
+                        return self.simplify(i, effects, changed);
                     }
                     if !self.is_undef(c) {
                         // `select(c, !c, f)` / `select(c, and(!c, x), f)` -> `and(!c, f)`
@@ -1315,7 +1315,7 @@ impl Module {
                         {
                             self.insts[i as usize].op = Op::Bin(Bin::And, not_c, f);
                             *changed = true;
-                            return self.simplify(i, changed);
+                            return self.simplify(i, effects, changed);
                         }
                         // `select(c, t, !c)` / `select(c, t, or(!c, x))` -> `or(t, !c)`
                         // (zero-alloc: `!c` already exists).
@@ -1339,24 +1339,26 @@ impl Module {
                         {
                             self.insts[i as usize].op = Op::Bin(Bin::Or, t, not_c);
                             *changed = true;
-                            return self.simplify(i, changed);
+                            return self.simplify(i, effects, changed);
                         }
                     }
-                    if f_false && !self.is_undef(t) {
+                    // A strict Boolean operation would also observe the
+                    // unselected arm. Keep a select when that can be poison.
+                    if f_false && (t == c || guarded_facts::is_poison_free_cone(self, effects, t, 8)) {
                         if t == c {
                             return Some(c);
                         }
                         self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
                         *changed = true;
-                        return self.simplify(i, changed);
+                        return self.simplify(i, effects, changed);
                     }
-                    if t_true && !self.is_undef(f) {
+                    if t_true && (f == c || guarded_facts::is_poison_free_cone(self, effects, f, 8)) {
                         if f == c {
                             return Some(c);
                         }
                         self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
                         *changed = true;
-                        return self.simplify(i, changed);
+                        return self.simplify(i, effects, changed);
                     }
                 }
                 if self.types[ty.0 as usize] == TypeDef::Float
@@ -1936,7 +1938,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, effects, &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -5212,7 +5214,8 @@ mod tests {
         let consts_before = k2.m.consts.len();
         let mut changed = false;
         let V::Inst(bc_id) = bc_sel else { unreachable!() };
-        assert_eq!(k2.m.simplify(bc_id, &mut changed), None);
+        let effects = k2.m.effects();
+        assert_eq!(k2.m.simplify(bc_id, &effects, &mut changed), None);
         assert!(!changed, "sNaN second arm must not fold");
         assert_eq!(
             k2.m.consts.len(),
@@ -7449,32 +7452,38 @@ mod tests {
             m.write();
         }
 
-        // Direct `and(g, select(g, icmp(fptosi(x), 0), false))`: must keep select.
-        let Kit { mut m, b, reads, writes } = kit();
-        let (i32t, f32t) = (m.int(32), m.float());
-        let (z, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
-        let r0 = m.call(b, reads, vec![z, k1]);
-        let r1 = m.call(b, reads, vec![z, k2]);
-        let g = m.cmp(b, pred::NE, r0, z);
-        let xf = m.cast(b, Cast::Bitcast, r1, f32t);
-        let conv = m.cast(b, Cast::FpToSi, xf, i32t);
-        let cmp = m.cmp(b, pred::NE, conv, z);
-        let bf = m.bool(false);
-        let inner = m.select(b, g, cmp, bf);
-        let cond = m.bin(b, Bin::And, g, inner);
-        let (t_blk, f_blk) = (m.new_block(), m.new_block());
-        m.terminate(b, Term::CondBr(cond, t_blk, f_blk));
-        m.call(t_blk, writes, vec![k1, z]);
-        m.terminate(t_blk, Term::Ret);
-        m.call(f_blk, writes, vec![z, z]);
-        m.terminate(f_blk, Term::Ret);
+        // A strict boolean operation must not expose an unselected poison arm.
+        for use_or in [true, false] {
+            let Kit { mut m, b, reads, writes } = kit();
+            let (i32t, f32t) = (m.int(32), m.float());
+            let (z, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
+            let r0 = m.call(b, reads, vec![z, k1]);
+            let r1 = m.call(b, reads, vec![z, k2]);
+            let g = m.cmp(b, pred::NE, r0, z);
+            let xf = m.cast(b, Cast::Bitcast, r1, f32t);
+            let conv = m.cast(b, Cast::FpToSi, xf, i32t);
+            let cmp = m.cmp(b, pred::NE, conv, z);
+            let fixed = m.bool(use_or);
+            let (op, inner) = if use_or {
+                (Bin::Or, m.select(b, g, fixed, cmp))
+            } else {
+                (Bin::And, m.select(b, g, cmp, fixed))
+            };
+            let cond = m.bin(b, op, g, inner);
+            let (t_blk, f_blk) = (m.new_block(), m.new_block());
+            m.terminate(b, Term::CondBr(cond, t_blk, f_blk));
+            m.call(t_blk, writes, vec![k1, z]);
+            m.terminate(t_blk, Term::Ret);
+            m.call(f_blk, writes, vec![z, z]);
+            m.terminate(f_blk, Term::Ret);
 
-        m.optimise(FOLD | DEAD);
-        assert!(
-            m.blocks[b].body.iter().any(|&i| matches!(m.insts[i as usize].op, Op::Select(..))),
-            "direct and(g, select(g, icmp(fptosi(x), 0), false)) must keep select"
-        );
-        m.write();
+            m.optimise(FOLD | DEAD);
+            assert!(
+                m.blocks[b].body.iter().any(|&i| matches!(m.insts[i as usize].op, Op::Select(..))),
+                "use_or={use_or}: direct boolean fold must keep the select guarding fptosi"
+            );
+            m.write();
+        }
     }
 
     #[test]

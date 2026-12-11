@@ -272,7 +272,7 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
     }
 }
 
-fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool {
+pub(super) fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool {
     match v {
         V::Global(_) | V::Func(_) => true,
         V::Const(c) => {
