@@ -1344,7 +1344,9 @@ impl Module {
                     }
                     // A strict Boolean operation would also observe the
                     // unselected arm. Keep a select when that can be poison.
-                    if f_false && (t == c || guarded_facts::is_poison_free_cone(self, effects, t, 8)) {
+                    if f_false
+                        && (t == c || guarded_facts::is_poison_free_for_strict_fold(self, effects, t))
+                    {
                         if t == c {
                             return Some(c);
                         }
@@ -1352,7 +1354,9 @@ impl Module {
                         *changed = true;
                         return self.simplify(i, effects, changed);
                     }
-                    if t_true && (f == c || guarded_facts::is_poison_free_cone(self, effects, f, 8)) {
+                    if t_true
+                        && (f == c || guarded_facts::is_poison_free_for_strict_fold(self, effects, f))
+                    {
                         if f == c {
                             return Some(c);
                         }
@@ -4034,6 +4038,22 @@ mod tests {
         }
     }
 
+    fn defined_bool_inputs(k: &mut Kit) -> [V; 2] {
+        // Unlike a buffer read, these math calls have defined inputs and
+        // results. Keep their results symbolic in this optimizer test.
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+        k.m.ptr(ty);
+        let fabs = k.m.function("dx.op.unary.f32", ty, Some(Attr::ReadNone), false);
+        let opcode = k.m.i32(6);
+        let zero = k.m.f32(0.0f32.to_bits());
+        [-1.0f32, 0.0].map(|input| {
+            let input = k.m.f32(input.to_bits());
+            let value = k.m.call(k.b, fabs, vec![opcode, input]);
+            k.m.cmp(k.b, pred::ONE, value, zero)
+        })
+    }
+
     fn stores(m: &Module, b: usize) -> Vec<Vec<V>> {
         m.blocks[b]
             .body
@@ -5432,10 +5452,8 @@ mod tests {
         let (bt, bf, bu) = (k.m.bool(true), k.m.bool(false), k.m.undef(i1t));
         let x = k.m.call(k.b, k.reads, vec![k0, k0]);
         let y = k.m.call(k.b, k.reads, vec![k0, k1]);
-        let z = k.m.call(k.b, k.reads, vec![k1, k0]);
         let c = k.m.cmp(k.b, pred::NE, x, k0);
-        let t = k.m.cmp(k.b, pred::NE, y, k0);
-        let f = k.m.cmp(k.b, pred::NE, z, k0);
+        let [t, f] = defined_bool_inputs(&mut k);
 
         let s_not = k.m.select(k.b, c, bf, bt);
         let s_and = k.m.select(k.b, c, t, bf);
@@ -6155,15 +6173,12 @@ mod tests {
         // 2. Zero-alloc simplify() select i1 rules (FOLD | DEAD, zero new inst allocations).
         let mut k2 = kit();
         let i1t = k2.m.int(1);
-        let (q0, q1, q2, q3) = (k2.m.i32(0), k2.m.i32(1), k2.m.i32(2), k2.m.i32(3));
+        let (q0, q1, q3) = (k2.m.i32(0), k2.m.i32(1), k2.m.i32(3));
         let (qt, qu) = (k2.m.bool(true), k2.m.undef(i1t));
         let v0 = k2.m.call(k2.b, k2.reads, vec![q0, q0]);
-        let v1 = k2.m.call(k2.b, k2.reads, vec![q0, q1]);
-        let v2 = k2.m.call(k2.b, k2.reads, vec![q0, q2]);
         let v3 = k2.m.call(k2.b, k2.reads, vec![q0, q3]);
         let sc = k2.m.cmp(k2.b, pred::NE, v0, q0);
-        let sa = k2.m.cmp(k2.b, pred::NE, v1, q0);
-        let sb = k2.m.cmp(k2.b, pred::NE, v2, q0);
+        let [sa, sb] = defined_bool_inputs(&mut k2);
         let sx = k2.m.cmp(k2.b, pred::NE, v3, q0);
         let not_sc = k2.m.bin(k2.b, Bin::Xor, sc, qt);
 
@@ -7484,6 +7499,35 @@ mod tests {
             );
             m.write();
         }
+    }
+
+    #[test]
+    fn boolean_select_does_not_expose_poison_loaded_from_group_memory() {
+        let Kit { mut m, b, reads, writes } = kit();
+        let (i32t, f32t) = (m.int(32), m.float());
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let flag = m.call(b, reads, vec![zero, one]);
+        let input = m.call(b, reads, vec![zero, two]);
+        let condition = m.cmp(b, pred::NE, flag, zero);
+        let input = m.cast(b, Cast::Bitcast, input, f32t);
+        let converted = m.cast(b, Cast::FpToSi, input, i32t);
+        let shared = m.global("shared", i32t, 3);
+        m.store(b, shared, converted);
+        let loaded = m.load(b, shared);
+        let rhs = m.cmp(b, pred::NE, loaded, zero);
+        let otherwise = m.bool(false);
+        let selected = m.select(b, condition, rhs, otherwise);
+        let (yes, no) = (m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(selected, yes, no));
+        m.call(yes, writes, vec![one, zero]);
+        m.terminate(yes, Term::Ret);
+        m.call(no, writes, vec![zero, zero]);
+        m.terminate(no, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+
+        assert!(select_operands(&m, selected).is_some());
+        m.write();
     }
 
     #[test]

@@ -272,7 +272,13 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
     }
 }
 
-pub(super) fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool {
+/// A strict rewrite can expose a value that the original select masked.
+/// Loads and read-only calls do not guarantee a defined result.
+pub(super) fn is_poison_free_for_strict_fold(m: &Module, effects: &[Effect], v: V) -> bool {
+    is_poison_free_cone(m, effects, v, 8, false)
+}
+
+fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8, assume_defined_reads: bool) -> bool {
     match v {
         V::Global(_) | V::Func(_) => true,
         V::Const(c) => {
@@ -284,13 +290,13 @@ pub(super) fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u
             }
             let inst = &m.insts[id as usize];
             match &inst.op {
-                Op::Load(_) => true,
-                Op::Call(f, _) if effects[*f as usize] == Effect::Reads => true,
+                Op::Load(_) => assume_defined_reads,
+                Op::Call(f, _) if effects[*f as usize] == Effect::Reads => assume_defined_reads,
                 _ if can_propagate(m, &m.funcs, effects, id) => {
                     let mut ok = true;
                     for_each_operand(&inst.op, |op_v| {
                         if ok {
-                            ok = is_poison_free_cone(m, effects, op_v, depth - 1);
+                            ok = is_poison_free_cone(m, effects, op_v, depth - 1, assume_defined_reads);
                         }
                     });
                     ok
@@ -356,7 +362,7 @@ impl Module {
             if let Some((a, b)) = is_i1_and(self, i) {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
                 push(&mut demand, &mut in_work, &mut work, first, d);
-                let sd = if is_poison_free_cone(self, &effects, second, 8) {
+                let sd = if is_poison_free_cone(self, &effects, second, 8, true) {
                     arm_true(&self.insts, d, first)
                 } else {
                     d
@@ -457,7 +463,7 @@ impl Module {
                 if let Some((a, b2)) = is_i1_and(self, i) {
                     let (a_first, first, second) =
                         if a <= b2 { (true, a, b2) } else { (false, b2, a) };
-                    let sd = if is_poison_free_cone(self, &effects, second, 8) {
+                    let sd = if is_poison_free_cone(self, &effects, second, 8, true) {
                         arm_true(&self.insts, d, first)
                     } else {
                         d
