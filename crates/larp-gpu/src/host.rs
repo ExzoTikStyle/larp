@@ -11758,12 +11758,15 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
+        }
+        // One exchanged with no drain's copies behind it waited behind the
+        // handle's entry: it is the entry from here on, before the handles'
+        // slots are made again below.
+        let batch: Vec<(u64, &std::sync::Arc<Hosted>)> = shows.iter().map(|(handle, hosted)| (*handle, hosted)).collect();
+        crate::texevents::handle_sent_batch(&batch);
+        for (handle, _) in &shows {
             // A loaded handle's upload is on the queue ahead of anything
             // sent from here on (`crate::mips::level_image`).
             crate::mips::sent(*handle);
@@ -12985,6 +12988,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
+            crate::descriptor::wake_slot_upkeep_after_landing();
             presents_landed(last);
         }
         self.log_messages();
@@ -20482,6 +20486,14 @@ impl Drop for SweepGuard<'_> {
     }
 }
 
+/// Serializes tests that touch the process-wide retirement queue and the
+/// submission counts it goes by: `execute_own_retirement_tests` asserts exact
+/// queue lengths, and a GPU test that replaces a slot's resource retires one.
+#[cfg(test)]
+pub(crate) fn test_retirement_lock() -> std::sync::MutexGuard<'static, ()> {
+    execute_own_retirement_tests::LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
@@ -20491,7 +20503,7 @@ mod execute_own_retirement_tests {
 
     use super::*;
 
-    static LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static LOCK: Mutex<()> = Mutex::new(());
 
     pub(super) struct StateGuard {
         _lock: std::sync::MutexGuard<'static, ()>,

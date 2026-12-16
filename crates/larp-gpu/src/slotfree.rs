@@ -16,8 +16,10 @@
 //! list sent before reads the texture's piece of the heap as it was left.
 //!
 //! So the push waits: [`defer`] (from the detour of `desc_view_pool_free`,
-//! on the title's thread) queues the slot, and it is pushed ([`send`], and
-//! at each later free) when [`FRAMES`] frames have begun since and every
+//! on the title's thread) queues the slot, and it is pushed (by the
+//! slot-upkeep worker after a landing, [`send_landed`], or by the submitting
+//! thread where that worker does not come to it, [`send`], and at each later
+//! free) when [`FRAMES`] frames have begun since and every
 //! submission started by then has finished. The frames counted are the
 //! title's submit thread's (`crate::frame::current`: the frame-begin items it
 //! has processed), not its render thread's, and a frame's lists are all
@@ -41,7 +43,7 @@
 //! (`crate::texevents::freed_held`), for the lists above, which may run up to
 //! the push, and a slot freed while it held a buffer view keeps that view and
 //! its stride (`crate::descriptor::view_slot_freeing`). Just before the push
-//! [`send`] ends those holds: any slot still keeping a host resource is made
+//! [`end_holds`] ends those holds: any slot still keeping a host resource is made
 //! from its record, null, and a buffer view slot is queued for the next pass
 //! (`crate::texevents::slot_returning`, `crate::descriptor::view_slot_returning`). After
 //! the push the pool may give the slot to a view on any thread at once, and
@@ -59,7 +61,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -68,6 +70,16 @@ const FRAMES: u64 = 3;
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
+
+/// Slots waiting from which the submitting thread pushes the ready ones
+/// itself ([`send`]), well before [`LIMIT`] has any pushed early.
+const NEAR_LIMIT: usize = LIMIT - LIMIT / 4;
+
+/// Frames past [`FRAMES`] the oldest slot may wait, ready, for the
+/// slot-upkeep worker: then the submitting thread pushes the ready ones
+/// itself, so that a worker that does not get to run keeps no texture of a
+/// freed slot on the card.
+const WORKER_FRAMES: u64 = 8;
 
 struct Waiting {
     slot: u64,
@@ -87,6 +99,28 @@ struct Queue {
     stamped: usize,
 }
 
+/// Slots whose wait is over, taken off [`Queue`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Taken {
+    /// The slots, oldest first.
+    ready: Vec<u64>,
+    /// How many of them go early, for [`LIMIT`].
+    early: u64,
+    /// The frames they waited, added up.
+    waited_frames: u64,
+}
+
+/// What the submitting thread does about the waiting slots ([`Queue::submit`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Submit {
+    /// None can go back yet.
+    Wait,
+    /// Some can: the slot-upkeep worker is told.
+    Tell,
+    /// It pushes these itself.
+    Push(Taken),
+}
+
 impl Queue {
     const fn new() -> Self {
         Self {
@@ -99,12 +133,8 @@ impl Queue {
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
     }
 
-    /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
-        if self.entries.is_empty() {
-            return (Vec::new(), 0, 0);
-        }
+    /// Stamps newly eligible entries starting at `self.stamped`.
+    fn stamp(&mut self, frame: u64, started: u64) {
         // Oldest first, so the frames and the stamps rise along the queue.
         let stamp_value = started.max(1);
         while let Some(w) = self.entries.get_mut(self.stamped) {
@@ -114,31 +144,82 @@ impl Queue {
             w.stamp = stamp_value;
             self.stamped += 1;
         }
-        let mut ready = Vec::new();
-        let mut early = 0u64;
-        let mut waited_frames = 0u64;
+    }
+
+    /// Stamps what can be ([`Queue::stamp`]), then says what the submitting
+    /// thread does about the entries: with the slot-upkeep worker `serving`,
+    /// those whose wait is over are left to it, but for a queue near
+    /// [`LIMIT`] or an oldest entry left [`WORKER_FRAMES`] too long.
+    fn submit(&mut self, serving: bool, frame: u64, started: u64, finished: u64) -> Submit {
+        self.stamp(frame, started);
+        let Some(oldest) = self.entries.front() else { return Submit::Wait };
+        let ready = oldest.stamp != 0 && finished >= oldest.stamp;
+        let late = ready && frame >= oldest.frame.saturating_add(FRAMES + WORKER_FRAMES);
+        if !serving || late || self.entries.len() >= NEAR_LIMIT {
+            return Submit::Push(self.take_ready(frame, started, finished));
+        }
+        if ready { Submit::Tell } else { Submit::Wait }
+    }
+
+    /// Stamps what can be ([`Queue::stamp`]) and drains all entries whose wait
+    /// is over (or that exceed `LIMIT`).
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> Taken {
+        self.stamp(frame, started);
+        let mut taken = Taken::default();
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             let was_stamped = w.stamp != 0;
-            early += u64::from(over && (!was_stamped || finished < w.stamp));
-            waited_frames += frame.saturating_sub(w.frame);
-            ready.push(w.slot);
+            taken.early += u64::from(over && (!was_stamped || finished < w.stamp));
+            taken.waited_frames += frame.saturating_sub(w.frame);
+            taken.ready.push(w.slot);
             self.entries.pop_front();
             if was_stamped {
                 self.stamped -= 1;
             }
         }
-        (ready, early, waited_frames)
+        taken
     }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-/// Lock-free mirror of `!QUEUE.entries.is_empty()` so [`send`] skips locking
-/// `QUEUE` when idle.
-static HAS_WAITING: AtomicBool = AtomicBool::new(false);
+/// How many slots [`QUEUE`] holds, written under its lock, so that [`send`]
+/// and a landing ([`any_waiting`]) leave the lock alone when it holds none.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs `f` on [`QUEUE`] under its lock with the clock the waits go by: the
+/// frames begun, and the submissions started and finished.
+fn with_queue<R>(f: impl FnOnce(&mut Queue, u64, u64, u64) -> R) -> R {
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    // The frame is loaded before the submissions, which any thread here may
+    // find moving: a stamp is to hold every one started before that frame
+    // began ([`FRAMES`]).
+    fence(Acquire);
+    let (started, finished) = (crate::host::started(), crate::host::finished());
+    let out = f(&mut q, frame, started, finished);
+    // Release: pairs with the Acquire load in `any_waiting`, so a thread that
+    // reads a count finds the slots under the lock.
+    QUEUED.store(q.entries.len(), Release);
+    out
+}
+
+/// Whether any freed slot waits for its push, with no lock taken.
+pub(crate) fn any_waiting() -> bool {
+    // Acquire: pairs with the Release store in `with_queue`.
+    QUEUED.load(Acquire) > 0
+}
+
+/// Runs `f` while one slot waits. The caller holds
+/// `crate::texevents::HOLDS_TEST_LOCK`.
+#[cfg(test)]
+pub(crate) fn test_waiting(f: impl FnOnce()) {
+    with_queue(|q, frame, _, _| q.push(0x1000, frame));
+    f();
+    with_queue(|q, _, _, _| *q = Queue::new());
+}
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -201,52 +282,93 @@ pub fn defer(slot: u64) {
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::frame::current();
+    let taken = with_queue(|q, frame, started, finished| {
         q.push(slot, frame);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
-        let out = if push != 0 {
-            let (started, finished) = (crate::host::started(), crate::host::finished());
-            q.take_ready(frame, started, finished)
-        } else {
-            (Vec::new(), 0, 0)
-        };
-        HAS_WAITING.store(!q.entries.is_empty(), Release);
-        out
-    };
-    if push != 0 {
-        finish_send(push, ready, early, waited_frames);
+        (push != 0).then(|| q.take_ready(frame, started, finished))
+    });
+    if let Some(taken) = taken {
+        finish_send(push, taken, end_holds);
     }
 }
 
-/// Pushes the slots whose wait is over (module comment), each after the
-/// layer's hold on its host slot is ended; from [`defer`] and once a
-/// submission (`Host::submit`). The holds are ended outside the queue's
-/// lock: ending one takes the registry's lock and makes the host slot.
+/// Once a submission (`Host::submit`): stamps the slots that have waited
+/// their frames, and leaves the ready ones to the slot-upkeep worker
+/// (`crate::descriptor` `upkeep`), which is told of them in case no landing
+/// told it. Without that worker, or where it does not keep up
+/// ([`Queue::submit`]), they are pushed here.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
-    if push == 0 || !HAS_WAITING.load(Acquire) {
+    if push == 0 || !any_waiting() {
         return;
     }
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-            return;
+    let serving = crate::descriptor::slot_upkeep_serving();
+    match with_queue(|q, frame, started, finished| q.submit(serving, frame, started, finished)) {
+        Submit::Wait => {}
+        Submit::Tell => crate::descriptor::wake_slot_upkeep_after_landing(),
+        Submit::Push(taken) => {
+            if serving {
+                PUSHED_AT_SUBMIT.fetch_add(taken.ready.len() as u64, Relaxed);
+            }
+            finish_send(push, taken, end_holds);
         }
-        let frame = crate::frame::current();
-        let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.take_ready(frame, started, finished);
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-        }
-        out
-    };
-    finish_send(push, ready, early, waited_frames);
+    }
 }
 
-fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+/// Pushes the slots whose wait is over, on the slot-upkeep worker. The worker
+/// clones `Arc<HostHeap>` under a brief `SHADER_HEAPS` read and releases both
+/// `SHADER_HEAPS` and the slot's stripe before any host D3D12 null-view write;
+/// no lock is held over the title `push` call either.
+pub(crate) fn send_landed() {
+    let push = PUSH.load(Relaxed);
+    if push == 0 || !any_waiting() {
+        return;
+    }
+    let taken = with_queue(|q, frame, started, finished| q.take_ready(frame, started, finished));
+    finish_send(push, taken, end_holds_on_worker);
+}
+
+/// Worker-side equivalent of [`end_holds`]: reads and reserves the slot under
+/// `SHADER_HEAPS` (read) + `made_locks`, then releases both before any host
+/// D3D12 null-view write (with `Arc<HostHeap>` pinning the destination heap).
+fn end_holds_on_worker(slot: u64) {
+    let freed = crate::texevents::take_freed_hold(slot);
+    crate::descriptor::clear_returning_slot_alive(slot, freed.is_some());
+    drop(freed);
+}
+
+/// Slots the submitting thread pushed although the slot-upkeep worker runs
+/// ([`Queue::submit`]), since the last line.
+static PUSHED_AT_SUBMIT: AtomicU64 = AtomicU64::new(0);
+
+/// [`PUSHED_AT_SUBMIT`], taken for the worker's periodic line
+/// (`crate::descriptor` `upkeep`).
+pub(crate) fn take_pushed_at_submit() -> u64 {
+    PUSHED_AT_SUBMIT.swap(0, Relaxed)
+}
+
+/// Ends the layer's holds on the host slot of the title slot at `slot`, which
+/// is about to go back to the pool.
+fn end_holds(slot: u64) {
+    crate::texevents::slot_returning(slot);
+    crate::descriptor::view_slot_returning(slot);
+}
+
+/// Gives each of `ready` back with `push`, after `end` has ended its holds:
+/// once the pool has the slot, a view written there on another thread is made
+/// at once and must find no hold.
+fn give_back(ready: Vec<u64>, end: impl Fn(u64), push: impl Fn(u64)) {
+    for slot in ready {
+        end(slot);
+        push(slot);
+    }
+}
+
+/// Pushes the slots `taken` off the queue with the title's function at `push`,
+/// each after `end` has ended its holds. Outside the queue's lock: ending a
+/// hold takes the registry's lock and makes the host slot.
+fn finish_send(push: usize, taken: Taken, end: impl Fn(u64)) {
+    let Taken { ready, early, waited_frames } = taken;
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
@@ -273,13 +395,9 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
+    give_back(ready, end, |slot| {
         push(slot);
-    }
+    });
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
@@ -384,9 +502,9 @@ mod tests {
         frame: u64,
         started: u64,
         finished: u64,
-    ) -> (Vec<u64>, u64, u64) {
+    ) -> Taken {
         if q.is_empty() {
-            return (Vec::new(), 0, 0);
+            return Taken::default();
         }
         for w in q.iter_mut() {
             if w.stamp != 0 {
@@ -410,7 +528,7 @@ mod tests {
             ready.push(w.slot);
             q.pop_front();
         }
-        (ready, early, waited_frames)
+        Taken { ready, early, waited_frames }
     }
 
     #[test]
@@ -476,7 +594,7 @@ mod tests {
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
-        assert_eq!(got.1, 11);
+        assert_eq!(got.early, 11);
         assert_eq!(fast.stamped, 0);
         check_invariant(&fast, &reference);
 
@@ -495,9 +613,128 @@ mod tests {
         let got = fast.take_ready(frame, started, finished);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
-        assert_eq!(got.1, 5);
+        assert_eq!(got.early, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+    }
+
+    /// A queue of `n` slots freed at frame 1.
+    fn freed_at_one(n: usize) -> Queue {
+        let mut q = Queue::new();
+        for i in 0..n {
+            q.push(0x1000 + i as u64 * 0x20, 1);
+        }
+        q
+    }
+
+    /// With the worker running the submitting thread stamps, and tells the
+    /// worker once a slot can go back; without it, the same slots are pushed
+    /// there and then.
+    #[test]
+    fn the_submitting_thread_leaves_ready_slots_to_a_running_worker() {
+        let mut q = freed_at_one(3);
+        assert_eq!(q.submit(true, 1 + FRAMES - 1, 7, 7), Submit::Wait, "too few frames");
+        assert_eq!(q.stamped, 0);
+        assert_eq!(q.submit(true, 1 + FRAMES, 7, 6), Submit::Wait, "submission 7 is not finished");
+        assert_eq!(q.stamped, 3, "stamped though the worker pushes them");
+        // Submissions started since do not move the stamp.
+        assert_eq!(q.submit(true, 1 + FRAMES, 9, 7), Submit::Tell);
+        assert_eq!(q.entries.len(), 3, "left to the worker");
+        let Submit::Push(taken) = q.submit(false, 1 + FRAMES, 9, 7) else { panic!("no worker: pushed here") };
+        assert_eq!((taken.ready, taken.early), (vec![0x1000, 0x1020, 0x1040], 0));
+        assert_eq!(q.submit(true, 1 + FRAMES, 9, 7), Submit::Wait, "nothing waits");
+    }
+
+    /// A worker that does not come to a ready slot loses it to the submitting
+    /// thread; a slot whose lists have not finished is no reason to.
+    #[test]
+    fn a_ready_slot_left_too_long_is_pushed_by_the_submitting_thread() {
+        let mut q = freed_at_one(2);
+        let late = 1 + FRAMES + WORKER_FRAMES;
+        assert_eq!(q.submit(true, late, 7, 6), Submit::Wait, "late, but its lists run");
+        assert_eq!(q.submit(true, late - 1, 7, 7), Submit::Tell, "ready, and not late yet");
+        let Submit::Push(taken) = q.submit(true, late, 7, 7) else { panic!("ready and late: pushed here") };
+        assert_eq!((taken.ready.len(), taken.early), (2, 0));
+    }
+
+    /// Near the limit the submitting thread pushes what is ready, and past it
+    /// the oldest whether ready or not, worker or no worker.
+    #[test]
+    fn the_limit_has_slots_pushed_early_with_a_worker_running_too() {
+        let mut q = freed_at_one(NEAR_LIMIT - 1);
+        assert_eq!(q.submit(true, 1, 7, 6), Submit::Wait, "below the limits");
+        q.push(0x10, 1);
+        let Submit::Push(near) = q.submit(true, 1, 7, 6) else { panic!("near the limit: pushed here") };
+        assert_eq!(near, Taken::default(), "none is ready, none goes early");
+        while q.entries.len() < LIMIT + 5 {
+            q.push(0x20, 1);
+        }
+        let Submit::Push(past) = q.submit(true, 1, 7, 6) else { panic!("past the limit: pushed here") };
+        assert_eq!((past.ready.len(), past.early), (5, 5));
+        assert_eq!(past.ready[0], 0x1000, "the oldest first");
+        assert_eq!(q.entries.len(), LIMIT);
+    }
+
+    /// [`any_waiting`] follows the queue, with no lock taken.
+    #[test]
+    fn the_count_of_waiting_slots_follows_the_queue() {
+        let _waiting = crate::texevents::HOLDS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!any_waiting());
+        test_waiting(|| {
+            // (Another thread has the queue: the look ends all the same.)
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(any_waiting());
+        });
+        assert!(!any_waiting());
+    }
+
+    /// A slot's holds have ended by the time the title's pool has it.
+    #[test]
+    fn each_slot_loses_its_holds_before_the_pool_has_it() {
+        let told = std::cell::RefCell::new(Vec::new());
+        give_back(
+            vec![5, 9],
+            |slot| told.borrow_mut().push(("ended", slot)),
+            |slot| told.borrow_mut().push(("pushed", slot)),
+        );
+        assert_eq!(*told.borrow(), [("ended", 5), ("pushed", 5), ("ended", 9), ("pushed", 9)]);
+    }
+
+    /// The worker and the submitting thread take slots off one queue while a
+    /// clock runs: each slot goes once, none is left, and the count of stamped
+    /// ones holds.
+    #[test]
+    fn two_takers_have_each_slot_once() {
+        const SLOTS: u64 = 4000;
+        let mut q = Queue::new();
+        for i in 0..SLOTS {
+            // Eight a frame, so that a look at the queue finds a few ready.
+            q.push(0x1000 + i * 0x20, i / 8);
+        }
+        let shared = Mutex::new((q, 0u64));
+        let take = || {
+            let mut got = Vec::new();
+            loop {
+                let mut shared = shared.lock().unwrap();
+                let (q, clock) = &mut *shared;
+                if q.entries.is_empty() {
+                    return got;
+                }
+                *clock += 1;
+                let taken = q.take_ready(*clock, *clock, clock.saturating_sub(2));
+                assert_eq!(taken.early, 0);
+                got.extend(taken.ready);
+            }
+        };
+        let mut all = std::thread::scope(|s| {
+            let other = s.spawn(take);
+            let mut got = take();
+            got.extend(other.join().unwrap());
+            got
+        });
+        all.sort_unstable();
+        assert!(all.into_iter().eq((0..SLOTS).map(|i| 0x1000 + i * 0x20)));
+        assert_eq!(shared.into_inner().unwrap().0.stamped, 0);
     }
 
     #[test]
@@ -524,8 +761,7 @@ mod tests {
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
             old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
-            let (ready, _, _) = ref_take_ready(&mut old, 4, 10, 9);
-            std::hint::black_box(ready);
+            std::hint::black_box(ref_take_ready(&mut old, 4, 10, 9));
         }
         let old_dt = t0.elapsed();
 
@@ -533,8 +769,7 @@ mod tests {
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
             fast.push(s, 4);
-            let (ready, _, _) = fast.take_ready(4, 10, 9);
-            std::hint::black_box(ready);
+            std::hint::black_box(fast.take_ready(4, 10, 9));
         }
         let new_dt = t1.elapsed();
 
