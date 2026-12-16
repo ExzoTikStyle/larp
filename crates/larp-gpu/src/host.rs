@@ -5824,11 +5824,222 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
+/// Views of twins the pass reads in its primary shader-visible heap.
+/// Slots are leased per recording (`PlaneSlotPool` / `PlaneSlotsLease`)
+/// and returned only after GPU completion via `Deferred::clear` + `retire`;
+/// if all `PLANE_VIEWS` primary slots are in flight, remaining subresources
+/// spill to an on-demand overflow descriptor heap held by the same lease so
+/// no mip or slice is ever skipped.
 const PLANE_VIEWS: u32 = 256;
+
+/// Overflow fallback counters for [`record_plane_pass`]:
+/// `[0]` overflow heaps allocated, `[1]` subresource draws served via overflow.
+static PLANE_OVERFLOW: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// On-demand shader-visible descriptor heap allocated when all
+/// [`PLANE_VIEWS`] primary slots are still in flight.
+struct PlaneOverflowHeap {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    #[cfg(feature = "diagnostics")]
+    step: u32,
+    #[cfg(feature = "diagnostics")]
+    count: u32,
+}
+
+// SAFETY: D3D12 descriptor heaps are free-threaded COM interfaces.
+unsafe impl Send for PlaneOverflowHeap {}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for PlaneOverflowHeap {
+    fn drop(&mut self) {
+        for i in 0..self.count {
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.cpu + (u64::from(i) * u64::from(self.step)) as usize,
+            };
+            crate::shows::wrote(cpu, None, "a pass's overflow heap was retired");
+        }
+    }
+}
+
+/// Pool of primary descriptor slot indices (`0..capacity`) for [`PlanePass`].
+///
+/// Slots handed out through [`PlaneSlotPool::acquire_plan`] stay reserved until
+/// their [`PlaneSlotsLease`] is dropped (via `Deferred::clear` or list drop)
+/// and retired past any in-flight host GPU submission ([`retire`]).
+struct PlaneSlotPool {
+    capacity: u32,
+    free: Mutex<std::collections::VecDeque<u32>>,
+}
+
+impl PlaneSlotPool {
+    fn new(capacity: u32) -> Self {
+        Self {
+            capacity,
+            free: Mutex::new((0..capacity).collect()),
+        }
+    }
+
+    /// Takes up to `count` free primary slot indices under a single short lock
+    /// and releases the lock immediately before returning.
+    fn take_up_to(&self, count: usize) -> Vec<u32> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let take = count.min(free.len());
+        let mut slots = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(slot) = free.pop_front() {
+                slots.push(slot);
+            }
+        }
+        slots
+    }
+
+    /// Returns previously leased slots once no GPU submission can still read them.
+    fn return_slots(&self, slots: impl IntoIterator<Item = u32>) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots {
+            debug_assert!(slot < self.capacity);
+            free.push_back(slot);
+        }
+    }
+
+    /// Reserves up to `total` primary slots from `self` (releasing the pool
+    /// mutex first) and, if `total` exceeds the free primary slots, invokes
+    /// `make_overflow` with no pool lock held to allocate an on-demand overflow
+    /// descriptor heap for the remaining subresources so none are skipped.
+    fn acquire_plan<H, E>(
+        self: &std::sync::Arc<Self>,
+        total: u32,
+        make_overflow: impl FnOnce(u32) -> Result<H, E>,
+    ) -> (PlaneSlotsLease<H>, u32, Option<E>)
+    where
+        H: Send + 'static,
+    {
+        let primary = self.take_up_to(total as usize);
+        let primary_count = primary.len() as u32;
+        let overflow_needed = total.saturating_sub(primary_count);
+        let mut lease = PlaneSlotsLease {
+            pool: std::sync::Arc::clone(self),
+            slots: primary,
+            overflow: None,
+        };
+        if overflow_needed == 0 {
+            return (lease, 0, None);
+        }
+        match make_overflow(overflow_needed) {
+            Ok(heap) => {
+                lease.overflow = Some(heap);
+                (lease, overflow_needed, None)
+            }
+            Err(err) => (lease, 0, Some(err)),
+        }
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Primary [`PlanePass`] slot indices awaiting GPU completion before reuse.
+struct RetiredPlaneSlots {
+    pool: std::sync::Arc<PlaneSlotPool>,
+    slots: Vec<u32>,
+}
+
+impl Drop for RetiredPlaneSlots {
+    fn drop(&mut self) {
+        if !self.slots.is_empty() {
+            self.pool.return_slots(self.slots.drain(..));
+        }
+    }
+}
+
+/// Primary descriptor slots and any on-demand overflow descriptor heap leased
+/// by one [`record_plane_pass`] call, held on its [`HostList`] (`HostList::hold`)
+/// until cleared (`Deferred::clear`) or dropped, then retired via [`retire`] so
+/// neither primary slots nor overflow heaps can be reused or released while any
+/// GPU submission may still read them.
+struct PlaneSlotsLease<H: Send + 'static = PlaneOverflowHeap> {
+    pool: std::sync::Arc<PlaneSlotPool>,
+    slots: Vec<u32>,
+    overflow: Option<H>,
+}
+
+impl<H: Send + 'static> Drop for PlaneSlotsLease<H> {
+    fn drop(&mut self) {
+        let slots = std::mem::take(&mut self.slots);
+        let overflow = self.overflow.take();
+        if slots.is_empty() && overflow.is_none() {
+            return;
+        }
+        retire((
+            (!slots.is_empty()).then(|| RetiredPlaneSlots {
+                pool: std::sync::Arc::clone(&self.pool),
+                slots,
+            }),
+            overflow,
+        ));
+    }
+}
+
+/// Which descriptor heap is bound once before the `(slice, mip)` draw loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneInitialHeap {
+    Primary,
+    Overflow,
+}
+
+/// Descriptor placement for one subresource draw of [`record_plane_pass`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneDrawSlot {
+    Primary(u32),
+    Overflow { slot: u32, rebind: bool },
+}
+
+fn plan_plane_pass_draws(
+    slices: u32,
+    mips: u32,
+    primary_slots: &[u32],
+    overflow_count: u32,
+    mut bind_initial: impl FnMut(PlaneInitialHeap),
+    mut emit: impl FnMut(u32, u32, PlaneDrawSlot),
+) {
+    let primary_count = primary_slots.len();
+    let drawable = primary_count.saturating_add(overflow_count as usize);
+    if drawable == 0 || slices == 0 || mips == 0 {
+        return;
+    }
+    bind_initial(if primary_count > 0 {
+        PlaneInitialHeap::Primary
+    } else {
+        PlaneInitialHeap::Overflow
+    });
+    let mut index = 0usize;
+    'draws: for slice in 0..slices {
+        for mip in 0..mips {
+            if index >= drawable {
+                break 'draws;
+            }
+            let placement = if index < primary_count {
+                PlaneDrawSlot::Primary(primary_slots[index])
+            } else {
+                let slot = (index - primary_count) as u32;
+                PlaneDrawSlot::Overflow {
+                    slot,
+                    rebind: slot == 0 && primary_count > 0,
+                }
+            };
+            index += 1;
+            emit(slice, mip, placement);
+        }
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -5838,7 +6049,7 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    slots: std::sync::Arc<PlaneSlotPool>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -5872,7 +6083,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                slots: std::sync::Arc::new(PlaneSlotPool::new(PLANE_VIEWS)),
                 made: Mutex::default(),
             })
         }
@@ -6015,15 +6226,17 @@ impl PlanePass {
     }
 }
 
-/// Records into `list` the pass that draws `plane`, the twin of the depth
+/// Records into `host_list` the pass that draws `plane`, the twin of the depth
 /// plane of `depth`, into that plane: `depth` in the depth-write state,
 /// `plane` readable by pixel shaders. The pass sets the list's descriptor
 /// heap, graphics root signature, pipeline, depth target, viewport,
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
-/// (`HostList::pass_state_left`).
+/// (`HostList::pass_state_left`). Primary descriptor slots and any on-demand
+/// overflow descriptor heap are leased onto `host_list` (`HostList::hold`) and
+/// retired via [`retire`] so they are never overwritten or freed while in flight.
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
@@ -6046,24 +6259,85 @@ fn record_plane_pass(
     };
     let slices = u32::from(of.DepthOrArraySize);
     let mips = u32::from(of.MipLevels);
-    if slices == 0 || mips == 0 {
+    let Some(total) = slices.checked_mul(mips).filter(|&n| n > 0) else {
         return;
+    };
+    let (lease, overflow_count, overflow_err) = pass.slots.acquire_plan(total, |count| {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain shader-visible descriptor heap creation and start-handle
+        // queries; no pool mutex is held during this COM call.
+        unsafe {
+            let heap: ID3D12DescriptorHeap =
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
+            Ok::<_, windows::core::Error>(PlaneOverflowHeap {
+                cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                #[cfg(feature = "diagnostics")]
+                step: pass.step,
+                #[cfg(feature = "diagnostics")]
+                count,
+                heap,
+            })
+        }
+    });
+    if let Some(e) = overflow_err {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %e,
+                slots = PLANE_VIEWS,
+                "depth planes: primary view slots are all in flight and overflow descriptor heap creation failed; remaining subresources skipped (said once)"
+            );
+        });
     }
-    // Bind invariant descriptor heap, root signature, PSO and topology once
-    // before the (slice, mip) loop instead of re-binding on every subresource.
-    // SAFETY: an open list; the pass's heap, root signature and pipeline live
-    // for the process.
-    unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(&root);
-        list.SetPipelineState(&pipeline);
-        list.IASetPrimitiveTopology(
-            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-        );
+    if overflow_count > 0 {
+        PLANE_OVERFLOW[0].fetch_add(1, Ordering::Relaxed);
+        PLANE_OVERFLOW[1].fetch_add(u64::from(overflow_count), Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                slots = PLANE_VIEWS,
+                overflow_views = overflow_count,
+                "depth planes: all primary view slots in flight; spilling remaining subresources to an on-demand overflow descriptor heap (said once)"
+            );
+        });
     }
-    for slice in 0..slices {
-        for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+    let list = &host_list.list;
+    plan_plane_pass_draws(
+        slices,
+        mips,
+        &lease.slots,
+        overflow_count,
+        |initial| {
+            let initial_heap = match initial {
+                PlaneInitialHeap::Primary => pass.views.clone(),
+                PlaneInitialHeap::Overflow => lease
+                    .overflow
+                    .as_ref()
+                    .expect("overflow initial heap requires overflow_count > 0")
+                    .heap
+                    .clone(),
+            };
+            // Bind invariant descriptor heap, root signature, PSO and topology once
+            // before the (slice, mip) loop instead of re-binding on every subresource.
+            // SAFETY: an open list; the pass's primary heap, root signature and pipeline
+            // live for the process; any overflow heap is held on `host_list` via `lease`
+            // until retired past GPU completion.
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(initial_heap)]);
+                list.SetGraphicsRootSignature(&root);
+                list.SetPipelineState(&pipeline);
+                list.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+                );
+            }
+        },
+        |slice, mip, placement| {
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -6092,14 +6366,44 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+            let (cpu, gpu) = match placement {
+                PlaneDrawSlot::Primary(slot) => {
+                    let offset = u64::from(slot) * u64::from(pass.step);
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.cpu + offset as usize,
+                        },
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: pass.gpu + offset,
+                        },
+                    )
+                }
+                PlaneDrawSlot::Overflow { slot, rebind } => {
+                    let overflow = lease
+                        .overflow
+                        .as_ref()
+                        .expect("overflow draw requires allocated overflow heap");
+                    if rebind {
+                        // SAFETY: an open list; `overflow.heap` is held on `host_list`
+                        // through `lease` until retired past GPU completion.
+                        unsafe {
+                            list.SetDescriptorHeaps(&[Some(overflow.heap.clone())]);
+                        }
+                    }
+                    let offset = u64::from(slot) * u64::from(pass.step);
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: overflow.cpu + offset as usize,
+                        },
+                        D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: overflow.gpu + offset,
+                        },
+                    )
+                }
             };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
+            // SAFETY: an open list; a uniquely leased slot of our primary or overflow
+            // heap (held by `lease` on `host_list` until retired past GPU completion);
+            // live resources and objects.
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
@@ -6123,7 +6427,506 @@ fn record_plane_pass(
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
+        },
+    );
+    if !lease.slots.is_empty() || lease.overflow.is_some() {
+        host_list.hold(Box::new(lease));
+    }
+}
+
+#[cfg(test)]
+mod plane_pass_slot_pool_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::execute_own_retirement_tests::StateGuard;
+    use super::*;
+
+    struct MockOverflowHeap {
+        slots: u32,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for MockOverflowHeap {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn exhausts_all_256_primary_slots_across_in_flight_lists_then_overflows_with_zero_skips() {
+        let _state = StateGuard::enter(10, 10);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+
+        // Exhaust 250 primary slots across 3 separate in-flight command lists
+        // (100 + 100 + 50), leaving 6 primary slots free.
+        let mut active_lists: Vec<Deferred> = Vec::new();
+        let mut live_primary = BTreeSet::new();
+        for count in [100u32, 100, 50] {
+            let overflow_calls = AtomicUsize::new(0);
+            let (lease, overflow_count, err) = pool.acquire_plan(count, |n| {
+                overflow_calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, &'static str>(MockOverflowHeap {
+                    slots: n,
+                    dropped: Arc::new(AtomicBool::new(false)),
+                })
+            });
+            assert!(err.is_none());
+            assert_eq!(overflow_count, 0);
+            assert_eq!(overflow_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(lease.slots.len(), count as usize);
+            for &slot in &lease.slots {
+                assert!(slot < PLANE_VIEWS, "slot {slot} out of range");
+                assert!(live_primary.insert(slot), "slot {slot} reused while still leased");
+            }
+            let mut deferred = Deferred::default();
+            deferred.held.push(Box::new(lease));
+            active_lists.push(deferred);
+        }
+        assert_eq!(live_primary.len(), 250);
+        assert_eq!(pool.available(), 6);
+
+        // Next list draws a 4x4 texture (16 subresources), spanning the 256-slot
+        // boundary: 6 primary slots + 10 overflow slots, ZERO subresources skipped,
+        // and pool mutex MUST NOT be held while creating the overflow heap.
+        let boundary_overflow_dropped = Arc::new(AtomicBool::new(false));
+        let mutex_was_unlocked = Arc::new(AtomicBool::new(false));
+        let (boundary_lease, boundary_overflow_count, err) = pool.acquire_plan(16, |n| {
+            assert_eq!(n, 10, "exact overflow size should match remaining subresources");
+            mutex_was_unlocked.store(pool.free.try_lock().is_ok(), Ordering::SeqCst);
+            Ok::<_, &'static str>(MockOverflowHeap {
+                slots: n,
+                dropped: Arc::clone(&boundary_overflow_dropped),
+            })
+        });
+        assert!(err.is_none());
+        assert!(
+            mutex_was_unlocked.load(Ordering::SeqCst),
+            "pool mutex must not be held during overflow heap creation"
+        );
+        assert_eq!(boundary_lease.slots.len(), 6);
+        assert_eq!(boundary_overflow_count, 10);
+        assert_eq!(pool.available(), 0);
+        for &slot in &boundary_lease.slots {
+            assert!(live_primary.insert(slot), "boundary slot {slot} collided with active lease");
+        }
+        assert_eq!(live_primary.len(), PLANE_VIEWS as usize);
+
+        // Verify exact draw dispatch for the 4x4 boundary call:
+        // initial bind = Primary once, 6 Primary draws, 1 Overflow rebind at slot 0,
+        // 9 remaining Overflow draws, total = 16 draws (0 skipped).
+        let mut initial_binds = Vec::new();
+        let mut drawn = Vec::new();
+        plan_plane_pass_draws(
+            4,
+            4,
+            &boundary_lease.slots,
+            boundary_overflow_count,
+            |h| initial_binds.push(h),
+            |slice, mip, placement| drawn.push((slice, mip, placement)),
+        );
+        assert_eq!(initial_binds, vec![PlaneInitialHeap::Primary]);
+        assert_eq!(drawn.len(), 16, "zero subresources may be skipped");
+        assert_eq!(
+            drawn.iter().filter(|(_, _, p)| matches!(p, PlaneDrawSlot::Primary(_))).count(),
+            6
+        );
+        assert_eq!(
+            drawn
+                .iter()
+                .filter(|(_, _, p)| matches!(p, PlaneDrawSlot::Overflow { rebind: true, .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            drawn
+                .iter()
+                .filter(|(_, _, p)| matches!(p, PlaneDrawSlot::Overflow { .. }))
+                .count(),
+            10
+        );
+        assert_eq!(
+            drawn[6].2,
+            PlaneDrawSlot::Overflow { slot: 0, rebind: true },
+            "overflow heap must be rebound exactly at the switchover draw"
+        );
+        for (idx, (_, _, placement)) in drawn[7..].iter().enumerate() {
+            assert_eq!(
+                *placement,
+                PlaneDrawSlot::Overflow {
+                    slot: (idx + 1) as u32,
+                    rebind: false,
+                }
+            );
+        }
+
+        // Now all 256 primary slots are held; 257th+ call (3x4 = 12 subresources)
+        // must serve ALL 12 subresources via overflow with 1 initial Overflow bind
+        // and zero rebinds, zero skips, and zero collisions with live primary slots.
+        let full_overflow_dropped = Arc::new(AtomicBool::new(false));
+        let (full_lease, full_overflow_count, err) = pool.acquire_plan(12, |n| {
+            assert_eq!(n, 12);
+            Ok::<_, &'static str>(MockOverflowHeap {
+                slots: n,
+                dropped: Arc::clone(&full_overflow_dropped),
+            })
+        });
+        assert!(err.is_none());
+        assert!(full_lease.slots.is_empty());
+        assert_eq!(full_overflow_count, 12);
+        assert_eq!(full_lease.overflow.as_ref().map(|h| h.slots), Some(12));
+
+        let mut initial_binds = Vec::new();
+        let mut drawn = Vec::new();
+        plan_plane_pass_draws(
+            3,
+            4,
+            &full_lease.slots,
+            full_overflow_count,
+            |h| initial_binds.push(h),
+            |slice, mip, placement| drawn.push((slice, mip, placement)),
+        );
+        assert_eq!(initial_binds, vec![PlaneInitialHeap::Overflow]);
+        assert_eq!(drawn.len(), 12, "all 12 subresources must be drawn on overflow");
+        for (idx, (slice, mip, placement)) in drawn.iter().enumerate() {
+            assert_eq!(*slice, (idx / 4) as u32);
+            assert_eq!(*mip, (idx % 4) as u32);
+            assert_eq!(
+                *placement,
+                PlaneDrawSlot::Overflow {
+                    slot: idx as u32,
+                    rebind: false,
+                }
+            );
+        }
+
+        // Clean up active lists (idle state => immediate reclaim).
+        drop(full_lease);
+        assert!(full_overflow_dropped.load(Ordering::SeqCst));
+        drop(boundary_lease);
+        assert!(boundary_overflow_dropped.load(Ordering::SeqCst));
+        for mut deferred in active_lists {
+            deferred.clear();
+        }
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+    }
+
+    #[test]
+    fn reclaims_primary_and_overflow_only_after_fence_completion_and_never_while_held() {
+        let _state = StateGuard::enter(20, 20);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+
+        // Record a list that consumes all 256 primary slots + 8 overflow slots.
+        let overflow_dropped = Arc::new(AtomicBool::new(false));
+        let (lease, overflow_count, err) = pool.acquire_plan(264, |n| {
+            Ok::<_, &'static str>(MockOverflowHeap {
+                slots: n,
+                dropped: Arc::clone(&overflow_dropped),
+            })
+        });
+        assert!(err.is_none());
+        assert_eq!(lease.slots.len(), 256);
+        assert_eq!(overflow_count, 8);
+        assert_eq!(pool.available(), 0);
+
+        let mut list = Deferred::default();
+        list.held.push(Box::new(lease));
+
+        // Submit list as submission 21 (in flight: STARTED=21, FINISHED=20).
+        let guard = enter_submit_guard();
+        assert_eq!(guard.advance_started(), 21);
+
+        // Even if bury(20) runs while the list is still held, nothing is reclaimed.
+        bury(20);
+        assert_eq!(pool.available(), 0);
+        assert!(!overflow_dropped.load(Ordering::SeqCst));
+
+        // Simulate a newer submission 22 already starting before list 21's Deferred::clear runs:
+        // clearing list 21 must retire both slots and overflow heap behind submission 22.
+        let guard2 = enter_submit_guard();
+        assert_eq!(guard2.advance_started(), 22);
+        list.clear();
+        assert_eq!(pool.available(), 0, "slots must stay fenced while submission 22 is in flight");
+        assert!(
+            !overflow_dropped.load(Ordering::SeqCst),
+            "overflow heap must stay alive while submission 22 is in flight"
+        );
+
+        // Finishing submission 21 alone must not release items fenced at 22.
+        FINISHED.store(21, Ordering::SeqCst);
+        bury(21);
+        assert_eq!(pool.available(), 0);
+        assert!(!overflow_dropped.load(Ordering::SeqCst));
+
+        // Finishing submission 22 and burying it reclaims all 256 primary slots and drops overflow.
+        FINISHED.store(22, Ordering::SeqCst);
+        bury(22);
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+        assert!(overflow_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reclaims_slots_on_reset_without_submit_and_on_list_drop() {
+        let _state = StateGuard::enter(30, 30);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+
+        // Case 1: Reset without submit while idle (STARTED == FINISHED) reclaims immediately.
+        let (lease, overflow_count, err) = pool.acquire_plan(64, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("64 slots fit in primary heap")
+        });
+        assert!(err.is_none());
+        assert_eq!(overflow_count, 0);
+        let mut list = Deferred::default();
+        list.held.push(Box::new(lease));
+        assert_eq!(pool.available(), 192);
+
+        list.clear();
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+
+        // Case 2: Dropping a list without submitting or calling clear() reclaims cleanly.
+        let (lease, _, _) = pool.acquire_plan(80, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("80 slots fit in primary heap")
+        });
+        {
+            let mut dropped_list = Deferred::default();
+            dropped_list.held.push(Box::new(lease));
+            assert_eq!(pool.available(), 176);
+        }
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+
+        // Case 3: Reset without submit while ANOTHER submission is in flight stays safely fenced
+        // until that submission completes and buries.
+        let guard = enter_submit_guard();
+        assert_eq!(guard.advance_started(), 31);
+        let (lease, _, _) = pool.acquire_plan(40, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("40 slots fit in primary heap")
+        });
+        let mut unsubmitted = Deferred::default();
+        unsubmitted.held.push(Box::new(lease));
+        assert_eq!(pool.available(), 216);
+
+        unsubmitted.clear();
+        assert_eq!(pool.available(), 216, "slots remain fenced while submission 31 is active");
+
+        FINISHED.store(31, Ordering::SeqCst);
+        bury(31);
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+    }
+
+    #[test]
+    fn out_of_order_list_completion_reclaims_only_completed_slots_without_aliasing_active_leases() {
+        let _state = StateGuard::enter(40, 40);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+
+        // Exhaust all 256 primary slots across three lists: A(100), B(100), C(56).
+        let (lease_a, _, _) = pool.acquire_plan(100, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("fits in primary")
+        });
+        let (lease_b, _, _) = pool.acquire_plan(100, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("fits in primary")
+        });
+        let (lease_c, _, _) = pool.acquire_plan(56, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("fits in primary")
+        });
+        let slots_a: BTreeSet<u32> = lease_a.slots.iter().copied().collect();
+        let slots_b: BTreeSet<u32> = lease_b.slots.iter().copied().collect();
+        let slots_c: BTreeSet<u32> = lease_c.slots.iter().copied().collect();
+        assert_eq!(slots_a.len(), 100);
+        assert_eq!(slots_b.len(), 100);
+        assert_eq!(slots_c.len(), 56);
+        assert!(slots_a.is_disjoint(&slots_b));
+        assert!(slots_a.is_disjoint(&slots_c));
+        assert!(slots_b.is_disjoint(&slots_c));
+        assert_eq!(pool.available(), 0);
+
+        let mut list_a = Deferred::default();
+        let mut list_b = Deferred::default();
+        let mut list_c = Deferred::default();
+        list_a.held.push(Box::new(lease_a));
+        list_b.held.push(Box::new(lease_b));
+        list_c.held.push(Box::new(lease_c));
+
+        // List B completes out-of-order FIRST while A and C remain active!
+        list_b.clear();
+        assert_eq!(pool.available(), 100);
+
+        // Next List D asks for 120 subresources: must receive ONLY B's 100 reclaimed
+        // primary slots (never aliasing A or C) + 20 overflow slots (zero skips).
+        let d_overflow_dropped = Arc::new(AtomicBool::new(false));
+        let (lease_d, d_overflow_count, err) = pool.acquire_plan(120, |n| {
+            assert_eq!(n, 20);
+            Ok::<_, &'static str>(MockOverflowHeap {
+                slots: n,
+                dropped: Arc::clone(&d_overflow_dropped),
+            })
+        });
+        assert!(err.is_none());
+        assert_eq!(lease_d.slots.len(), 100);
+        assert_eq!(d_overflow_count, 20);
+        let slots_d: BTreeSet<u32> = lease_d.slots.iter().copied().collect();
+        assert_eq!(slots_d, slots_b, "reclaimed slots must come exclusively from completed list B");
+        assert!(slots_d.is_disjoint(&slots_a), "must never reuse slots held by active list A");
+        assert!(slots_d.is_disjoint(&slots_c), "must never reuse slots held by active list C");
+        assert_eq!(pool.available(), 0);
+
+        // Out-of-order retirement stamps in RETIRED: retire list C at submission 41
+        // and list A at submission 42; burying 41 must reclaim C immediately without
+        // waiting for A (42) or D.
+        let g41 = enter_submit_guard();
+        assert_eq!(g41.advance_started(), 41);
+        list_c.clear();
+
+        let g42 = enter_submit_guard();
+        assert_eq!(g42.advance_started(), 42);
+        list_a.clear();
+        assert_eq!(pool.available(), 0);
+
+        FINISHED.store(41, Ordering::SeqCst);
+        bury(41);
+        assert_eq!(pool.available(), 56, "list C's 56 slots must reclaim at fence 41");
+
+        // Verify the 56 available slots are strictly C's, never A's or D's.
+        let (lease_e, e_overflow, _) = pool.acquire_plan(56, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("56 slots from C are free")
+        });
+        assert_eq!(e_overflow, 0);
+        let slots_e: BTreeSet<u32> = lease_e.slots.iter().copied().collect();
+        assert_eq!(slots_e, slots_c);
+        assert!(slots_e.is_disjoint(&slots_a));
+        assert!(slots_e.is_disjoint(&slots_d));
+
+        // Now finish 42 and drop remaining leases; all 256 unique slots must return.
+        FINISHED.store(42, Ordering::SeqCst);
+        bury(42);
+        assert_eq!(pool.available(), 100);
+        drop(lease_d);
+        drop(lease_e);
+        assert!(d_overflow_dropped.load(Ordering::SeqCst));
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+
+        // Verify all 256 unique slot indices 0..256 are intact with no duplicates.
+        let (all, all_ov, _) = pool.acquire_plan(PLANE_VIEWS, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("all 256 slots are free")
+        });
+        assert_eq!(all_ov, 0);
+        let unique: BTreeSet<u32> = all.slots.iter().copied().collect();
+        assert_eq!(unique.len(), PLANE_VIEWS as usize);
+        assert_eq!(unique.first().copied(), Some(0));
+        assert_eq!(unique.last().copied(), Some(PLANE_VIEWS - 1));
+    }
+
+    #[test]
+    fn fast_path_preserves_single_initial_primary_bind_with_zero_overflow() {
+        let _state = StateGuard::enter(50, 50);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+        let (lease, overflow_count, err) = pool.acquire_plan(6, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("6 slots fit in primary heap")
+        });
+        assert!(err.is_none());
+        assert_eq!(overflow_count, 0);
+        assert_eq!(lease.slots.len(), 6);
+
+        let mut initial_binds = Vec::new();
+        let mut drawn = Vec::new();
+        plan_plane_pass_draws(
+            2,
+            3,
+            &lease.slots,
+            overflow_count,
+            |h| initial_binds.push(h),
+            |slice, mip, placement| drawn.push((slice, mip, placement)),
+        );
+        assert_eq!(initial_binds, vec![PlaneInitialHeap::Primary]);
+        assert_eq!(drawn.len(), 6);
+        assert!(drawn.iter().all(|(_, _, p)| matches!(p, PlaneDrawSlot::Primary(_))));
+    }
+
+    #[test]
+    fn overflow_heap_creation_failure_returns_cleanly_without_leaking_primary_slots() {
+        let _state = StateGuard::enter(60, 60);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+
+        // Exhaust 252 primary slots, leaving 4 primary slots free.
+        let (held, _, _) = pool.acquire_plan(252, |_| -> Result<MockOverflowHeap, ()> {
+            unreachable!("252 fits in primary")
+        });
+        assert_eq!(pool.available(), 4);
+
+        // Request 10 subresources when overflow creation fails: receives the 4
+        // primary slots without panicking and returns overflow_count = 0 + Err.
+        let (partial, overflow_count, err) = pool.acquire_plan(10, |n| {
+            assert_eq!(n, 6);
+            Err::<MockOverflowHeap, _>("simulated OOM")
+        });
+        assert_eq!(err, Some("simulated OOM"));
+        assert_eq!(partial.slots.len(), 4);
+        assert_eq!(overflow_count, 0);
+        assert!(partial.overflow.is_none());
+        assert_eq!(pool.available(), 0);
+
+        // Request 4 more subresources when 0 primary slots remain and overflow fails:
+        // zero binds, zero draws, zero leaked slots.
+        let (empty, overflow_count, err) = pool.acquire_plan(4, |n| {
+            assert_eq!(n, 4);
+            Err::<MockOverflowHeap, _>("simulated OOM")
+        });
+        assert_eq!(err, Some("simulated OOM"));
+        assert!(empty.slots.is_empty());
+        assert_eq!(overflow_count, 0);
+        let mut binds = 0usize;
+        let mut draws = 0usize;
+        plan_plane_pass_draws(
+            2,
+            2,
+            &empty.slots,
+            overflow_count,
+            |_| binds += 1,
+            |_, _, _| draws += 1,
+        );
+        assert_eq!(binds, 0);
+        assert_eq!(draws, 0);
+
+        drop(empty);
+        drop(partial);
+        assert_eq!(pool.available(), 4);
+        drop(held);
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+    }
+
+    #[test]
+    fn pre_started_submit_window_defers_slot_and_overflow_reclaim_until_submission_finishes() {
+        let _state = StateGuard::enter(70, 70);
+        let pool = Arc::new(PlaneSlotPool::new(PLANE_VIEWS));
+        let overflow_dropped = Arc::new(AtomicBool::new(false));
+        let (lease, overflow_count, err) = pool.acquire_plan(260, |n| {
+            Ok::<_, &'static str>(MockOverflowHeap {
+                slots: n,
+                dropped: Arc::clone(&overflow_dropped),
+            })
+        });
+        assert!(err.is_none());
+        assert_eq!(lease.slots.len(), 256);
+        assert_eq!(overflow_count, 4);
+
+        // A submitter has entered SUBMIT_WINDOW but has not incremented STARTED yet.
+        let guard = enter_submit_guard();
+        drop(lease);
+        assert_eq!(pool.available(), 0, "slots must not reclaim while SUBMIT_WINDOW is active");
+        assert!(!overflow_dropped.load(Ordering::SeqCst));
+
+        // Submitter advances STARTED to 71; bury(70) must still keep them fenced.
+        assert_eq!(guard.advance_started(), 71);
+        bury(70);
+        assert_eq!(pool.available(), 0);
+        assert!(!overflow_dropped.load(Ordering::SeqCst));
+
+        // Completing submission 71 reclaims both primary slots and overflow heap.
+        FINISHED.store(71, Ordering::SeqCst);
+        bury(71);
+        assert_eq!(pool.available(), PLANE_VIEWS as usize);
+        assert!(overflow_dropped.load(Ordering::SeqCst));
     }
 }
 
@@ -15732,7 +16535,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
@@ -19182,7 +19985,8 @@ impl Meter {
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
                  {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
                  one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
-                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}",
+                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}; \
+                 plane pass overflow so far: {ov_heaps} heaps, {ov_views} views",
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
@@ -19190,6 +19994,8 @@ impl Meter {
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+                ov_heaps = PLANE_OVERFLOW[0].load(Ordering::Relaxed),
+                ov_views = PLANE_OVERFLOW[1].load(Ordering::Relaxed),
             );
             // Of every second since the last line, not the last one alone.
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
