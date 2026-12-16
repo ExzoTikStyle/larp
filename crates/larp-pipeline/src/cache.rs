@@ -35,7 +35,10 @@ impl CacheKey {
     }
 }
 
-const WRITER_QUEUE_CAP: usize = 512;
+/// Maximum queued entries for the background disk writer.
+/// Sized for cold shader-translation bursts; [`PENDING_BYTES`] still caps
+/// total queued and in-flight payload memory independently.
+const WRITER_QUEUE_CAP: usize = 1024;
 
 enum WriteJob {
     Entry {
@@ -889,6 +892,35 @@ mod tests {
         assert!(ack.send(()).is_err(), "flush must have stopped waiting");
         assert!(receiver.recv().is_err());
         drop(held);
+    }
+
+    #[test]
+    fn writer_queue_admits_1024_small_entries_while_pending_bytes_caps_payload() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let (sender, receiver) = sync_channel(WRITER_QUEUE_CAP);
+        assert!(cache.inner.writer.set(Some(sender)).is_ok());
+
+        for i in 0..1024usize {
+            cache.enqueue_write(format!("entry-{i}").into(), vec![1; 16], false);
+        }
+        assert_eq!(cache.dropped_writes(), 0, "all 1024 small entries fit in the queue");
+        {
+            let state = cache.inner.pending.lock().unwrap();
+            assert_eq!((state.entries.len(), state.bytes), (1024, 1024 * 16));
+        }
+
+        // Entry 1025 hits WRITER_QUEUE_CAP without blocking.
+        cache.enqueue_write("overflow".into(), vec![2; 16], false);
+        assert_eq!(cache.dropped_writes(), 1, "entry past WRITER_QUEUE_CAP is dropped");
+
+        // Freeing one queue slot still leaves PENDING_BYTES enforced independently.
+        let _first = receiver.try_recv().unwrap();
+        cache.enqueue_write("oversized".into(), vec![0; PENDING_BYTES], false);
+        assert_eq!(cache.dropped_writes(), 2, "PENDING_BYTES still caps total queued payload");
+        assert_eq!(cache.inner.pending.lock().unwrap().bytes, 1024 * 16);
+
+        drop(receiver);
     }
 
     /// The on-disk format, worked out from its definition: the payload, then
