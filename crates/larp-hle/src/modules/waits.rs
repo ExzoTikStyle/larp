@@ -9,6 +9,7 @@
 
 use std::hint::spin_loop;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
@@ -20,6 +21,111 @@ use windows_sys::Win32::System::Threading::{
 use larp_core::config::parse_saturating_u128;
 
 use crate::{HleModule, hle_export, runtime};
+
+const PACER_SAMPLE_AT: u32 = 100;
+const PACER_PROMOTE_AT: u32 = 600;
+const PACER_MAX_BUSY_PERCENT: u64 = 30;
+const MAX_PACER_THREADS: u32 = 3;
+
+thread_local! {
+    /// This thread's `1..=2 ms` sleep count, CPU time snapshot, and timestamp
+    /// recorded at sleep [`PACER_SAMPLE_AT`].
+    static SHORT: std::cell::Cell<(u32, u64, Option<Instant>)> =
+        const { std::cell::Cell::new((0, 0, None)) };
+}
+
+/// Lifetime count of short-sleep audio pacer threads promoted to `"Pro Audio"`
+/// (capped at [`MAX_PACER_THREADS`] per process).
+static PACERS: AtomicU32 = AtomicU32::new(0);
+
+/// Atomically claims one pacer promotion slot without exceeding `limit`.
+fn try_claim_pacer_slot(counter: &AtomicU32, limit: u32) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then_some(n + 1))
+        .is_ok()
+}
+
+/// Computes `(cpu_delta * 100) / wall` in 100 ns units using `u128` to prevent
+/// multiplication overflow, returning `None` when elapsed wall time is zero.
+fn pacer_busy_percent(cpu_delta_100ns: u64, wall_100ns: u64) -> Option<u64> {
+    if wall_100ns == 0 {
+        return None;
+    }
+    let pct = (u128::from(cpu_delta_100ns) * 100) / u128::from(wall_100ns);
+    Some(u64::try_from(pct).unwrap_or(u64::MAX))
+}
+
+/// Calling thread's kernel + user processor time in 100 ns units (`None` on OS error).
+#[cfg(windows)]
+fn thread_cpu() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut made, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `GetCurrentThread()` is valid on the calling thread and points to initialized outputs.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut made, &mut ended, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(ticks(kernel).saturating_add(ticks(user)))
+}
+
+#[cfg(not(windows))]
+fn thread_cpu() -> Option<u64> {
+    None
+}
+
+/// Detects low-CPU audio timer threads that repeatedly sleep `1..=2 ms` and
+/// promotes up to [`MAX_PACER_THREADS`] into `"Pro Audio"` MMCSS (`LARP_SOUND_THREADS=0` disables).
+fn pacer() {
+    let (n, cpu, at) = SHORT.get();
+    if n >= PACER_PROMOTE_AT {
+        return;
+    }
+    let n = n + 1;
+    if n == PACER_SAMPLE_AT {
+        if let Some(cpu_start) = thread_cpu() {
+            SHORT.set((n, cpu_start, Some(Instant::now())));
+        } else {
+            SHORT.set((PACER_PROMOTE_AT, 0, None));
+        }
+        return;
+    }
+    if n < PACER_PROMOTE_AT {
+        SHORT.set((n, cpu, at));
+        return;
+    }
+    SHORT.set((PACER_PROMOTE_AT, 0, None));
+    if !super::audio::sound_threads() {
+        return;
+    }
+    let (Some(at), Some(cpu_now)) = (at, thread_cpu()) else {
+        return;
+    };
+    let wall_100ns = u64::try_from(at.elapsed().as_nanos() / 100).unwrap_or(u64::MAX);
+    let Some(busy) = pacer_busy_percent(cpu_now.saturating_sub(cpu), wall_100ns) else {
+        return;
+    };
+    let mut class = false;
+    if busy < PACER_MAX_BUSY_PERCENT && try_claim_pacer_slot(&PACERS, MAX_PACER_THREADS) {
+        if super::audio::register_sound_thread() {
+            class = true;
+        } else {
+            PACERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    #[cfg(windows)]
+    // SAFETY: queries the calling thread's OS id.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    #[cfg(not(windows))]
+    let thread = 0u32;
+    tracing::info!(
+        thread,
+        busy_percent = busy,
+        class,
+        "a thread of the title sleeps 1 and 2 ms over and over (sound class if `class`)"
+    );
+}
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
@@ -35,6 +141,9 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
+    if (1..=2).contains(&ms) && super::audio::sound_threads() {
+        pacer();
+    }
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)
@@ -367,5 +476,48 @@ mod tests {
 
         // SAFETY: close the handle created above after the signaler has joined.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+
+    #[test]
+    fn pacer_busy_percent_handles_zero_wall_thresholds_and_large_deltas() {
+        assert_eq!(pacer_busy_percent(1_000, 0), None);
+        assert_eq!(pacer_busy_percent(0, 1_000), Some(0));
+        assert_eq!(pacer_busy_percent(299, 1_000), Some(29));
+        assert_eq!(pacer_busy_percent(300, 1_000), Some(30));
+        assert_eq!(pacer_busy_percent(u64::MAX / 2, u64::MAX), Some(49));
+        assert_eq!(pacer_busy_percent(u64::MAX, 1), Some(u64::MAX));
+    }
+
+    #[test]
+    fn try_claim_pacer_slot_caps_concurrently_at_limit_and_allows_rollback() {
+        let counter = AtomicU32::new(0);
+        assert!(try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
+        assert!(try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
+        assert!(try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
+        assert!(!try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
+        assert_eq!(counter.load(Ordering::Acquire), MAX_PACER_THREADS);
+
+        counter.fetch_sub(1, Ordering::AcqRel);
+        assert!(try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
+        assert!(!try_claim_pacer_slot(&counter, MAX_PACER_THREADS));
+
+        let concurrent = std::sync::Arc::new(AtomicU32::new(0));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut wins = 0u32;
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let c = std::sync::Arc::clone(&concurrent);
+                let b = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    u32::from(try_claim_pacer_slot(&c, MAX_PACER_THREADS))
+                })
+            })
+            .collect();
+        for h in handles {
+            wins += h.join().expect("pacer slot claim thread panicked");
+        }
+        assert_eq!(wins, MAX_PACER_THREADS);
+        assert_eq!(concurrent.load(Ordering::Acquire), MAX_PACER_THREADS);
     }
 }

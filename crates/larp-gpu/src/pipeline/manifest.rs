@@ -217,6 +217,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_MEMORY",
     "LARP_SKIP_INTRO",
     "LARP_SKIP_BINK",
+    "LARP_SOUND_THREADS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1524,6 +1525,25 @@ mod tests {
                 "LARP_COMMITTED_RT_PLACED_TEST={value} changed the identity"
             );
         }
+    }
+
+    #[test]
+    fn sound_threads_switch_preserves_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["0", "off", "1"] {
+            assert_eq!(
+                with(Some(("LARP_SOUND_THREADS", value))),
+                base,
+                "LARP_SOUND_THREADS={value} changed the identity"
+            );
+        }
+        assert_ne!(with(Some(("LARP_SOUND_THREADS_2", "0"))), base);
     }
 
     /// Enabling or disabling the opt-in subrender scheduler keeps the warm
