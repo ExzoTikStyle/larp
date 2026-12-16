@@ -291,7 +291,10 @@ pub fn join_edges() -> bool {
 ///   enables all passes above).
 ///   1024 16-bit float code in SM 6.2 `half` where the host device passed
 ///   the check at start ([`host_native16`]; opt-in: `1151` enables it with
-///   the established passes, `2047` with every pass).
+///   the established passes).
+///   2048 fold small pure diamonds to selects, 4096 sink cheap scalar
+///   operations to their uses (both opt-in). `8191` requests all passes,
+///   `7167` all except native FP16.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

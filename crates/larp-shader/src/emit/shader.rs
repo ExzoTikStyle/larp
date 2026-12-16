@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, FxHashMap, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -348,6 +348,8 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    // A definition in one arm need not dominate a sample in another.
+    sampler_handles: FxHashMap<(usize, u32, bool), V>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -446,6 +448,7 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            sampler_handles: FxHashMap::default(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
@@ -744,6 +747,11 @@ impl Shader {
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        let comparison = self.cmp_samplers >> n & 1 != 0;
+        let key = (block, n, comparison);
+        if let Some(&handle) = self.sampler_handles.get(&key) {
+            return handle;
+        }
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -760,12 +768,10 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let cmp = if comparison { 0x8000 } else { 0 };
+        let handle = self.annotate(block, h, 14 | cmp, 0);
+        self.sampler_handles.insert(key, handle);
+        handle
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -1473,6 +1479,22 @@ impl Shader {
 mod tests {
     use super::*;
     use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
+
+    #[test]
+    fn micro_sampler_reuse_is_local_to_block_index_and_comparison_kind() {
+        let mut s = Shader::new(true);
+        let e = s.entry;
+        let other = s.m.new_block();
+        let a = s.sampler_handle(e, 2);
+        let b = s.sampler_handle(e, 3);
+        assert_ne!(a, b);
+        assert_ne!(s.sampler_handle(other, 2), a);
+        assert_eq!(s.sampler_handle(e, 2), a);
+        s.cmp_samplers |= 1 << 2;
+        let cmp = s.sampler_handle(e, 2);
+        assert_ne!(a, cmp);
+        assert_eq!(s.sampler_handle(e, 2), cmp);
+    }
 
     /// Pure decision table for `LARP_HEAP_FIRST_LANE`: the rule with the AMD
     /// Windows defaults off (the table) and on (after it); asked for, as asked.
