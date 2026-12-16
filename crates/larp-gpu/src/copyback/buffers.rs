@@ -444,14 +444,11 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
         if kepts.by_resource.is_empty() {
             return work;
         }
+        // Order: the map's lock, then each list's. Most textures the lists
+        // wrote have no buffer: a host copy is counted up only for those
+        // that have.
         for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push(Back(k.clone(), copy, UNSENT));
-                }
-            }
+            run.for_each_wrote(|resource, copy| note_written(&kepts.by_resource, &mut work, resource, copy));
         }
         !kepts.first.is_empty()
     };
@@ -462,6 +459,17 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
         work.extend(first.into_iter().map(|(k, copy)| Back(k, copy, UNSENT)));
     }
     work
+}
+
+/// A list wrote texture `resource`, whose host copy is `copy`: both join
+/// `work` if the texture has a buffer in `by_resource` that is not in it yet.
+/// `work` owns the host copy from here until the copy out of it has run.
+fn note_written(by_resource: &HashMap<usize, Arc<Kept>>, work: &mut Vec<Back>, resource: usize, copy: &Arc<HostTexture>) {
+    if let Some(k) = by_resource.get(&resource)
+        && !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, k))
+    {
+        work.push(Back(k.clone(), copy.clone(), UNSENT));
+    }
 }
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
@@ -935,6 +943,55 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// The work for lists that wrote these `(texture, host copy)`, each
+    /// entry by its texture's place in `buffers`, whose textures are read
+    /// through the buffer beside them.
+    fn work_for(buffers: &[(usize, Arc<Kept>)], lists: &[&[(usize, &Arc<HostTexture>)]]) -> Vec<(usize, Back)> {
+        let by_resource = buffers.iter().cloned().collect();
+        let mut work = Vec::new();
+        for list in lists {
+            for &(resource, copy) in *list {
+                note_written(&by_resource, &mut work, resource, copy);
+            }
+        }
+        let texture = |k: &Arc<Kept>| buffers.iter().find(|(_, b)| Arc::ptr_eq(b, k)).expect("a buffer of the map").0;
+        work.into_iter().map(|back| (texture(&back.0), back)).collect()
+    }
+
+    #[test]
+    fn written_textures_with_a_buffer_are_the_work_and_only_they_are_counted_up() {
+        let [a, b, other] = [(); 3].map(|()| crate::resource::copyback_tests::host_texture());
+        let buffers = [1, 2, 3].map(|texture| (texture, readback_buffer()));
+        let work = work_for(&buffers, &[&[(9, &other), (2, &b)], &[(8, &other), (1, &a)]]);
+        let [(2, Back(_, from_b, UNSENT)), (1, Back(_, from_a, UNSENT))] = work.as_slice() else {
+            panic!("the work is texture 2's copy, then texture 1's, neither sent");
+        };
+        assert!(Arc::ptr_eq(from_b, &b) && Arc::ptr_eq(from_a, &a));
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (2, 2), "the work owns its sources");
+        assert_eq!(Arc::strong_count(&other), 1, "no buffer: not held");
+    }
+
+    #[test]
+    fn a_texture_two_lists_wrote_is_copied_once_from_the_first() {
+        let [first, second, b] = [(); 3].map(|()| crate::resource::copyback_tests::host_texture());
+        let buffers = [1, 2, 3].map(|texture| (texture, readback_buffer()));
+        let work = work_for(&buffers, &[&[(3, &first)], &[(3, &second), (2, &b)], &[(3, &first)]]);
+        let [(3, Back(_, from_first, UNSENT)), (2, Back(_, from_b, UNSENT))] = work.as_slice() else {
+            panic!("the work is texture 3's copy once, then texture 2's");
+        };
+        assert!(Arc::ptr_eq(from_first, &first) && Arc::ptr_eq(from_b, &b));
+        assert_eq!(Arc::strong_count(&second), 1);
+    }
+
+    #[test]
+    fn written_textures_without_a_buffer_make_no_work() {
+        let copy = crate::resource::copyback_tests::host_texture();
+        let buffers = [1, 2, 3].map(|texture| (texture, readback_buffer()));
+        assert!(work_for(&buffers, &[&[(4, &copy), (0, &copy)], &[]]).is_empty());
+        assert!(work_for(&buffers, &[]).is_empty());
+        assert_eq!(Arc::strong_count(&copy), 1);
     }
 
     #[test]

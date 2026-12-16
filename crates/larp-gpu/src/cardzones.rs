@@ -514,6 +514,55 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     });
 }
 
+/// [`layer_close`] for a mark recorded into a coalesced pre-send list whose
+/// send time is stamped later ([`layer_sent_now`] when sent alone, or
+/// [`layer_joined`] when sent with its submission's lists).
+pub(crate) fn layer_close_deferred(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+            close_on(list, &layer.zones);
+        }
+    });
+}
+
+/// Stamps the send time of every coalesced ahead mark recorded on `list`,
+/// right before `list` goes to the graphics queue on its own.
+pub(crate) fn layer_sent_now(list: &ID3D12GraphicsCommandList, host: &crate::host::Host) {
+    if !times() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        if layers.iter().any(|x| x.list == at && x.ahead) {
+            let sent = Sending::now(host, crate::queues::GRAPHICS);
+            for layer in layers.iter_mut().filter(|x| x.list == at && x.ahead) {
+                layer.sent = sent;
+            }
+        }
+    });
+}
+
+/// Marks every coalesced ahead mark recorded on `list` as joined into the
+/// submission's own execute call, so it uses the flight's send stamp.
+pub(crate) fn layer_joined(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        for layer in layers.borrow_mut().iter_mut().filter(|x| x.list == at && x.ahead) {
+            layer.ahead = false;
+            layer.at = Some(0);
+            layer.sent = Sending::default();
+        }
+    });
+}
+
 /// What a mark of the layer's own work under `name` is told from the one
 /// before it by ([`OnList::key`]).
 fn key(name: &'static str) -> u64 {

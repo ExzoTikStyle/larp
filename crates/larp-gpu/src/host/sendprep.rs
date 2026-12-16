@@ -26,6 +26,10 @@ use crate::object::This;
 const PARTS: usize = 2;
 /// Minimum total submission weight before splitting is worthwhile.
 const MIN_WEIGHT: u64 = 96;
+/// Host lists in flight from which a submission is sent whole: the card has
+/// that much to run before it gets here, so handing it the first group early
+/// cannot keep it busy, and planning the cut is work on top.
+const SPLIT_IN_FLIGHT_MAX: usize = 32;
 /// Maximum failed cut checks before sending the remainder as one group.
 const MAX_TRIES: usize = 4;
 
@@ -243,7 +247,10 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     for j in 1..n {
         weight += sums[j - 1].weight;
         prefix.take(&sums[j - 1]);
-        if t >= targets.len() || weight < targets[t] {
+        if t >= targets.len() {
+            break;
+        }
+        if weight < targets[t] {
             continue;
         }
         if is_cut_safe(&prefix, &sums[j..]) {
@@ -262,9 +269,36 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     bounds
 }
 
-/// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
-/// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
-/// submissions skip cloning `line` and allocating per-list `Summary` vectors.
+/// Diagnostic-only count of submissions sent whole for [`SPLIT_IN_FLIGHT_MAX`],
+/// since the last report.
+#[cfg(feature = "diagnostics")]
+static SENT_WHOLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`SENT_WHOLE`], taken for the report.
+#[cfg(feature = "diagnostics")]
+pub(super) fn take_sent_whole() -> u64 {
+    SENT_WHOLE.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+pub(super) fn take_sent_whole() -> u64 {
+    0
+}
+
+/// Whether planning a cut is worth it with `in_flight` host lists ahead of
+/// the submission: not asked when the card has plenty to run.
+fn worth_planning(in_flight: usize) -> bool {
+    if in_flight >= SPLIT_IN_FLIGHT_MAX {
+        #[cfg(feature = "diagnostics")]
+        SENT_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Whether the host lists `hosts` together reach `MIN_WEIGHT`: no further
+/// list is asked for once they do. The collected views are reused for the
+/// summary pass, avoiding a second allocation and traversal.
 fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
     let mut weight = 0u64;
     for group in hosts {
@@ -303,11 +337,19 @@ fn execute_locked(
     queue: usize,
 ) -> usize {
     let n = lists.len();
-    if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+    if n < 2
+        || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
+        || !worth_planning(super::in_flight_lists())
+    {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    // Collect each title list's host views once: the weight pre-check and
+    // summary pass share them, while the in-flight fast path above allocates none.
+    let hosts: Vec<Vec<&super::HostList>> = lists
+        .iter()
+        .map(|&l| crate::list::host_lists_of(l))
+        .collect();
     if !reaches_min_weight(&hosts) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
@@ -317,7 +359,12 @@ fn execute_locked(
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+    let sums: Vec<Summary> = hosts
+        .iter()
+        .map(|h| summary(h, Some((&written, &by_copy))))
+        .collect();
+    // Drop borrowed host lists before any group is detached.
+    drop(hosts);
     let bounds = plan_bounds(&sums);
     execute_groups(
         submitted,
@@ -418,7 +465,42 @@ mod preparing_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
+    use super::{
+        K_COPY, K_REFRESH, SPLIT_IN_FLIGHT_MAX, Summary, page_align, plan_bounds, worth_planning,
+    };
+
+    #[test]
+    fn a_card_with_enough_to_run_gets_the_submission_whole_without_planning() {
+        for in_flight in [SPLIT_IN_FLIGHT_MAX, SPLIT_IN_FLIGHT_MAX + 1, usize::MAX] {
+            assert!(!worth_planning(in_flight));
+        }
+    }
+
+    #[test]
+    fn below_the_limit_planning_remains_worthwhile() {
+        for in_flight in [0, SPLIT_IN_FLIGHT_MAX - 1] {
+            assert!(worth_planning(in_flight));
+        }
+    }
+
+    /// A cut is the first safe place with half of the weight before it,
+    /// whatever follows it; a cut refused there is tried again behind the
+    /// next list.
+    #[test]
+    fn the_cut_is_the_first_safe_place_past_half_the_weight() {
+        let of = |weights: &[u64]| -> Vec<Summary> {
+            weights.iter().map(|&weight| Summary { weight, ..Default::default() }).collect()
+        };
+        assert_eq!(plan_bounds(&of(&[100, 1, 1, 1])), [0, 1, 4]);
+        assert_eq!(plan_bounds(&of(&[1, 1, 1, 100])), [0, 4]);
+        assert_eq!(plan_bounds(&of(&[60, 60, 1, 1, 1, 1])), [0, 2, 6]);
+        assert_eq!(plan_bounds(&of(&[40, 40, 10])), [0, 3]);
+        // The first place with enough before it is refused: the second list
+        // may write anywhere. The next one is taken.
+        let mut refused = of(&[90, 30, 30, 20]);
+        refused[1].run = true;
+        assert_eq!(plan_bounds(&refused), [0, 2, 4]);
+    }
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
