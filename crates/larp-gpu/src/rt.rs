@@ -1719,7 +1719,7 @@ pub(crate) fn freed(at: u64) -> bool {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
-    if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+    if crate::bvh::arena_place(at).is_some_and(|handed| handed != 0) {
         end_at(at);
         arrays_end(at, 1);
         return true;
@@ -1784,14 +1784,13 @@ impl BlockRange {
 /// reserved buffer and `dest`'s offset in it. `None`: in no block of ours. Calls the arena's
 /// entries, which take a lock of the title's: with no lock of the layer held.
 fn range_at(dest: u64) -> Option<BlockRange> {
-    let in_arena = crate::bvh::in_arena(dest);
-    let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
+    let arena_handed = crate::bvh::arena_place(dest);
     let mut b = blocks();
     let (&base, block) = b.by_gpu.range_mut(..=dest).next_back()?;
     if dest >= base + block.len {
         return None;
     }
-    let range = if in_arena {
+    let range = if let Some(handed) = arena_handed {
         block.arena = true;
         handed
     } else if dest == base {
@@ -2194,15 +2193,214 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+/// # Safety
+/// Implementors must be plain old data with no invalid bit patterns and no
+/// padding gaps relied upon as initialized bytes.
+unsafe trait PlainBytes: Copy {}
+unsafe impl PlainBytes for u32 {}
+unsafe impl PlainBytes for u64 {}
+unsafe impl<const N: usize> PlainBytes for [u8; N] {}
+unsafe impl<const N: usize> PlainBytes for [u32; N] {}
+unsafe impl PlainBytes for RawInputsHeader {}
+unsafe impl PlainBytes for RawGeometryDesc {}
+unsafe impl PlainBytes for RawBuildDescPrefix {}
+unsafe impl PlainBytes for RawBuildDesc {}
+unsafe impl PlainBytes for RawPostBuildDesc {}
+unsafe impl PlainBytes for RawRehydrateDesc {}
+
+#[inline]
+fn read_title_bytes(at: u64, dst: &mut [u8]) -> bool {
+    crate::host::read_into(at as *const u8, dst)
+}
+
+fn read_with<T: PlainBytes + Default>(
+    at: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Option<T> {
+    if at == 0 || at.checked_add(size_of::<T>() as u64).is_none() {
         return None;
     }
     let mut v = T::default();
-    // SAFETY: `v` is plain data of that many bytes.
+    // SAFETY: `T: PlainBytes` accepts any initialized bit pattern across `size_of::<T>()` bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    read_bytes(at, bytes).then_some(v)
+}
+
+fn read_slice_with<T: PlainBytes>(
+    at: u64,
+    dst: &mut [T],
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> bool {
+    if at == 0 || dst.is_empty() {
+        return false;
+    }
+    let byte_len = std::mem::size_of_val(dst);
+    if u64::try_from(byte_len).ok().and_then(|n| at.checked_add(n)).is_none() {
+        return false;
+    }
+    // SAFETY: `T: PlainBytes` accepts any byte pattern and `dst` spans `byte_len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) };
+    read_bytes(at, bytes)
+}
+
+/// Reads a `T` of title memory.
+fn read<T: PlainBytes + Default>(at: u64) -> Option<T> {
+    read_with(at, &mut read_title_bytes)
+}
+
+/// Wire layout of the 24-byte `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS` header.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawInputsHeader {
+    kind: u32,
+    flags: u32,
+    count: u32,
+    layout: u32,
+    descs: u64,
+}
+const _: () = assert!(size_of::<RawInputsHeader>() == 24);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, kind) == 0);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, flags) == 4);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, count) == 8);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, layout) == 12);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, descs) == 16);
+
+/// Wire layout of the 56-byte `D3D12_RAYTRACING_GEOMETRY_DESC` (triangles arm).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawGeometryDesc {
+    kind: u32,
+    flags: u32,
+    transform: u64,
+    index_format: u32,
+    vertex_format: u32,
+    indices: u32,
+    vertices: u32,
+    ib: u64,
+    vb: u64,
+    stride_word: u64,
+}
+const _: () = assert!(size_of::<RawGeometryDesc>() == 56);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, kind) == 0);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, flags) == 4);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, transform) == 8);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, index_format) == 16);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, vertex_format) == 20);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, indices) == 24);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, vertices) == 28);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, ib) == 32);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, vb) == 40);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, stride_word) == 48);
+
+/// Accessed 64-byte prefix (`+0x00..+0x40`) of an 80-byte batched build description.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawBuildDescPrefix {
+    dest: u64,
+    inputs: RawInputsHeader,
+    source: u64,
+    scratch: u64,
+    post_count: u32,
+    _pad_34: u32,
+    post_at: u64,
+}
+const _: () = assert!(size_of::<RawBuildDescPrefix>() == 64);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, dest) == 0x00);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, inputs) == 0x08);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, source) == 0x20);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, scratch) == 0x28);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, post_count) == 0x30);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, post_at) == 0x38);
+
+/// Full 80-byte (`0x50`) batched build description in `BuildRaytracingAccelerationStructureBatched2X`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawBuildDesc {
+    prefix: RawBuildDescPrefix,
+    _tail: [u64; 2],
+}
+const _: () = assert!(size_of::<RawBuildDesc>() == 80);
+const _: () = assert!(std::mem::offset_of!(RawBuildDesc, prefix) == 0);
+
+/// 16-byte `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC` (12 active bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawPostBuildDesc {
+    dest: u64,
+    kind: u32,
+    _pad: u32,
+}
+const POST_BUILD_ACTIVE_BYTES: usize = 12;
+const _: () = assert!(size_of::<RawPostBuildDesc>() == 16);
+const _: () = assert!(std::mem::offset_of!(RawPostBuildDesc, dest) == 0);
+const _: () = assert!(std::mem::offset_of!(RawPostBuildDesc, kind) == 8);
+
+/// 48-byte (`0x30`) batched rehydrate description in `RehydrateRaytracingAccelerationStructureBatched2X`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawRehydrateDesc {
+    dest: u64,
+    inputs: RawInputsHeader,
+    _tail: [u64; 2],
+}
+const _: () = assert!(size_of::<RawRehydrateDesc>() == 48);
+const _: () = assert!(std::mem::offset_of!(RawRehydrateDesc, dest) == 0x00);
+const _: () = assert!(std::mem::offset_of!(RawRehydrateDesc, inputs) == 0x08);
+
+/// Decodes a 12-byte post-build descriptor entry `(dest, kind)`; `None` on a short slice.
+fn decode_post_build_entry(bytes: &[u8]) -> Option<(u64, u32)> {
+    let b: &[u8; POST_BUILD_ACTIVE_BYTES] = bytes.get(..POST_BUILD_ACTIVE_BYTES)?.try_into().ok()?;
+    let dest = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let kind = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    Some((dest, kind))
+}
+
+#[cfg(test)]
+fn decode_build_prefix_bytes(bytes: &[u8]) -> Option<RawBuildDescPrefix> {
+    let b: &[u8; 64] = bytes.get(..64)?.try_into().ok()?;
+    let u32_at = |off: usize| u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+    let u64_at = |off: usize| {
+        u64::from_le_bytes([
+            b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+        ])
+    };
+    Some(RawBuildDescPrefix {
+        dest: u64_at(0x00),
+        inputs: RawInputsHeader {
+            kind: u32_at(0x08),
+            flags: u32_at(0x0C),
+            count: u32_at(0x10),
+            layout: u32_at(0x14),
+            descs: u64_at(0x18),
+        },
+        source: u64_at(0x20),
+        scratch: u64_at(0x28),
+        post_count: u32_at(0x30),
+        _pad_34: u32_at(0x34),
+        post_at: u64_at(0x38),
+    })
+}
+
+#[cfg(test)]
+fn decode_rehydrate_bytes(bytes: &[u8]) -> Option<RawRehydrateDesc> {
+    let b: &[u8; 32] = bytes.get(..32)?.try_into().ok()?;
+    let u32_at = |off: usize| u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+    let u64_at = |off: usize| {
+        u64::from_le_bytes([
+            b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+        ])
+    };
+    Some(RawRehydrateDesc {
+        dest: u64_at(0x00),
+        inputs: RawInputsHeader {
+            kind: u32_at(0x08),
+            flags: u32_at(0x0C),
+            count: u32_at(0x10),
+            layout: u32_at(0x14),
+            descs: u64_at(0x18),
+        },
+        _tail: [0; 2],
+    })
 }
 
 /// One structure of a call, as the host builds it.
@@ -2330,19 +2528,83 @@ fn recording_jobs(jobs: &mut [Job], mut clear: impl FnMut(u64)) -> impl Iterator
 /// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
+fn read_build_batch_with(
+    base: u64,
+    count: usize,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> (Vec<u64>, Vec<(usize, u64, Result<Header, Refusal>, Vec<u64>)>) {
+    if count == 0 || base == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    // Batch-read all 80-byte build descriptions in one call when contiguous and readable;
+    // fall back to per-entry reads if the batch spans an unreadable boundary.
+    let batch: Option<Vec<RawBuildDesc>> = count
+        .checked_mul(size_of::<RawBuildDesc>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .and_then(|bytes| base.checked_add(bytes))
+        .and_then(|_| {
+            let mut raw = vec![RawBuildDesc::default(); count];
+            read_slice_with(base, &mut raw, read_bytes).then_some(raw)
+        });
+    let scratches: Vec<u64> = match &batch {
+        Some(raw) => raw.iter().map(|r| r.prefix.scratch).collect(),
+        None => (0..count as u64)
+            .map(|i| {
+                i.checked_mul(80)
+                    .and_then(|off| base.checked_add(off))
+                    .and_then(|d| d.checked_add(0x28))
+                    .and_then(|a| read_with::<u64>(a, read_bytes))
+                    .unwrap_or(0)
+            })
+            .collect(),
+    };
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let entry = if let Some(raw) = &batch {
+            let p = raw[i].prefix;
+            if p.dest == 0 {
+                continue;
+            }
+            (p.dest, decode_header(p.inputs), post_asks_from_with(p.post_count, p.post_at, read_bytes))
+        } else {
+            let Some(d) = (i as u64).checked_mul(80).and_then(|off| base.checked_add(off)) else {
+                continue;
+            };
+            if let Some(p) = read_with::<RawBuildDescPrefix>(d, read_bytes) {
+                if p.dest == 0 {
+                    continue;
+                }
+                (p.dest, decode_header(p.inputs), post_asks_from_with(p.post_count, p.post_at, read_bytes))
+            } else {
+                let Some(dest) = read_with::<u64>(d, read_bytes).filter(|&a| a != 0) else { continue };
+                let posts = match (
+                    d.checked_add(0x30).and_then(|a| read_with::<u32>(a, read_bytes)),
+                    d.checked_add(0x38).and_then(|a| read_with::<u64>(a, read_bytes)),
+                ) {
+                    (Some(n), Some(at)) => post_asks_from_with(n, at, read_bytes),
+                    _ => Vec::new(),
+                };
+                let hdr = d
+                    .checked_add(8)
+                    .map_or(Err(Refusal::Unreadable), |a| header_with(a, read_bytes));
+                (dest, hdr, posts)
+            }
+        };
+        entries.push((i, entry.0, entry.1, entry.2));
+    }
+    (scratches, entries)
+}
+
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    let count = u64::from(count.min(4096));
+    let count = count.min(4096) as usize;
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let (scratches, entries) = read_build_batch_with(descs as u64, count, &mut read_title_bytes);
     let mut jobs: Vec<Job> = Vec::new();
-    for i in 0..count {
-        let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+    for (i, dest, hdr, posts) in entries {
+        if let Some(mut job) = job_with_header(dest, hdr) {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -2363,7 +2625,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 refuse_build(&mut jobs, dest, clear_destination);
                 continue;
             };
-            let Some(scratch) = title_scratch(scratches[i as usize], &scratches) else {
+            let Some(scratch) = title_scratch(scratches[i], &scratches) else {
                 refuse_build(&mut jobs, dest, clear_destination);
                 continue;
             };
@@ -2420,15 +2682,32 @@ fn title_scratch(at: u64, all: &[u64]) -> Option<(u64, u64)> {
     Some((gpu, range))
 }
 
-/// The compacted-size asks of the 80-byte build description at `d`: its post-build
-/// descriptions (count at +0x30, pointer at +0x38; each D3D12's 16 bytes, the destination
-/// then the info type). Asks of another type are counted and not answered (the first of each
-/// type said once).
-fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+fn post_asks_from_with(
+    n: u32,
+    at: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Vec<u64> {
+    let entries = n.min(16) as usize;
+    if entries == 0 || at == 0 {
+        return Vec::new();
+    }
+    // Read all `entries` descriptors in one stack-buffered call (up to 16 * 16 = 256 bytes,
+    // stopping after the last entry's 12 active bytes so trailing padding never touches an
+    // adjacent page); fall back to one 12-byte read per entry if the batch read fails.
+    let mut buf = [0u8; 16 * size_of::<RawPostBuildDesc>()];
+    let span = (entries - 1) * size_of::<RawPostBuildDesc>() + POST_BUILD_ACTIVE_BYTES;
+    let batch_ok = at.checked_add(span as u64).is_some() && read_bytes(at, &mut buf[..span]);
     let mut asks = Vec::new();
-    for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+    for p in 0..entries {
+        let entry = if batch_ok {
+            let off = p * size_of::<RawPostBuildDesc>();
+            decode_post_build_entry(&buf[off..off + POST_BUILD_ACTIVE_BYTES])
+        } else {
+            at.checked_add((p as u64) * 16)
+                .and_then(|addr| read_with::<[u8; POST_BUILD_ACTIVE_BYTES]>(addr, read_bytes))
+                .and_then(|raw| decode_post_build_entry(&raw))
+        };
+        let Some((dest, kind)) = entry else { continue };
         if dest == 0 {
             continue;
         }
@@ -2453,6 +2732,57 @@ fn post_asks(d: u64) -> Vec<u64> {
     asks
 }
 
+/// The compacted-size asks of a build description's post-build descriptions (`n` entries at
+/// `at`, each D3D12's 16 bytes: destination then info type). Asks of another type are counted
+/// and not answered (the first of each type said once).
+#[cfg_attr(not(test), allow(dead_code))]
+fn post_asks_from(n: u32, at: u64) -> Vec<u64> {
+    post_asks_from_with(n, at, &mut read_title_bytes)
+}
+
+fn read_rehydrate_batch_with(
+    base: u64,
+    count: usize,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Vec<(u64, u64, u64, Result<Header, Refusal>)> {
+    if count == 0 || base == 0 {
+        return Vec::new();
+    }
+    let batch: Option<Vec<RawRehydrateDesc>> = count
+        .checked_mul(size_of::<RawRehydrateDesc>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .and_then(|bytes| base.checked_add(bytes))
+        .and_then(|_| {
+            let mut raw = vec![RawRehydrateDesc::default(); count];
+            read_slice_with(base, &mut raw, read_bytes).then_some(raw)
+        });
+    match &batch {
+        Some(raw) => raw
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.dest != 0)
+            .filter_map(|(i, r)| {
+                let d = (i as u64).checked_mul(48).and_then(|off| base.checked_add(off))?;
+                Some((i as u64, d, r.dest, decode_header(r.inputs)))
+            })
+            .collect(),
+        None => (0..count as u64)
+            .filter_map(|i| {
+                let d = i.checked_mul(48).and_then(|off| base.checked_add(off))?;
+                if let Some(r) = read_with::<RawRehydrateDesc>(d, read_bytes) {
+                    (r.dest != 0).then(|| (i, d, r.dest, decode_header(r.inputs)))
+                } else {
+                    let dest = read_with::<u64>(d, read_bytes).filter(|&a| a != 0)?;
+                    let hdr = d
+                        .checked_add(8)
+                        .map_or(Err(Refusal::Unreadable), |a| header_with(a, read_bytes));
+                    Some((i, d, dest, hdr))
+                }
+            })
+            .collect(),
+    }
+}
+
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
@@ -2461,22 +2791,18 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
+    let count = count.min(4096) as usize;
     let mut jobs = Vec::new();
-    // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
-        .filter_map(|i| {
-            let d = descs as u64 + i * 48;
-            read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
-        })
-        .collect();
+    // (the description's index, its address, its destination, its pre-decoded inputs header)
+    let dests = read_rehydrate_batch_with(descs as u64, count, &mut read_title_bytes);
     // A rehydrate where a structure stands: the title rehydrates a blob again while its
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
-    for (i, d, dest) in dests {
+    for (i, d, dest, hdr) in dests {
         #[cfg(not(feature = "diagnostics"))]
-        let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+        let _ = (i, d);
+        if let Some(mut job) = job_with_header(dest, hdr) {
             job.flags &= !0x20;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -2681,14 +3007,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }
 }
 
-/// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
-/// structure at `dest`; on refusal the caller clears the destination in batch order.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+/// The host form of a structure's pre-decoded D3D12 inputs header at `dest`; on refusal the
+/// caller clears the destination in batch order.
+fn job_with_header(dest: u64, hdr: Result<Header, Refusal>) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
+    let Header { top, flags, count, descs: at } = match hdr {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
@@ -2723,28 +3049,28 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap, ib_bytes)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
-                }
-                if let Some((source, stride)) = positions {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
-                    job.positions.push((job.geometries.len(), source, vertices, stride));
-                }
-                if let Some((at, bytes)) = transform {
-                    job.transforms.push((job.geometries.len(), at, bytes));
-                }
-                job.geometries.push(g);
-                #[cfg(feature = "diagnostics")]
-                job.sources.push(seen);
-                #[cfg(not(feature = "diagnostics"))]
-                let () = seen;
-            }
-            Err(r) => return refuse(r),
+    let res = for_each_geometry_desc(at, count.min(MOST_GEOMETRIES), 0, |described| {
+        let (g, decode, positions, transform, seen) = geometry_from_described(described, &mut copies)?;
+        if let Some((source, triangles, swap, ib_bytes)) = decode {
+            job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
         }
+        if let Some((source, stride)) = positions {
+            // SAFETY: triangle descriptions (`geometry_from_described` makes only those).
+            let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
+            job.positions.push((job.geometries.len(), source, vertices, stride));
+        }
+        if let Some((at, bytes)) = transform {
+            job.transforms.push((job.geometries.len(), at, bytes));
+        }
+        job.geometries.push(g);
+        #[cfg(feature = "diagnostics")]
+        job.sources.push(seen);
+        #[cfg(not(feature = "diagnostics"))]
+        let () = seen;
+        Ok(())
+    });
+    if let Err(r) = res {
+        return refuse(r);
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
     Some(job)
@@ -2815,6 +3141,7 @@ const MOST_GEOMETRIES: u32 = 1 << 16;
 /// them: the level, the D3D12 build flags (the title's bits above them dropped), the count, the
 /// title address of the instance or geometry descriptions. A layout other than an array is
 /// refused (with descriptions to read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Header {
     top: bool,
     flags: u32,
@@ -2822,16 +3149,35 @@ struct Header {
     descs: u64,
 }
 
-fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
-    if count > 0 && layout != 0 {
+fn decode_header(raw: RawInputsHeader) -> Result<Header, Refusal> {
+    if raw.count > 0 && raw.layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    Ok(Header { top: raw.kind == 0, flags: raw.flags & 0x3F, count: raw.count, descs: raw.descs })
+}
+
+#[cfg(test)]
+fn decode_header_bytes(bytes: &[u8]) -> Result<Header, Refusal> {
+    let b: &[u8; 24] = bytes.get(..24).and_then(|s| s.try_into().ok()).ok_or(Refusal::Unreadable)?;
+    decode_header(RawInputsHeader {
+        kind: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        flags: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        count: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        layout: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        descs: u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+    })
+}
+
+fn header_with(
+    at: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Result<Header, Refusal> {
+    let raw = read_with::<RawInputsHeader>(at, read_bytes).ok_or(Refusal::Unreadable)?;
+    decode_header(raw)
+}
+
+fn header(at: u64) -> Result<Header, Refusal> {
+    header_with(at, &mut read_title_bytes)
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -2852,34 +3198,22 @@ struct Described {
     swap: bool,
 }
 
-/// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
-/// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
-/// no buffer: what the build takes ([`geometry`] sets its addresses) and the prebuild sizes
-/// ([`prebuild`]), so that the title is told the sizes of what the host builds. The host's
-/// formats: format 16 (quantised positions) decoded to R32G32B32_FLOAT with a stride of 12,
-/// the packed index format 53 decoded to R16_UINT, three indices a triangle (what the title
-/// tells its prebuilds: 57 and that count). D3D12's prebuild may look at whether an address is
-/// null and at nothing behind it: each address the build will have (a transform where the
-/// field is not 0, an index buffer where there is an index format, a vertex buffer where there
-/// are vertices) is `stand_in` here, the others 0.
-fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+fn decode_geometry(raw: RawGeometryDesc, stand_in: u64) -> Result<Described, Refusal> {
+    if raw.kind != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = raw.flags;
+    let transform = raw.transform;
+    let (index_format, vertex_format) = (raw.index_format, raw.vertex_format);
+    let (indices, vertices) = (raw.indices, raw.vertices);
+    let (ib, vb) = (raw.ib, raw.vb);
+    let stride_word = raw.stride_word;
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
     let swap = stride_word & 0x8000 != 0;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    if vertices > 0 && stride % comp != 0 {
+    if vertices > 0 && !stride.is_multiple_of(comp) {
         return Err(Refusal::Alignment);
     }
     // What the build reads: the decoded positions of format 16, else the title's vertices.
@@ -2911,6 +3245,127 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         },
     };
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+}
+
+#[cfg(test)]
+fn decode_geometry_bytes(bytes: &[u8], stand_in: u64) -> Result<Described, Refusal> {
+    if bytes.len() < size_of::<RawGeometryDesc>() {
+        if let Some(kind_bytes) = bytes.get(..4) {
+            let kind = u32::from_le_bytes([kind_bytes[0], kind_bytes[1], kind_bytes[2], kind_bytes[3]]);
+            if kind != 0 {
+                return Err(Refusal::Procedural);
+            }
+        }
+        return Err(Refusal::Unreadable);
+    }
+    let u32_at = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+    let u64_at = |off: usize| {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    };
+    decode_geometry(
+        RawGeometryDesc {
+            kind: u32_at(0),
+            flags: u32_at(4),
+            transform: u64_at(8),
+            index_format: u32_at(16),
+            vertex_format: u32_at(20),
+            indices: u32_at(24),
+            vertices: u32_at(28),
+            ib: u64_at(32),
+            vb: u64_at(40),
+            stride_word: u64_at(48),
+        },
+        stand_in,
+    )
+}
+
+fn describe_with(
+    g: u64,
+    stand_in: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Result<Described, Refusal> {
+    let Some(raw) = read_with::<RawGeometryDesc>(g, read_bytes) else {
+        // Preserve legacy error precedence when a procedural descriptor's type dword is
+        // readable at a page boundary even though the full 56-byte triangle layout is not.
+        if read_with::<u32>(g, read_bytes).is_some_and(|kind| kind != 0) {
+            return Err(Refusal::Procedural);
+        }
+        return Err(Refusal::Unreadable);
+    };
+    decode_geometry(raw, stand_in)
+}
+
+/// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
+/// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
+/// no buffer: what the build takes ([`geometry_from_described`] sets its addresses) and the
+/// prebuild sizes ([`prebuild`]), so that the title is told the sizes of what the host builds.
+/// The host's formats: format 16 (quantised positions) decoded to R32G32B32_FLOAT with a stride
+/// of 12, the packed index format 53 decoded to R16_UINT, three indices a triangle (what the
+/// title tells its prebuilds: 57 and that count). D3D12's prebuild may look at whether an
+/// address is null and at nothing behind it: each address the build will have (a transform where
+/// the field is not 0, an index buffer where there is an index format, a vertex buffer where
+/// there are vertices) is `stand_in` here, the others 0.
+#[cfg_attr(not(test), allow(dead_code))]
+fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    describe_with(g, stand_in, &mut read_title_bytes)
+}
+
+fn for_each_geometry_desc_with(
+    at: u64,
+    count: u32,
+    stand_in: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+    mut f: impl FnMut(Described) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    const CHUNK: usize = 64;
+    let total = count as usize;
+    let mut buf = [RawGeometryDesc::default(); CHUNK];
+    let mut done = 0usize;
+    while done < total {
+        let take = (total - done).min(CHUNK);
+        if at == 0 {
+            return Err(Refusal::Unreadable);
+        }
+        let Some(chunk_at) = (done as u64).checked_mul(56).and_then(|off| at.checked_add(off)) else {
+            return Err(Refusal::Unreadable);
+        };
+        let chunk_ok = chunk_at.checked_add((take as u64) * 56).is_some()
+            && read_slice_with(chunk_at, &mut buf[..take], read_bytes);
+        if chunk_ok {
+            for &raw in &buf[..take] {
+                f(decode_geometry(raw, stand_in)?)?;
+            }
+        } else {
+            for j in 0..take {
+                let Some(entry_at) = chunk_at.checked_add((j as u64) * 56) else {
+                    return Err(Refusal::Unreadable);
+                };
+                f(describe_with(entry_at, stand_in, read_bytes)?)?;
+            }
+        }
+        done += take;
+    }
+    Ok(())
+}
+
+/// Reads and decodes `count` contiguous 56-byte geometry descriptions at `at` in stack-buffered
+/// chunks of up to 64, falling back to per-entry [`describe`] if a chunk read fails.
+fn for_each_geometry_desc(
+    at: u64,
+    count: u32,
+    stand_in: u64,
+    f: impl FnMut(Described) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    for_each_geometry_desc_with(at, count, stand_in, &mut read_title_bytes, f)
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -2967,9 +3422,12 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
-                geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
-            }
+            let n = h.count.min(MOST_GEOMETRIES);
+            geometries.reserve(n as usize);
+            for_each_geometry_desc(h.descs, n, stand_in, |d| {
+                geometries.push(d.desc);
+                Ok(())
+            })?;
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags & !0x20, h.count, &geometries, instances);
@@ -3000,14 +3458,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
 }
 
-/// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
-/// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
-/// corner swap), the quantised positions to decode for it: (host address and bias of the
-/// header, stride), its transform (title address, the 48 bytes there now; the description's
-/// `Transform3x4` is set by [`place_transforms`]), and its title side.
+/// Resolves a decoded [`Described`] geometry into host build addresses, packed index decode
+/// inputs, quantised position decode inputs, its 48-byte transform snapshot, and its title side.
 #[allow(clippy::type_complexity)]
-fn geometry(
-    g: u64,
+fn geometry_from_described(
+    described: Described,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
 ) -> Result<
     (
@@ -3020,7 +3475,7 @@ fn geometry(
     Refusal,
 > {
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
-        describe(g, 0)?;
+        described;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
@@ -7735,5 +8190,462 @@ mod give_sizes_barrier_tests {
         assert_eq!(calls, 256);
         let expected: Vec<usize> = (0..256).map(|k| k * 10).collect();
         assert_eq!(barriers.as_slice(), expected.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod batched_read_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    use super::{
+        Described, Header, POST_BUILD_ACTIVE_BYTES, RawBuildDesc, RawBuildDescPrefix, RawGeometryDesc,
+        RawInputsHeader, RawPostBuildDesc, RawRehydrateDesc, Refusal, decode_build_prefix_bytes,
+        decode_geometry, decode_geometry_bytes, decode_header, decode_header_bytes,
+        decode_post_build_entry, decode_rehydrate_bytes, describe, describe_with,
+        for_each_geometry_desc, for_each_geometry_desc_with, header, post_asks_from,
+        post_asks_from_with, read_build_batch_with, read_rehydrate_batch_with,
+    };
+
+    fn bounded_reader<'a>(base: u64, backing: &'a [u8]) -> impl FnMut(u64, &mut [u8]) -> bool + 'a {
+        move |at, dst| {
+            let Some(off) = at.checked_sub(base) else { return false };
+            let Ok(off) = usize::try_from(off) else { return false };
+            let Some(end) = off.checked_add(dst.len()) else { return false };
+            let Some(src) = backing.get(off..end) else { return false };
+            dst.copy_from_slice(src);
+            true
+        }
+    }
+
+    fn legacy_decode_header(bytes: &[u8]) -> Result<Header, Refusal> {
+        let r32 = |off: usize| -> Option<u32> {
+            let s = bytes.get(off..off + 4)?;
+            Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        };
+        let r64 = |off: usize| -> Option<u64> {
+            let s = bytes.get(off..off + 8)?;
+            Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+        };
+        let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
+            (r32(0), r32(4), r32(8), r32(12), r64(16))
+        else {
+            return Err(Refusal::Unreadable);
+        };
+        if count > 0 && layout != 0 {
+            return Err(Refusal::Layout);
+        }
+        Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    }
+
+    fn assert_described_eq(a: &Described, b: &Described) {
+        assert_eq!(a.index_format, b.index_format);
+        assert_eq!(a.vertex_format, b.vertex_format);
+        assert_eq!(a.transform, b.transform);
+        assert_eq!(a.indices, b.indices);
+        assert_eq!(a.vertices, b.vertices);
+        assert_eq!(a.ib, b.ib);
+        assert_eq!(a.vb, b.vb);
+        assert_eq!(a.stride, b.stride);
+        assert_eq!(a.swap, b.swap);
+        assert_eq!(a.desc.Type, b.desc.Type);
+        assert_eq!(a.desc.Flags, b.desc.Flags);
+        // SAFETY: `decode_geometry` always populates the `Triangles` union arm.
+        let (ta, tb) = unsafe { (a.desc.Anonymous.Triangles, b.desc.Anonymous.Triangles) };
+        assert_eq!(ta.Transform3x4, tb.Transform3x4);
+        assert_eq!(ta.IndexFormat, tb.IndexFormat);
+        assert_eq!(ta.VertexFormat, tb.VertexFormat);
+        assert_eq!(ta.IndexCount, tb.IndexCount);
+        assert_eq!(ta.VertexCount, tb.VertexCount);
+        assert_eq!(ta.IndexBuffer, tb.IndexBuffer);
+        assert_eq!(ta.VertexBuffer.StartAddress, tb.VertexBuffer.StartAddress);
+        assert_eq!(ta.VertexBuffer.StrideInBytes, tb.VertexBuffer.StrideInBytes);
+    }
+
+    fn make_raw_geometry_bytes(
+        kind: u32,
+        flags: u32,
+        transform: u64,
+        index_format: u32,
+        vertex_format: u32,
+        indices: u32,
+        vertices: u32,
+        ib: u64,
+        vb: u64,
+        stride_word: u64,
+    ) -> [u8; 56] {
+        let mut buf = [0u8; 56];
+        buf[0..4].copy_from_slice(&kind.to_le_bytes());
+        buf[4..8].copy_from_slice(&flags.to_le_bytes());
+        buf[8..16].copy_from_slice(&transform.to_le_bytes());
+        buf[16..20].copy_from_slice(&index_format.to_le_bytes());
+        buf[20..24].copy_from_slice(&vertex_format.to_le_bytes());
+        buf[24..28].copy_from_slice(&indices.to_le_bytes());
+        buf[28..32].copy_from_slice(&vertices.to_le_bytes());
+        buf[32..40].copy_from_slice(&ib.to_le_bytes());
+        buf[40..48].copy_from_slice(&vb.to_le_bytes());
+        buf[48..56].copy_from_slice(&stride_word.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn header_contiguous_read_matches_legacy_reads_across_valid_error_and_short_cases() {
+        let cases = [
+            // Top level with high title flag bits masked to 0x3F.
+            (0u32, 0xFFFF_FF3Fu32, 128u32, 0u32, 0x0000_1234_5678_9ABCu64),
+            // Bottom level with array layout.
+            (1u32, 0x15u32, 17u32, 0u32, 0x0000_DEAD_BEEF_0000u64),
+            // Count == 0 ignores non-zero layout.
+            (1u32, 0x04u32, 0u32, 1u32, 0u64),
+            // Count > 0 with non-zero layout -> Refusal::Layout.
+            (0u32, 0x01u32, 4u32, 1u32, 0x1000u64),
+        ];
+        for (kind, flags, count, layout, descs) in cases {
+            let mut raw_bytes = [0u8; 24];
+            raw_bytes[0..4].copy_from_slice(&kind.to_le_bytes());
+            raw_bytes[4..8].copy_from_slice(&flags.to_le_bytes());
+            raw_bytes[8..12].copy_from_slice(&count.to_le_bytes());
+            raw_bytes[12..16].copy_from_slice(&layout.to_le_bytes());
+            raw_bytes[16..24].copy_from_slice(&descs.to_le_bytes());
+
+            let expected = legacy_decode_header(&raw_bytes);
+            assert_eq!(decode_header_bytes(&raw_bytes), expected);
+
+            let raw_struct = RawInputsHeader { kind, flags, count, layout, descs };
+            assert_eq!(decode_header(raw_struct), expected);
+            assert_eq!(header(&raw_struct as *const RawInputsHeader as usize as u64), expected);
+        }
+
+        // Null pointer and every short slice 0..24 fail with Refusal::Unreadable.
+        assert_eq!(header(0), Err(Refusal::Unreadable));
+        let full = [0u8; 24];
+        for short in 0..24 {
+            assert_eq!(decode_header_bytes(&full[..short]), Err(Refusal::Unreadable));
+            assert_eq!(legacy_decode_header(&full[..short]), Err(Refusal::Unreadable));
+        }
+    }
+
+    #[test]
+    fn geometry_contiguous_read_matches_field_offsets_and_error_precedence() {
+        let stand_in = 0x0000_0000_CAFE_0000u64;
+
+        // Quantised positions (format 16 -> R32G32B32_FLOAT, stride 12) + packed indices
+        // (format 53 -> R16_UINT, count rounded down to multiple of 3) + corner swap bit 15.
+        let raw_bytes = make_raw_geometry_bytes(
+            0,
+            0xFFFF_FF03, // masked to & 3
+            0x0000_0010_0000_1000,
+            53,
+            16,
+            101, // 101 / 3 * 3 == 99
+            42,
+            0x0000_0020_0000_2000,
+            0x0000_0030_0000_3000,
+            0xFFFF_8008, // stride = 8 (aligned to 4), swap = true
+        );
+        let by_bytes = decode_geometry_bytes(&raw_bytes, stand_in).expect("valid quantised+packed geometry");
+        let by_mem = describe(raw_bytes.as_ptr() as usize as u64, stand_in).expect("live memory read");
+        assert_described_eq(&by_bytes, &by_mem);
+        assert_eq!(by_bytes.stride, 8);
+        assert!(by_bytes.swap);
+        assert_eq!(by_bytes.desc.Flags, D3D12_RAYTRACING_GEOMETRY_FLAGS(3));
+        // SAFETY: triangles arm.
+        let tri = unsafe { by_bytes.desc.Anonymous.Triangles };
+        assert_eq!(tri.Transform3x4, stand_in);
+        assert_eq!(tri.IndexFormat, DXGI_FORMAT_R16_UINT);
+        assert_eq!(tri.VertexFormat, DXGI_FORMAT_R32G32B32_FLOAT);
+        assert_eq!(tri.IndexCount, 99);
+        assert_eq!(tri.VertexCount, 42);
+        assert_eq!(tri.IndexBuffer, stand_in);
+        assert_eq!(tri.VertexBuffer.StartAddress, stand_in);
+        assert_eq!(tri.VertexBuffer.StrideInBytes, 12);
+
+        // Non-indexed R32G32B32_FLOAT (format 6), zero transform and zero vertices.
+        let plain_bytes = make_raw_geometry_bytes(0, 1, 0, 0, 6, 0, 0, 0, 0x4000, 16);
+        let plain = decode_geometry_bytes(&plain_bytes, stand_in).expect("valid empty plain geometry");
+        assert!(!plain.swap);
+        assert_eq!(plain.stride, 16);
+        // SAFETY: triangles arm.
+        let ptri = unsafe { plain.desc.Anonymous.Triangles };
+        assert_eq!(ptri.Transform3x4, 0);
+        assert_eq!(ptri.IndexFormat, DXGI_FORMAT_UNKNOWN);
+        assert_eq!(ptri.VertexFormat, DXGI_FORMAT_R32G32B32_FLOAT);
+        assert_eq!(ptri.IndexBuffer, 0);
+        assert_eq!(ptri.VertexBuffer.StartAddress, 0);
+        assert_eq!(ptri.VertexBuffer.StrideInBytes, 16);
+
+        // Refusal cases match legacy checks.
+        let proc_bytes = make_raw_geometry_bytes(1, 0, 0, 0, 6, 0, 3, 0, 0, 12);
+        assert!(matches!(decode_geometry_bytes(&proc_bytes, stand_in), Err(Refusal::Procedural)));
+        // Procedural error precedence preserved even on a short slice (>= 4 bytes).
+        assert!(matches!(decode_geometry_bytes(&proc_bytes[..4], stand_in), Err(Refusal::Procedural)));
+        assert!(matches!(decode_geometry_bytes(&proc_bytes[..3], stand_in), Err(Refusal::Unreadable)));
+
+        let bad_vfmt = make_raw_geometry_bytes(0, 0, 0, 0, 999, 0, 3, 0, 0, 12);
+        assert!(matches!(decode_geometry_bytes(&bad_vfmt, stand_in), Err(Refusal::VertexFormat)));
+
+        let bad_align = make_raw_geometry_bytes(0, 0, 0, 0, 6, 0, 3, 0, 0, 10); // comp=4, stride=10
+        assert!(matches!(decode_geometry_bytes(&bad_align, stand_in), Err(Refusal::Alignment)));
+
+        let bad_ifmt = make_raw_geometry_bytes(0, 0, 0, 99, 6, 3, 3, 0, 0, 12);
+        assert!(matches!(decode_geometry_bytes(&bad_ifmt, stand_in), Err(Refusal::IndexFormat)));
+
+        // Every short triangle slice 0..56 returns Refusal::Unreadable.
+        for short in 0..56 {
+            assert!(
+                matches!(decode_geometry_bytes(&raw_bytes[..short], stand_in), Err(Refusal::Unreadable)),
+                "short geometry len {short} must fail"
+            );
+        }
+        assert!(matches!(describe(0, stand_in), Err(Refusal::Unreadable)));
+    }
+
+    #[test]
+    fn for_each_geometry_desc_spans_multiple_64_entry_chunks_with_exact_parity() {
+        let count = 135usize; // > 2 chunks of 64
+        let raw_list: Vec<RawGeometryDesc> = (0..count)
+            .map(|i| RawGeometryDesc {
+                kind: 0,
+                flags: (i as u32) & 3,
+                transform: if i % 3 == 0 { 0x1000 + i as u64 } else { 0 },
+                index_format: if i % 2 == 0 { 57 } else { 42 },
+                vertex_format: 6,
+                indices: (i as u32 + 1) * 3,
+                vertices: (i as u32 + 1) * 3,
+                ib: 0x2000 + (i as u64) * 64,
+                vb: 0x3000 + (i as u64) * 128,
+                stride_word: 12,
+            })
+            .collect();
+
+        let stand_in = 0xABCD_0000u64;
+        let mut collected = Vec::new();
+        for_each_geometry_desc(raw_list.as_ptr() as usize as u64, count as u32, stand_in, |d| {
+            collected.push(d);
+            Ok(())
+        })
+        .expect("multi-chunk geometry batch succeeds");
+
+        assert_eq!(collected.len(), count);
+        for (i, d) in collected.iter().enumerate() {
+            let expected = decode_geometry(raw_list[i], stand_in).unwrap();
+            assert_described_eq(d, &expected);
+        }
+    }
+
+    #[test]
+    fn build_postbuild_and_rehydrate_layouts_match_offsets_and_reject_short_slices() {
+        // 80-byte RawBuildDesc layout parity.
+        let mut build_bytes = [0u8; 80];
+        build_bytes[0x00..0x08].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        build_bytes[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes()); // kind = bottom
+        build_bytes[0x0C..0x10].copy_from_slice(&0x05u32.to_le_bytes()); // flags
+        build_bytes[0x10..0x14].copy_from_slice(&7u32.to_le_bytes()); // count
+        build_bytes[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // layout
+        build_bytes[0x18..0x20].copy_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes()); // descs
+        build_bytes[0x20..0x28].copy_from_slice(&0x9999_AAAA_BBBB_CCCCu64.to_le_bytes()); // source
+        build_bytes[0x28..0x30].copy_from_slice(&0xDDDD_EEEE_0000_1000u64.to_le_bytes()); // scratch
+        build_bytes[0x30..0x34].copy_from_slice(&2u32.to_le_bytes()); // post_count
+        build_bytes[0x38..0x40].copy_from_slice(&0x0000_0000_FEED_F000u64.to_le_bytes()); // post_at
+
+        let p = decode_build_prefix_bytes(&build_bytes).expect("valid 80-byte build desc");
+        assert_eq!(p.dest, 0x1111_2222_3333_4444);
+        assert_eq!(p.inputs.kind, 1);
+        assert_eq!(p.inputs.flags, 0x05);
+        assert_eq!(p.inputs.count, 7);
+        assert_eq!(p.inputs.layout, 0);
+        assert_eq!(p.inputs.descs, 0x5555_6666_7777_8888);
+        assert_eq!(p.source, 0x9999_AAAA_BBBB_CCCC);
+        assert_eq!(p.scratch, 0xDDDD_EEEE_0000_1000);
+        assert_eq!(p.post_count, 2);
+        assert_eq!(p.post_at, 0x0000_0000_FEED_F000);
+        assert!(decode_build_prefix_bytes(&build_bytes[..63]).is_none());
+        assert_eq!(size_of::<RawBuildDesc>(), 80);
+        assert_eq!(size_of::<RawBuildDescPrefix>(), 64);
+
+        // 16-byte post-build descriptor entry decoding (12 active bytes) and live batch read.
+        let compact_kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
+        let mut pb_entry = [0u8; 16];
+        pb_entry[0..8].copy_from_slice(&0x0000_0001_0000_0200u64.to_le_bytes());
+        pb_entry[8..12].copy_from_slice(&compact_kind.to_le_bytes());
+        assert_eq!(decode_post_build_entry(&pb_entry), Some((0x0000_0001_0000_0200, compact_kind)));
+        assert_eq!(
+            decode_post_build_entry(&pb_entry[..POST_BUILD_ACTIVE_BYTES]),
+            Some((0x0000_0001_0000_0200, compact_kind))
+        );
+        for short in 0..POST_BUILD_ACTIVE_BYTES {
+            assert_eq!(decode_post_build_entry(&pb_entry[..short]), None);
+        }
+
+        let pb_array = [
+            RawPostBuildDesc { dest: 0x1000, kind: compact_kind, _pad: 0xDEAD_BEEF },
+            RawPostBuildDesc { dest: 0, kind: compact_kind, _pad: 0 }, // zero dest skipped
+            RawPostBuildDesc { dest: 0x2000, kind: compact_kind, _pad: 0xCAFE_BABE },
+        ];
+        let asks = post_asks_from(pb_array.len() as u32, pb_array.as_ptr() as usize as u64);
+        assert_eq!(asks, vec![0x1000, 0x2000]);
+        assert!(post_asks_from(0, pb_array.as_ptr() as usize as u64).is_empty());
+        assert!(post_asks_from(3, 0).is_empty());
+
+        // 48-byte RawRehydrateDesc layout parity.
+        let mut reh_bytes = [0u8; 48];
+        reh_bytes[0x00..0x08].copy_from_slice(&0x0000_ABCD_0000_1234u64.to_le_bytes());
+        reh_bytes[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        reh_bytes[0x0C..0x10].copy_from_slice(&0x24u32.to_le_bytes());
+        reh_bytes[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+        reh_bytes[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        reh_bytes[0x18..0x20].copy_from_slice(&0x0000_0000_8888_0000u64.to_le_bytes());
+        let r = decode_rehydrate_bytes(&reh_bytes).expect("valid 48-byte rehydrate desc");
+        assert_eq!(r.dest, 0x0000_ABCD_0000_1234);
+        assert_eq!(
+            decode_header(r.inputs),
+            Ok(Header { top: false, flags: 0x24, count: 3, descs: 0x0000_0000_8888_0000 })
+        );
+        assert!(decode_rehydrate_bytes(&reh_bytes[..31]).is_none());
+        assert_eq!(size_of::<RawRehydrateDesc>(), 48);
+    }
+
+    #[test]
+    fn production_describe_with_and_chunk_fallback_preserve_procedural_precedence_and_order() {
+        const BASE: u64 = 0x10_0000;
+        let stand_in = 0xABCD_0000u64;
+        let valid_bytes = make_raw_geometry_bytes(0, 1, 0, 57, 6, 3, 3, 0x2000, 0x3000, 12);
+        let proc_bytes = make_raw_geometry_bytes(1, 0, 0, 0, 6, 0, 3, 0, 0, 12);
+
+        // Production describe_with at page boundary: 4 readable bytes with kind=1 -> Procedural,
+        // 3 readable bytes -> Unreadable; 55-byte valid triangle -> Unreadable.
+        assert!(matches!(
+            describe_with(BASE, stand_in, &mut bounded_reader(BASE, &proc_bytes[..4])),
+            Err(Refusal::Procedural)
+        ));
+        assert!(matches!(
+            describe_with(BASE, stand_in, &mut bounded_reader(BASE, &proc_bytes[..3])),
+            Err(Refusal::Unreadable)
+        ));
+        assert!(matches!(
+            describe_with(BASE, stand_in, &mut bounded_reader(BASE, &valid_bytes[..55])),
+            Err(Refusal::Unreadable)
+        ));
+
+        // 3-entry chunk truncated at 56 + 4 bytes (entry 0 valid, entry 1 kind=1 4 bytes, entry 2 unreadable):
+        // chunk read fails and per-entry fallback must visit entry 0 then stop on entry 1 with Procedural.
+        let mut backing = Vec::with_capacity(60);
+        backing.extend_from_slice(&valid_bytes);
+        backing.extend_from_slice(&proc_bytes[..4]);
+        let mut visited = 0usize;
+        let res = for_each_geometry_desc_with(
+            BASE,
+            3,
+            stand_in,
+            &mut bounded_reader(BASE, &backing),
+            |d| {
+                visited += 1;
+                assert_eq!(d.indices, 3);
+                Ok(())
+            },
+        );
+        assert_eq!(visited, 1);
+        assert!(matches!(res, Err(Refusal::Procedural)));
+
+        // Address overflow returns Err(Refusal::Unreadable) rather than wrapping around 0.
+        let mut zero_reader = |_: u64, dst: &mut [u8]| {
+            dst.fill(0);
+            true
+        };
+        assert!(matches!(
+            for_each_geometry_desc_with(u64::MAX - 16, 3, stand_in, &mut zero_reader, |_| Ok(())),
+            Err(Refusal::Unreadable)
+        ));
+        assert!(matches!(
+            for_each_geometry_desc_with(u64::MAX - 2, 1, stand_in, &mut zero_reader, |_| Ok(())),
+            Err(Refusal::Unreadable)
+        ));
+    }
+
+    #[test]
+    fn production_build_rehydrate_and_postbuild_fallbacks_handle_page_boundaries() {
+        const BASE: u64 = 0x20_0000;
+        const POST_BASE: u64 = 0x30_0000;
+        let compact_kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
+
+        let make_build_entry = |dest: u64, kind: u32, count: u32, scratch: u64, post_count: u32, post_at: u64| {
+            let mut b = [0u8; 80];
+            b[0x00..0x08].copy_from_slice(&dest.to_le_bytes());
+            b[0x08..0x0C].copy_from_slice(&kind.to_le_bytes());
+            b[0x0C..0x10].copy_from_slice(&0x05u32.to_le_bytes());
+            b[0x10..0x14].copy_from_slice(&count.to_le_bytes());
+            b[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+            b[0x18..0x20].copy_from_slice(&0x5555_0000u64.to_le_bytes());
+            b[0x28..0x30].copy_from_slice(&scratch.to_le_bytes());
+            b[0x30..0x34].copy_from_slice(&post_count.to_le_bytes());
+            b[0x38..0x40].copy_from_slice(&post_at.to_le_bytes());
+            b
+        };
+
+        // Post-build batch of 2 entries truncated after 16 bytes (entry 0's 12 active bytes + 4 pad,
+        // entry 1 unmapped): batch fails, per-entry 12-byte fallback recovers entry 0.
+        let mut pb_backing = [0u8; 16];
+        pb_backing[0..8].copy_from_slice(&0x9000_1000u64.to_le_bytes());
+        pb_backing[8..12].copy_from_slice(&compact_kind.to_le_bytes());
+        assert_eq!(
+            post_asks_from_with(2, POST_BASE, &mut bounded_reader(POST_BASE, &pb_backing)),
+            vec![0x9000_1000]
+        );
+
+        // Case A: 2 build entries where entry 1 ends right after its 64-byte RawBuildDescPrefix.
+        let e0 = make_build_entry(0x1111_0000, 1, 4, 0xA000, 2, POST_BASE);
+        let e1 = make_build_entry(0x2222_0000, 0, 2, 0xB000, 0, 0);
+        let mut build_backing = Vec::with_capacity(144);
+        build_backing.extend_from_slice(&e0);
+        build_backing.extend_from_slice(&e1[..64]);
+        let mut combined_reader = |at: u64, dst: &mut [u8]| -> bool {
+            bounded_reader(BASE, &build_backing)(at, dst)
+                || bounded_reader(POST_BASE, &pb_backing)(at, dst)
+        };
+        let (scratches, entries) = read_build_batch_with(BASE, 2, &mut combined_reader);
+        assert_eq!(scratches, vec![0xA000, 0xB000]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, 0);
+        assert_eq!(entries[0].1, 0x1111_0000);
+        assert_eq!(entries[0].2, Ok(Header { top: false, flags: 5, count: 4, descs: 0x5555_0000 }));
+        assert_eq!(entries[0].3, vec![0x9000_1000]);
+        assert_eq!(entries[1].0, 1);
+        assert_eq!(entries[1].1, 0x2222_0000);
+        assert_eq!(entries[1].2, Ok(Header { top: true, flags: 5, count: 2, descs: 0x5555_0000 }));
+        assert!(entries[1].3.is_empty());
+
+        // Case B: 32-byte partial prefix (dest + 24-byte inputs readable, post/scratch unreadable).
+        let (scratches_short, entries_short) =
+            read_build_batch_with(BASE, 1, &mut bounded_reader(BASE, &e0[..32]));
+        assert_eq!(scratches_short, vec![0]);
+        assert_eq!(entries_short.len(), 1);
+        assert_eq!(entries_short[0].1, 0x1111_0000);
+        assert_eq!(entries_short[0].2, Ok(Header { top: false, flags: 5, count: 4, descs: 0x5555_0000 }));
+        assert!(entries_short[0].3.is_empty());
+
+        // Rehydrate: 2 entries where entry 1 ends after 32 bytes (dest + 24-byte inputs, _tail unmapped).
+        const REH_BASE: u64 = 0x40_0000;
+        let make_reh_entry = |dest: u64, count: u32| {
+            let mut r = [0u8; 48];
+            r[0x00..0x08].copy_from_slice(&dest.to_le_bytes());
+            r[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+            r[0x0C..0x10].copy_from_slice(&0x24u32.to_le_bytes());
+            r[0x10..0x14].copy_from_slice(&count.to_le_bytes());
+            r[0x18..0x20].copy_from_slice(&0x8888_0000u64.to_le_bytes());
+            r
+        };
+        let r0 = make_reh_entry(0xCAFE_0000, 3);
+        let r1 = make_reh_entry(0xBEEF_0000, 9);
+        let mut reh_backing = Vec::with_capacity(80);
+        reh_backing.extend_from_slice(&r0);
+        reh_backing.extend_from_slice(&r1[..32]);
+        let reh = read_rehydrate_batch_with(REH_BASE, 2, &mut bounded_reader(REH_BASE, &reh_backing));
+        assert_eq!(
+            reh,
+            vec![
+                (0, REH_BASE, 0xCAFE_0000, Ok(Header { top: false, flags: 0x24, count: 3, descs: 0x8888_0000 })),
+                (1, REH_BASE + 48, 0xBEEF_0000, Ok(Header { top: false, flags: 0x24, count: 9, descs: 0x8888_0000 })),
+            ]
+        );
     }
 }

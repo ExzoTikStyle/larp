@@ -42,6 +42,15 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
+/// Decodes the first two header dwords `(d0, d1)` of a packed index buffer from a
+/// contiguous 8-byte little-endian slice; `None` on a short slice.
+fn decode_packed_header(bytes: &[u8]) -> Option<(u32, u32)> {
+    let b: &[u8; 8] = bytes.get(..8)?.try_into().ok()?;
+    let d0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let d1 = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    Some((d0, d1))
+}
+
 /// The bytes of an index buffer in the console's packed format (DXGI
 /// format 53 in a geometry description), at `ib`, as the builder's
 /// triangle loaders read it (`ReloadTriangles.ll`, `LoadTriangles.ll`): a
@@ -56,7 +65,10 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some(header) = read::<[u8; 8]>(ib) else {
+        return 0;
+    };
+    let Some((d0, d1)) = decode_packed_header(&header) else {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
@@ -222,34 +234,92 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
-/// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
-/// this build, none made yet, or after the device's end).
-fn arena_entry(slot: u64) -> Option<(u64, u64)> {
-    let global = ARENA.load(Ordering::Acquire) as u64;
+/// Vtable byte offsets of the title's structure arena allocator:
+/// size entry (`+0x48`, `(this, address) -> u64`) and owns entry (`+0xC0`, `(this, address) -> u8`).
+const VTABLE_SIZE_SLOT: u64 = 0x48;
+const VTABLE_OWNS_SLOT: u64 = 0xC0;
+const VTABLE_SPAN_BYTES: usize = (VTABLE_OWNS_SLOT - VTABLE_SIZE_SLOT) as usize + size_of::<u64>();
+const _: () = assert!(VTABLE_SPAN_BYTES == 0x80);
+
+/// Contiguous slice of the arena allocator's vtable from `+0x48` through `+0xC8`,
+/// read in one call to obtain both `size` and `owns` entries together.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawArenaVtable {
+    size_fn: u64,
+    _between: [u64; 14],
+    owns_fn: u64,
+}
+
+const _: () = assert!(size_of::<RawArenaVtable>() == VTABLE_SPAN_BYTES);
+const _: () = assert!(std::mem::offset_of!(RawArenaVtable, size_fn) == 0);
+const _: () = assert!(
+    std::mem::offset_of!(RawArenaVtable, owns_fn) == (VTABLE_OWNS_SLOT - VTABLE_SIZE_SLOT) as usize
+);
+
+/// Decodes `(size_fn, owns_fn)` from a contiguous vtable slice starting at `vtable + 0x48`;
+/// `None` if the slice is shorter than `VTABLE_SPAN_BYTES`.
+#[cfg(test)]
+fn decode_arena_vtable(bytes: &[u8]) -> Option<(u64, u64)> {
+    if bytes.len() < VTABLE_SPAN_BYTES {
+        return None;
+    }
+    let owns_off = (VTABLE_OWNS_SLOT - VTABLE_SIZE_SLOT) as usize;
+    let size_fn = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let owns_fn = u64::from_le_bytes(bytes[owns_off..owns_off + 8].try_into().ok()?);
+    Some((size_fn, owns_fn))
+}
+
+/// Reads the arena object and both vtable entries (`+0x48` size, `+0xC0` owns) from the
+/// title global at `global`; `None` when the global, arena, or vtable pointer is null/unreadable.
+fn arena_vtable_at(global: u64) -> Option<(u64, u64, u64)> {
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
-    Some((arena, entry))
+    let vtable = read::<u64>(arena).filter(|&v| v != 0)?;
+    let (size_fn, owns_fn) = match vtable.checked_add(VTABLE_SIZE_SLOT).and_then(read::<RawArenaVtable>) {
+        Some(raw) => (raw.size_fn, raw.owns_fn),
+        None => (
+            vtable.checked_add(VTABLE_SIZE_SLOT).and_then(read::<u64>).unwrap_or(0),
+            vtable.checked_add(VTABLE_OWNS_SLOT).and_then(read::<u64>).unwrap_or(0),
+        ),
+    };
+    Some((arena, size_fn, owns_fn))
 }
 
-/// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
-/// for an address it did not hand out or without an arena. By the allocator's own size entry
-/// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
-/// lock of the layer held.
-pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
-    // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
-    size(arena, at)
+/// Queries whether `at` lies in the arena's block and, if so, the size handed out at `at`
+/// (0 if in the block but not handed out), reading `global` and the arena vtable once.
+fn arena_place_at(global: u64, at: u64) -> Option<u64> {
+    let (arena, size_fn, owns_fn) = arena_vtable_at(global)?;
+    if owns_fn == 0 {
+        return None;
+    }
+    // SAFETY: the title's allocator's owns entry (+0xC0), called as `xmem_free_bvh` calls it.
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns_fn as usize) };
+    if owns(arena, at) == 0 {
+        return None;
+    }
+    if size_fn == 0 {
+        return Some(0);
+    }
+    // SAFETY: the title's allocator's size entry (+0x48), called as the title calls it.
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size_fn as usize) };
+    Some(size(arena, at))
 }
 
-/// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
-/// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
-/// [`handed_out`].
-pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
-    // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
-    owns(arena, at) != 0
+/// Whether `at` lies in the title's structure arena's block, and if so the size of the range
+/// the arena handed out at `at` (on its 256 bytes, or 0 for an address in the arena's block
+/// that it did not hand out); `None` when `at` is outside the arena or without an arena.
+/// Takes a lock of the title's: call with no lock of the layer held.
+pub(crate) fn arena_place(at: u64) -> Option<u64> {
+    arena_place_at(ARENA.load(Ordering::Acquire) as u64, at)
+}
+
+/// Decodes the two contiguous allocation-failure qwords into their maximum; `None` on a short slice.
+#[cfg(any(feature = "diagnostics", test))]
+fn decode_alloc_failures(bytes: &[u8]) -> Option<u64> {
+    let b: &[u8; 16] = bytes.get(..16)?.try_into().ok()?;
+    let a = u64::from_le_bytes(b[0..8].try_into().ok()?);
+    let c = u64::from_le_bytes(b[8..16].try_into().ok()?);
+    Some(a.max(c))
 }
 
 /// The title's count of failed allocations of structure memory since its start (the larger of
@@ -261,7 +331,7 @@ pub(crate) fn alloc_failures() -> Option<u64> {
     if at == 0 {
         return None;
     }
-    Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
+    decode_alloc_failures(&read::<[u8; 16]>(at)?)
 }
 
 /// Binds since the last report of each program that walks structures ([`walker_bound`]).
@@ -357,7 +427,10 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{packed_indices_len, write_info};
+    use super::{
+        VTABLE_OWNS_SLOT, VTABLE_SIZE_SLOT, VTABLE_SPAN_BYTES, arena_place_at, arena_vtable_at,
+        decode_alloc_failures, decode_arena_vtable, decode_packed_header, packed_indices_len, write_info,
+    };
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
@@ -448,5 +521,144 @@ mod tests {
         // block record past the shorter copy, so keep the old bound.
         let expected = 12 + 4 * 5 + 2 * 0x1FFFF + 256 + 4;
         assert_eq!(packed_indices_len(0, 5, &[]), expected);
+    }
+
+    #[test]
+    fn decode_packed_header_matches_individual_dword_reads_and_rejects_short_slices() {
+        let mut raw = [0u8; 12];
+        raw[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&0x9ABC_DEF0u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        // Independent legacy individual-field reads at +0 and +4.
+        let legacy_d0 = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let legacy_d1 = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        assert_eq!(decode_packed_header(&raw), Some((legacy_d0, legacy_d1)));
+        assert_eq!(decode_packed_header(&raw[..8]), Some((0x1234_5678, 0x9ABC_DEF0)));
+
+        for short in 0..8 {
+            assert_eq!(decode_packed_header(&raw[..short]), None, "short len {short} must fail");
+        }
+    }
+
+    #[test]
+    fn decode_alloc_failures_matches_two_qword_reads_and_rejects_short_slices() {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&42u64.to_le_bytes());
+        raw[8..16].copy_from_slice(&99u64.to_le_bytes());
+        assert_eq!(decode_alloc_failures(&raw), Some(99));
+
+        raw[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        raw[8..16].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(decode_alloc_failures(&raw), Some(u64::MAX));
+
+        for short in 0..16 {
+            assert_eq!(decode_alloc_failures(&raw[..short]), None, "short len {short} must fail");
+        }
+    }
+
+    #[test]
+    fn decode_arena_vtable_extracts_size_and_owns_slots_and_rejects_short_slices() {
+        let mut vtable = [0u8; 0xD0];
+        let size_addr = 0x0000_7FF6_1122_3344u64;
+        let owns_addr = 0x0000_7FF6_5566_7788u64;
+        let decoy = 0xDEAD_BEEF_CAFE_BABEu64;
+        for off in (0..vtable.len()).step_by(8) {
+            vtable[off..off + 8].copy_from_slice(&decoy.to_le_bytes());
+        }
+        vtable[VTABLE_SIZE_SLOT as usize..VTABLE_SIZE_SLOT as usize + 8].copy_from_slice(&size_addr.to_le_bytes());
+        vtable[VTABLE_OWNS_SLOT as usize..VTABLE_OWNS_SLOT as usize + 8].copy_from_slice(&owns_addr.to_le_bytes());
+
+        let slice = &vtable[VTABLE_SIZE_SLOT as usize..];
+        assert_eq!(decode_arena_vtable(slice), Some((size_addr, owns_addr)));
+        assert_eq!(decode_arena_vtable(&slice[..VTABLE_SPAN_BYTES]), Some((size_addr, owns_addr)));
+
+        for short in [0, 8, VTABLE_SPAN_BYTES - 8, VTABLE_SPAN_BYTES - 1] {
+            assert_eq!(decode_arena_vtable(&slice[..short]), None, "short vtable slice {short} must fail");
+        }
+    }
+
+    #[test]
+    fn arena_place_at_reads_vtable_once_and_matches_in_arena_plus_handed_out_contract() {
+        #[repr(C)]
+        struct FakeArena {
+            vtable: *const [u64; 32],
+            owned_base: u64,
+            owned_end: u64,
+            handed_size: u64,
+            size_calls: std::sync::atomic::AtomicU32,
+        }
+
+        extern "system" fn fake_owns(this: u64, at: u64) -> u8 {
+            // SAFETY: test-owned `FakeArena` passed as `this`.
+            let arena = unsafe { &*(this as *const FakeArena) };
+            u8::from(at >= arena.owned_base && at < arena.owned_end)
+        }
+
+        extern "system" fn fake_size(this: u64, _at: u64) -> u64 {
+            // SAFETY: test-owned `FakeArena` passed as `this`.
+            let arena = unsafe { &*(this as *const FakeArena) };
+            arena.size_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            arena.handed_size
+        }
+
+        let mut vtable = [0u64; 32];
+        vtable[(VTABLE_SIZE_SLOT / 8) as usize] = fake_size as *const () as usize as u64;
+        vtable[(VTABLE_OWNS_SLOT / 8) as usize] = fake_owns as *const () as usize as u64;
+
+        let arena = FakeArena {
+            vtable: &raw const vtable,
+            owned_base: 0x1000_0000,
+            owned_end: 0x2000_0000,
+            handed_size: 4096,
+            size_calls: std::sync::atomic::AtomicU32::new(0),
+        };
+        let global: u64 = &raw const arena as usize as u64;
+        let global_addr = &raw const global as usize as u64;
+
+        // Batched vtable read extracts exact arena pointer and both function pointers.
+        assert_eq!(
+            arena_vtable_at(global_addr),
+            Some((global, fake_size as *const () as usize as u64, fake_owns as *const () as usize as u64))
+        );
+
+        // Outside arena -> None, and size_fn is never called.
+        assert_eq!(arena_place_at(global_addr, 0x3000_0000), None);
+        assert_eq!(arena.size_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Inside arena -> Some(handed_size).
+        assert_eq!(arena_place_at(global_addr, 0x1000_0100), Some(4096));
+        assert_eq!(arena.size_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Null size_fn while owns_fn returns true -> Some(0), preserving `in_arena && handed == 0`.
+        let mut vtable_no_size = vtable;
+        vtable_no_size[(VTABLE_SIZE_SLOT / 8) as usize] = 0;
+        let arena_no_size = FakeArena {
+            vtable: &raw const vtable_no_size,
+            owned_base: 0x1000_0000,
+            owned_end: 0x2000_0000,
+            handed_size: 4096,
+            size_calls: std::sync::atomic::AtomicU32::new(0),
+        };
+        let g_no_size: u64 = &raw const arena_no_size as usize as u64;
+        assert_eq!(arena_place_at(&raw const g_no_size as usize as u64, 0x1000_0100), Some(0));
+
+        // Null owns_fn -> None.
+        let mut vtable_no_owns = vtable;
+        vtable_no_owns[(VTABLE_OWNS_SLOT / 8) as usize] = 0;
+        let arena_no_owns = FakeArena {
+            vtable: &raw const vtable_no_owns,
+            owned_base: 0x1000_0000,
+            owned_end: 0x2000_0000,
+            handed_size: 4096,
+            size_calls: std::sync::atomic::AtomicU32::new(0),
+        };
+        let g_no_owns: u64 = &raw const arena_no_owns as usize as u64;
+        assert_eq!(arena_place_at(&raw const g_no_owns as usize as u64, 0x1000_0100), None);
+
+        // Null global or null arena pointer -> None.
+        let null_arena: u64 = 0;
+        assert_eq!(arena_place_at(0, 0x1000_0100), None);
+        assert_eq!(arena_place_at(&raw const null_arena as usize as u64, 0x1000_0100), None);
     }
 }
