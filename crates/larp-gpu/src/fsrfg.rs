@@ -589,6 +589,12 @@ struct ProxyKey {
     flags: u32,
 }
 
+/// Recording PREPARE_V2 may only borrow the matching context. Replacing
+/// one requires a completed drain before recording begins.
+fn matching_generator<T>(generator: &Option<(ProxyKey, T)>, key: ProxyKey) -> Option<&T> {
+    generator.as_ref().filter(|(current, _)| *current == key).map(|(_, context)| context)
+}
+
 /// AMD FidelityFX DX12 frame-interpolation proxy swap chain wrapper.
 ///
 /// Must be dropped BEFORE the associated [`IDXGISwapChain3`] inside `Presenter`,
@@ -663,10 +669,11 @@ impl Proxy {
 
     pub(crate) fn needs_generator(&self, size: [u32; 2], render: [u32; 2], format: DXGI_FORMAT, flags: u32) -> bool {
         let key = ProxyKey { size, render, format, flags };
-        self.generator.as_ref().is_none_or(|(current, _)| *current != key)
+        matching_generator(&self.generator, key).is_none()
     }
 
-    /// Caller must wait on any in-flight `PREPARE_V2` command list before replacing.
+    /// Make the requested generator after draining the previous PREPARE_V2
+    /// lists. None means defer this frame and retry with the old owner intact.
     pub(crate) fn ensure_generator(
         &mut self,
         size: [u32; 2],
@@ -674,11 +681,12 @@ impl Proxy {
         format: DXGI_FORMAT,
         flags: u32,
         swap_chain: *mut c_void,
+        drained: crate::slfg::Drained,
     ) -> Result<Option<(String, u64)>, String> {
-        let key = ProxyKey { size, render, format, flags };
-        if self.generator.as_ref().is_some_and(|(current, _)| *current == key) {
+        if drained != crate::slfg::Drained::Reached {
             return Ok(None);
         }
+        let key = ProxyKey { size, render, format, flags };
         self.disable(swap_chain);
         let context = Context::make(ffx::Library::Amd, size, format, render, flags)?;
         let info = (context.provider.clone(), context.memory);
@@ -692,17 +700,15 @@ impl Proxy {
         f: &Frame,
         flags: u32,
     ) -> Result<(), String> {
-        let _ = self.ensure_generator(f.size, f.render, f.format, flags, f.swap_chain)?;
+        let key = ProxyKey { size: f.size, render: f.render, format: f.format, flags };
+        let context = matching_generator(&self.generator, key)
+            .ok_or_else(|| "no matching frame generation context for preparation".to_owned())?;
         self.swap_chain = f.swap_chain;
         // `Context::prepare` configures the swap-chain callback before dispatching
         // preparation; mark armed first so a dispatch failure after configure still
         // detaches the callback and drains via `disable`.
         self.armed = true;
-        let result = {
-            let (_, context) = self.generator.as_ref().expect("created above");
-            context.prepare(list, f, true)
-        };
-        if let Err(err) = result {
+        if let Err(err) = context.prepare(list, f, true) {
             self.disable(f.swap_chain);
             return Err(err);
         }
@@ -805,6 +811,41 @@ impl Drop for Proxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_prepare_drain_defers_replacement_before_touching_the_proxy() {
+        use crate::slfg::Drained;
+
+        // With no native handles, disabling still clears both registrations.
+        // A deferred change must leave even that first step to the caller.
+        let mut proxy = Proxy {
+            handle: std::ptr::null_mut(),
+            swap_chain: std::ptr::null_mut(),
+            generator: None,
+            armed: true,
+            ui_registered: true,
+        };
+        for outcome in [Drained::TimedOut, Drained::Failed, Drained::DeviceRemoved] {
+            let result = proxy.ensure_generator(
+                [1920, 1080], [1280, 720], DXGI_FORMAT_R16G16B16A16_FLOAT, 0, std::ptr::null_mut(), outcome,
+            );
+            assert_eq!(result, Ok(None), "{outcome:?}");
+            assert!(proxy.armed && proxy.ui_registered);
+        }
+        proxy.disable(std::ptr::null_mut());
+        assert!(!proxy.armed && !proxy.ui_registered);
+    }
+
+    #[test]
+    fn preparation_can_only_borrow_the_matching_generator() {
+        let key = |flags| ProxyKey {
+            size: [1920, 1080], render: [1280, 720], format: DXGI_FORMAT_R16G16B16A16_FLOAT, flags,
+        };
+        let generator = Some((key(1), 42));
+        assert_eq!(matching_generator(&generator, key(2)), None);
+        assert_eq!(matching_generator(&generator, key(1)), Some(&42));
+        assert_eq!(matching_generator::<u32>(&None, key(1)), None);
+    }
 
     /// A 64x64 texture of `format` on the machine's device, else on the
     /// software one; none where there is neither.

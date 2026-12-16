@@ -255,13 +255,13 @@ pub(crate) fn present_fence() -> Option<&'static ID3D12Fence> {
 
 /// A fence's completed value is all bits set once its device was removed:
 /// never a value reached.
-fn fence_device_removed(completed: u64) -> bool {
+pub(crate) fn fence_device_removed(completed: u64) -> bool {
     completed == u64::MAX
 }
 
 /// The fence whose completed value is `completed` reached `target`; a
 /// removed device's fence reaches nothing ([`fence_device_removed`]).
-fn fence_reached(completed: u64, target: u64) -> bool {
+pub(crate) fn fence_reached(completed: u64, target: u64) -> bool {
     !fence_device_removed(completed) && completed >= target
 }
 
@@ -366,9 +366,10 @@ impl<T> PresentSync<T> {
     }
 }
 
-/// How a wait of [`drain_present_queue`] ended.
+/// How a bounded wait for frame generation's queue fence ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Drained {
+#[must_use]
+pub(crate) enum Drained {
     Reached,
     TimedOut,
     DeviceRemoved,

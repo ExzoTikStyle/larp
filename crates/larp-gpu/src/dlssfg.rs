@@ -58,9 +58,8 @@
 //!   generated to is one whose dispatch was copied after; the feature is
 //!   made at the first frame with inputs;
 //! - off: what waits of the last frame is caught up with, our lists are
-//!   waited for, and the presenting side, the feature, our pictures and
-//!   input copies are released; the title's presents go the plain way, as
-//!   in a run that never had frame generation;
+//!   waited for, and the title's presents go the plain way. The presenting
+//!   side keeps everything named by its lists until the fence catches up;
 //! - from one count to another: the feature stays, since the count is
 //!   given to it with each evaluation (`DLSSG.MultiFrameCount`), not at its
 //!   making; our pictures are made again for the new count and its next
@@ -101,9 +100,10 @@ use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, Wait
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
-use crate::host::{Host, HostList, transition};
+use crate::host::{Host, HostList, WaitSlice, transition};
 use crate::object::This;
 use crate::reflex::Presentation;
+use crate::slfg::{Drained, fence_device_removed, fence_reached};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
@@ -2451,6 +2451,9 @@ struct Presenting {
     sent: u64,
     /// Auto-reset Win32 event signalled when `fence` reaches `sent`.
     event: HANDLE,
+    /// Once a drain fails, poll that submission on later presents without
+    /// registering another event or spending another two seconds on it.
+    deferred: Option<(u64, Drained)>,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     /// Window-sized premultiplied-alpha UI target registered with AMD's proxy
@@ -2699,7 +2702,7 @@ impl Midframe {
 
     fn drain_completed_at(&mut self, done: u64, now: Instant, step: Duration) {
         while let Some(&(val, sent_at, is_gen, injected)) = self.observe.front() {
-            if done < val {
+            if !fence_reached(done, val) {
                 // Not completed. One that has waited [`OBSERVE_STALE`] is let
                 // go unrecorded, and the next looked at; a later completion
                 // cannot pair with it (`record_gpu_completion` takes no gap
@@ -2785,7 +2788,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     // still set): the batch must not take the title's picture ahead of that.
     let judged = p.anchor.map(|anchor| {
         // SAFETY: our fence.
-        let made = unsafe { p.fence.GetCompletedValue() } >= anchor.value;
+        let made = fence_reached(unsafe { p.fence.GetCompletedValue() }, anchor.value);
         (made, anchor.sent.elapsed())
     });
     let each = (p.waiting.len() as u32).max(generated_each()).max(1);
@@ -2830,6 +2833,119 @@ unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// Title presents and resizes are serialized by the host. Leave the slot
+/// empty for the pacer while draining, then restore the entire owner on
+/// failure so neither a new presenter nor a resize can bypass its fence.
+fn take_drained<T>(slot: &Mutex<Option<T>>, wait: impl FnOnce(&mut T) -> Drained) -> Result<Option<T>, ()> {
+    let Some(mut owner) = held(slot).take() else { return Ok(None) };
+    if wait(&mut owner) != Drained::Reached {
+        *held(slot) = Some(owner);
+        return Err(());
+    }
+    Ok(Some(owner))
+}
+
+/// A wake can belong to a previous registration. Only the fence reading
+/// authorizes retirement, including at the timeout boundary.
+fn wait_for_lists(
+    sent: u64,
+    deferred: &mut Option<(u64, Drained)>,
+    mut completed: impl FnMut() -> u64,
+    wait: impl FnOnce(u32) -> Option<WaitSlice>,
+) -> Drained {
+    const LIMIT_MS: u32 = 2_000;
+    let mut check = || {
+        let done = completed();
+        if fence_device_removed(done) {
+            Some(Drained::DeviceRemoved)
+        } else {
+            fence_reached(done, sent).then_some(Drained::Reached)
+        }
+    };
+    if let Some(outcome) = check() {
+        *deferred = None;
+        return outcome;
+    }
+    if let Some((target, outcome)) = *deferred && target == sent {
+        return outcome;
+    }
+    let until = Instant::now() + Duration::from_millis(u64::from(LIMIT_MS));
+    let result = wait(LIMIT_MS);
+    let outcome = loop {
+        if let Some(outcome) = check() {
+            *deferred = None;
+            return outcome;
+        }
+        match result {
+            None | Some(WaitSlice::Failed(_)) => break Drained::Failed,
+            Some(WaitSlice::Signaled) if Instant::now() < until => std::thread::sleep(Duration::from_micros(200)),
+            _ => break Drained::TimedOut,
+        }
+    };
+    *deferred = Some((sent, outcome));
+    outcome
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_real_fence_value_releases_the_presenter() {
+        for (result, expected) in [
+            (Some(WaitSlice::TimedOut), Drained::TimedOut),
+            (Some(WaitSlice::Failed(u32::MAX)), Drained::Failed),
+            (None, Drained::Failed),
+        ] {
+            let resource = Arc::new(());
+            let live = Arc::downgrade(&resource);
+            let slot = Mutex::new(Some((resource, None)));
+            let drain = |done| take_drained(&slot, |(_, deferred)| {
+                assert!(slot.try_lock().is_ok(), "wait outside the presenter lock");
+                wait_for_lists(7, deferred, || done, |_| panic!("do not re-arm the same wait"))
+            });
+            let first = take_drained(&slot, |(_, deferred)| {
+                let outcome = wait_for_lists(7, deferred, || 5, |ms| {
+                    assert_eq!(ms, 2_000);
+                    result
+                });
+                assert_eq!(outcome, expected);
+                outcome
+            });
+            assert!(first.is_err());
+            assert!(drain(6).is_err());
+            assert!(live.upgrade().is_some(), "still in flight after {expected:?}");
+            drop(drain(7).expect("fence reached").expect("retained presenter"));
+            assert!(live.upgrade().is_none(), "released at completion");
+        }
+    }
+
+    #[test]
+    fn removed_device_never_retires_even_after_a_wake() {
+        let slot = Mutex::new(Some(42));
+        let result = take_drained(&slot, |_| {
+            let mut reads = [4, u64::MAX].into_iter();
+            let outcome = wait_for_lists(5, &mut None, || reads.next().unwrap(), |_| Some(WaitSlice::Signaled));
+            assert_eq!(outcome, Drained::DeviceRemoved);
+            outcome
+        });
+        assert_eq!(result, Err(()));
+        assert_eq!(*held(&slot), Some(42));
+        assert_eq!(wait_for_lists(0, &mut None, || u64::MAX, |_| unreachable!()), Drained::DeviceRemoved);
+        assert_eq!(wait_for_lists(5, &mut None, || 6, |_| unreachable!()), Drained::Reached);
+    }
+
+    #[test]
+    fn completion_is_rechecked_after_wait_and_before_retrying() {
+        for result in [WaitSlice::Signaled, WaitSlice::TimedOut] {
+            let mut reads = [2, 3].into_iter();
+            let mut deferred = Some((2, Drained::TimedOut));
+            assert_eq!(wait_for_lists(3, &mut deferred, || reads.next().unwrap(), |_| Some(result)), Drained::Reached);
+            assert_eq!(deferred, None);
+        }
+    }
+}
+
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
@@ -2859,12 +2975,9 @@ fn wake_pacer() {
 impl Drop for Presenting {
     fn drop(&mut self) {
         MIDFRAME_TARGET.store(0, Release);
-        // A wait that gave up may have left the fence to signal the event
-        // later: then the handle is left open, so the fence never signals a
-        // closed (or reused) handle value. That happens only after a 2 s
-        // timeout (`switch` waits before it drops one).
-        // SAFETY: our fence.
-        if !self.event.is_invalid() && unsafe { self.fence.GetCompletedValue() } >= self.sent {
+        // Never close a handle the fence may still signal.
+        // SAFETY: the presenting side owns the fence until drop.
+        if !self.event.is_invalid() && fence_reached(unsafe { self.fence.GetCompletedValue() }, self.sent) {
             // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
             unsafe {
                 let _ = CloseHandle(self.event);
@@ -2945,6 +3058,7 @@ impl Presenting {
             fence,
             sent: 0,
             event,
+            deferred: None,
             lists: Vec::new(),
             pictures: None,
             proxy_ui: None,
@@ -2980,6 +3094,9 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            return;
+        }
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             let own = &mut self.lists[place];
             let end = own.zones.landed();
@@ -3004,6 +3121,10 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            // Neither the retired objects nor an allocator can be reused.
+            return false;
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -3327,32 +3448,31 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
-        // SAFETY: our fence.
-        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
-            return;
+    /// Only a completed fence permits releasing what our lists name.
+    fn wait(&mut self) -> Drained {
+        let outcome = wait_for_lists(
+            self.sent,
+            &mut self.deferred,
+            // SAFETY: the caller owns the presenting side throughout the wait.
+            || unsafe { self.fence.GetCompletedValue() },
+            |ms| {
+                // SAFETY: our live auto-reset event stays with the fence even
+                // if the registration outlives this bounded wait.
+                unsafe {
+                    ResetEvent(self.event).ok()?;
+                    self.fence.SetEventOnCompletion(self.sent, self.event).ok()?;
+                    Some(WaitSlice::from_win32(WaitForSingleObject(self.event, ms)))
+                }
+            },
+        );
+        if outcome != Drained::Reached {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(?outcome, target = self.sent,
+                    "frame generation: could not drain the GPU within 2 s, keeping its resources for retry (said once)");
+            });
         }
-        let until = Instant::now() + Duration::from_secs(2);
-        // The event may still be signalled by a completion an earlier wait
-        // gave up on: cleared first, and the fence read again after the wait
-        // (the loop below), so a stale signal never ends this wait early.
-        // SAFETY: our fence and event; wait at most 2 seconds.
-        if !self.event.is_invalid()
-            && unsafe {
-                let _ = ResetEvent(self.event);
-                self.fence.SetEventOnCompletion(self.sent, self.event)
-            }
-            .is_ok()
-        {
-            // SAFETY: live event handle with finite timeout.
-            unsafe { WaitForSingleObject(self.event, 2000) };
-        }
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
-        }
+        outcome
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -3946,35 +4066,44 @@ fn forget_inputs() {
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
-/// of the title's where they are not the ones in use (the module's comment
-/// says what each change does); the count in use after.
+/// of the title's. Keep the pacer excluded from the mode change through
+/// catch-up of the previous pictures. None means present the frame plainly.
 fn switch(
-    presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
-) -> u32 {
+) -> Option<MutexGuard<'static, Option<Presenting>>> {
     let current = generated_each();
-    if wanted == current && (wanted == 0 || running() == Some(generator)) {
-        return current;
-    }
-    if wanted == 0 {
-        if let Some(mut p) = presenting.take() {
-            // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
-            p.catch_up(host);
-            p.wait();
+    if wanted == 0 || current == 0 {
+        // While off the slot can still own a previous generation, including
+        // lists that used the proxy's context. Poll it even on re-enable.
+        let drained = take_drained(&PRESENTING, |p| {
+            if current != 0 {
+                p.catch_up(host);
+            }
+            p.wait()
+        });
+        if current != 0 {
+            forget_inputs();
+            // Release pairs with the Acquire recheck in graphics_submitted.
+            MIDFRAME_TARGET.store(0, Release);
+            GENERATED_EACH.store(0, Relaxed);
+            RUNNING.store(0, Relaxed);
+            tracing::info!("frame generation: off; the title's frames are presented as they are");
+        }
+        if let Some(mut p) = drained.ok()? {
             p.land();
         }
-        forget_inputs();
-        MIDFRAME_TARGET.store(0, Release);
-        GENERATED_EACH.store(0, Relaxed);
-        RUNNING.store(0, Relaxed);
-        tracing::info!("frame generation: off; the title's frames are presented as they are");
-        return 0;
+        if wanted == 0 {
+            return None;
+        }
     }
-    match presenting {
+    let mut presenting = held(&PRESENTING);
+    if wanted == current && running() == Some(generator) {
+        return Some(presenting);
+    }
+    match presenting.as_mut() {
         Some(p) => {
             p.anew = true;
             p.earlier = None;
@@ -3990,7 +4119,7 @@ fn switch(
                 Ok(made) => made,
                 Err(why) => {
                     give_up(generator, format_args!("{why}"), || None);
-                    return 0;
+                    return None;
                 }
             };
             *presenting = Some(made);
@@ -4008,7 +4137,7 @@ fn switch(
         generator.name(),
         wanted + 1
     );
-    wanted
+    Some(presenting)
 }
 
 /// The title presents `shown` (a title texture's host copy of `size`)
@@ -4036,25 +4165,14 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
-    if target.1 == 0 {
-        if let Some(proxy) = proxy.as_deref_mut() {
-            proxy.disable(swap_chain.as_raw());
-        }
-        if generated_each() == 0 {
-            // Off, and nothing of ours is left.
-            return false;
-        }
+    if target.1 == 0 && let Some(proxy) = proxy.as_deref_mut() {
+        proxy.disable(swap_chain.as_raw());
     }
-    let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
-    if each == 0 {
-        if let Some(proxy) = proxy.as_deref_mut() {
-            proxy.disable(swap_chain.as_raw());
-        }
+    let Some(mut presenting) = switch(host, swap_chain, (window, format), target) else {
         return false;
-    }
-    let generator = target.0;
+    };
+    let (generator, each) = target;
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
@@ -4208,12 +4326,17 @@ pub(crate) fn present(
         );
         p.long_interval_reported = true;
     }
-    if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
+    let p = if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
-        // Drain any in-flight `PREPARE_V2` command list before replacing the generator context.
-        p.wait();
-        match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
+        // catch_up emptied the pacer. As for resize, keep the presenter
+        // private until the wait and any proxy callback drain are over.
+        let mut owner = presenting.take().expect("presenting side in use");
+        drop(presenting);
+        let result = proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain, owner.wait());
+        presenting = held(&PRESENTING);
+        let p = presenting.insert(owner);
+        match result {
             Ok(Some((provider, memory))) => {
                 FEATURES[generator.index()].fetch_add(1, Relaxed);
                 *held(&FSR_RUNS) = Some(provider.clone());
@@ -4224,7 +4347,7 @@ pub(crate) fn present(
                     card_memory_mb = memory / (1 << 20), "FSR frame generation (proxy): context made"
                 );
             }
-            Ok(None) => {}
+            Ok(None) => return aside(p, failed),
             Err(why) => {
                 tracing::error!(
                     picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
@@ -4236,7 +4359,10 @@ pub(crate) fn present(
                 return aside(p, failed);
             }
         }
-    }
+        p
+    } else {
+        p
+    };
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
@@ -4597,26 +4723,19 @@ pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option
 fn take_for_resize() -> Result<Option<Presenting>, ()> {
     // Release pairs with the Acquire recheck in graphics_submitted.
     MIDFRAME_TARGET.store(0, Release);
-    let Some(mut p) = held(&PRESENTING).take() else { return Ok(None) };
-    p.mid.observe.clear();
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    p.let_go_of_anchor();
-    p.anew = true;
-    p.earlier = None;
-    p.wait();
-    // A timed-out wait does not make buffers safe to release.
-    // SAFETY: p owns the fence until every submitted list has finished.
-    if unsafe { p.fence.GetCompletedValue() } < p.sent {
-        *held(&PRESENTING) = Some(p);
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!("frame generation: GPU still busy after 2 s, retrying swap chain resize next frame (said once)");
-        });
-        return Err(());
+    let mut drained = take_drained(&PRESENTING, |p| {
+        p.mid.observe.clear();
+        DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+        p.waiting.clear();
+        p.let_go_of_anchor();
+        p.anew = true;
+        p.earlier = None;
+        p.wait()
+    })?;
+    if let Some(p) = &mut drained {
+        p.land();
     }
-    p.land();
-    Ok(Some(p))
+    Ok(drained)
 }
 
 #[cfg(test)]
@@ -4762,11 +4881,11 @@ pub(crate) mod recreate_test {
 
     /// Exercise the same generator and count on the next title present.
     pub(crate) fn reattach(host: &Host, chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) {
-        let mut slot = held(&PRESENTING);
-        assert!(slot.is_none());
+        assert!(held(&PRESENTING).is_none());
         assert_eq!(generated_each(), 0);
         assert_eq!(running(), None);
-        assert_eq!(switch(&mut slot, host, chain, window, (Generator::Mvfg, 1)), 1);
+        let slot = switch(host, chain, window, (Generator::Mvfg, 1)).expect("frame generation enabled");
+        assert_eq!(generated_each(), 1);
         let p = slot.as_ref().expect("presenting side rebuilt");
         assert_eq!(&p.swap_chain, chain);
         assert_eq!(p.window, window);
@@ -5309,7 +5428,7 @@ fn pacer() {
         {
             let Anchor { value, since, .. } = anchor;
             // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = fence_reached(unsafe { p.fence.GetCompletedValue() }, value);
             let took = since.elapsed();
             // The queue's depth, from when the picture was sent; `took`,
             // from the title's present, moves the pictures' times.
