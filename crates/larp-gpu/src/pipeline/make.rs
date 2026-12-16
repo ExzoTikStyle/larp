@@ -633,11 +633,13 @@ const PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
-/// Set when the commit guard pauses retention ([`apply_drawn_commit_guard`]):
-/// the progress thread then lets go of the translations' host code
-/// (`super::evict_dxil`). Not done where the pause is seen, which can be the
-/// title's thread creating a pipeline ([`world_load_admits`]) or a worker
-/// under [`GUARD_REFRESH`]. Relaxed: a request only, it publishes no data.
+/// Set when the commit guard pauses retention, and again on each 30-second
+/// progress-thread guard sample while the guard stays paused
+/// ([`apply_drawn_commit_guard`]): the progress thread then lets go of the
+/// translations' host code (`super::evict_dxil`). Not done where the pause is
+/// seen, which can be the title's thread creating a pipeline
+/// ([`world_load_admits`]) or a worker under [`GUARD_REFRESH`]. Relaxed: a
+/// request only, it publishes no data.
 static DXIL_EVICTION_ASKED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
@@ -709,25 +711,48 @@ fn refresh_drawn_commit_guard() {
     let Some(commit) = SystemCommit::sample() else {
         return;
     };
-    apply_drawn_commit_guard(&commit);
+    apply_drawn_commit_guard(&commit, false);
 }
 
 /// Serializes [`refresh_drawn_commit_guard`].
 static GUARD_REFRESH: Mutex<()> = Mutex::new(());
 
+/// Applies `headroom_bytes` to the drawn-pipeline commit guard (`low`),
+/// setting `evict_asked` on a rising pause edge and, when `retry_while_paused`
+/// is set (the progress thread's 30-second sample), also when the guard
+/// remains paused. Returns `Some(paused)` only when the guard state changed.
+fn update_drawn_commit_guard_state(
+    headroom_bytes: u64,
+    low: &AtomicBool,
+    evict_asked: &AtomicBool,
+    retry_while_paused: bool,
+) -> Option<bool> {
+    let was = low.load(Ordering::Relaxed);
+    let paused = drawn_commit_paused(was, headroom_bytes);
+    if paused == was {
+        if paused && retry_while_paused {
+            evict_asked.store(true, Ordering::Relaxed);
+        }
+        return None;
+    }
+    low.store(paused, Ordering::Relaxed);
+    if paused {
+        evict_asked.store(true, Ordering::Relaxed);
+    }
+    Some(paused)
+}
+
 /// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
 /// the log when it changes. Called with [`GUARD_REFRESH`] held.
-fn apply_drawn_commit_guard(commit: &SystemCommit) {
-    let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-    let paused = drawn_commit_paused(was, commit.headroom());
-    if paused == was {
+fn apply_drawn_commit_guard(commit: &SystemCommit, retry_while_paused: bool) {
+    let Some(paused) = update_drawn_commit_guard_state(
+        commit.headroom(),
+        &DRAWN_COMMIT_LOW,
+        &DXIL_EVICTION_ASKED,
+        retry_while_paused,
+    ) else {
         return;
-    }
-    DRAWN_COMMIT_LOW.store(paused, Ordering::Relaxed);
-    // Only on the pause's edge, not at every low reading.
-    if paused {
-        DXIL_EVICTION_ASKED.store(true, Ordering::Relaxed);
-    }
+    };
     if paused && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             used_mib = commit.used >> 20,
@@ -2796,7 +2821,7 @@ fn progress() {
                             // quad mask variant's worker pauses it with
                             // drawn-pipeline retention off.
                             if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-                                apply_drawn_commit_guard(commit);
+                                apply_drawn_commit_guard(commit, true);
                             }
                         }
                     }
@@ -7965,6 +7990,46 @@ mod tests {
             seen.push(paused);
         }
         assert_eq!(seen, [false, true, true, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn dxil_eviction_retries_on_sustained_guard_sample_without_spamming_build_refreshes() {
+        const GIB: u64 = 1 << 30;
+        let low = AtomicBool::new(false);
+        let evict_asked = AtomicBool::new(false);
+
+        // Healthy reading: stays unpaused and never asks for eviction.
+        assert_eq!(update_drawn_commit_guard_state(8 * GIB, &low, &evict_asked, true), None);
+        assert!(!low.load(Ordering::Relaxed));
+        assert!(!evict_asked.load(Ordering::Relaxed));
+
+        // Rising edge on a worker/title refresh pauses and asks for immediate eviction.
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, &low, &evict_asked, false), Some(true));
+        assert!(low.load(Ordering::Relaxed));
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+
+        // Build-path refresh while still paused does not re-request eviction.
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, &low, &evict_asked, false), None);
+        assert!(low.load(Ordering::Relaxed));
+        assert!(!evict_asked.load(Ordering::Relaxed));
+
+        // Progress-thread 30-second sample while still paused re-requests eviction
+        // (both below the 4 GiB floor and inside the 4..6 GiB hysteresis band).
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, &low, &evict_asked, true), None);
+        assert!(low.load(Ordering::Relaxed));
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+
+        assert_eq!(update_drawn_commit_guard_state(5 * GIB, &low, &evict_asked, true), None);
+        assert!(low.load(Ordering::Relaxed));
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+
+        // Progress-thread sample always stays scheduled while paused, even with retention off.
+        assert!(commit_sample_wanted(false, false, low.load(Ordering::Relaxed)));
+
+        // Resuming at >= 6 GiB clears the pause and does not ask for eviction.
+        assert_eq!(update_drawn_commit_guard_state(6 * GIB, &low, &evict_asked, true), Some(false));
+        assert!(!low.load(Ordering::Relaxed));
+        assert!(!evict_asked.load(Ordering::Relaxed));
     }
 
     #[test]
