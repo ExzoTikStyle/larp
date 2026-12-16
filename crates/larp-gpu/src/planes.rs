@@ -87,13 +87,16 @@ float4 texel(Corner c) : SV_Target {
     }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        // The UI stores premultiplied RGB. Convert the straight colour,
+        // then weight it in PQ for the ONE / INV_SRC_ALPHA blend.
+        float3 straight = saturate(col.rgb / max(col.a, 1e-6));
+        float3 lin709 = pow(straight, 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * col.a;
         return col;
     }
     if (exposure_mul != 1.0) {
@@ -504,6 +507,36 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plane_shaders_compile() {
+        use windows::core::s;
+        crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).expect("plane vertex shader");
+        crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("plane pixel shader");
+    }
+
+    #[test]
+    fn hdr_ui_weights_pq_by_coverage() {
+        // Neutral colours survive the gamut conversion unchanged. ST 2084
+        // encodes 150 nits as 0.549302 and 150 * 0.5^2.2 nits as 0.400554.
+        let channel = |sample: f64, alpha: f64| {
+            let straight = (sample / alpha.max(1e-6)).clamp(0.0, 1.0);
+            let p = (150.0 * straight.powf(2.2) / 10000.0).powf(0.1593017578125);
+            alpha * ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+        };
+        for a in [0.0, 0.2, 0.5, 1.0] {
+            assert!((channel(a, a) - a * 0.549302).abs() < 1e-6, "white at {a}");
+            assert!((channel(0.5 * a, a) - a * 0.400554).abs() < 1e-6, "grey at {a}");
+        }
+        assert_eq!(channel(1.0, 0.0), 0.0);
+        assert!(channel(1e-8, 1e-8) < 1e-8);
+        assert_eq!(channel(0.3, 0.2), channel(0.2, 0.2));
+
+        // Pin both sides of the nonlinear transform in the actual shader.
+        assert!(SOURCE.contains("float3 straight = saturate(col.rgb / max(col.a, 1e-6));"));
+        assert!(SOURCE.contains("float3 lin709 = pow(straight, 2.2);"));
+        assert!(SOURCE.contains("col.rgb = linear_to_pq(lin2020 * paper_white_nits) * col.a;"));
+    }
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
