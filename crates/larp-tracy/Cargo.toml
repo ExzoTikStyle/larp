@@ -1,6 +1,6 @@
 [package]
 name = "larp-tracy"
-description = "Tracy profiler instrumentation: zones, frame marks, plots, thread names; nothing without the `tracy` feature."
+description = "Tracy profiler instrumentation: zones, frame marks, plots, thread names; optional local diagnostics."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -28,6 +28,7 @@ tracy-client-sys = { version = "=0.30.1", default-features = false, optional = t
 windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [features]
+diagnostics = []
 # The layer is a Tracy client (`docs` in `src/lib.rs`).
 tracy = ["dep:tracy-client", "dep:tracy-client-sys", "dep:windows-sys"]
 

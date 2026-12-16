@@ -80,6 +80,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CARD_SPLIT",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
+    "LARP_ZONE_TRACE",
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
     "LARP_TITLE_TEXTURES_IN_HEAPS",
@@ -1237,6 +1238,7 @@ mod tests {
         for (key, value) in [
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
+            ("LARP_ZONE_TRACE", "frames.jsonl"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
             ("LARP_OPT_RECORD_PRIORITY", "1"),

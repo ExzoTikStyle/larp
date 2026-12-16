@@ -228,7 +228,7 @@ pub fn run(
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
-                        if larp_tracy::ON {
+                        if cfg!(feature = "tracy") || larp_tracy::connected() {
                             let n = named.fetch_add(1, Ordering::Relaxed);
                             larp_tracy::thread_name(&format!("larp-translate-{n}"));
                         }

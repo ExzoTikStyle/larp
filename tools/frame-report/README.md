@@ -1,5 +1,35 @@
 # Compare frame timing windows
 
+## Local zone traces
+
+Run a diagnostics build with `LARP_ZONE_TRACE=run.jsonl` to replace that
+file with one JSON object per presented frame and an orderly-exit summary.
+For per-draw and per-list details also set `LARP_TRACY_FINE=1`. Use matching
+settings for both runs. To print summaries to stderr only, set
+`LARP_ZONE_TRACE=1`.
+
+    python zone_trace.py run.jsonl --top 20 --hitches 3
+    python zone_trace.py --compare base.jsonl candidate.jsonl
+
+Self time excludes nested zones. Total time includes them. CPU time is
+charged when a zone closes and GPU time when its timestamps are read back.
+Parallel threads and queues can overlap. The report groups like names and
+keeps separate threads (by `tid` and name) and queue rows distinct. Hitches
+include every site and plot. Compare reports candidate minus base in self
+milliseconds per frame across aggregate CPU and each GPU queue.
+
+Frames are written one present late. Means use the summary when available,
+including late worker batches, the unfinished tail, frames dropped by the
+bounded writer (`dropped_frames`), and invalid GPU timestamp batches discarded
+from capture (`rejected_gpu_spans`). Percentiles use recorded frames only
+(nearest rank, absent zones count as zero). The first present can lack a frame
+time. A worker publishes on its next zone completion after a frame change or
+on thread exit. Shutdown collects the calling thread and published results.
+Still-private samples on other live threads and a writer blocked past the
+250 ms shutdown budget can leave an incomplete trace.
+
+## Presentation logs
+
 For repeated launches, [reuse a locally warmed benchmark snapshot](warm-snapshot.md).
 
 Run with Python 3.9 or newer. Give the log, a start (inclusive), an end

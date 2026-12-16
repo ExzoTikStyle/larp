@@ -12,7 +12,7 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -87,6 +87,8 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// Whether the innermost enclosing [`Opened`] owns [`STAGE`] transitions.
+    static OWNED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn of(place: Place) -> Zone {
@@ -129,39 +131,80 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    owns: bool,
+    prev_owned: bool,
+}
+
+fn enter_if(connected: bool, open: impl FnOnce() -> Zone) -> Opened {
+    if !larp_tracy::ON {
+        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+    }
+    if !connected {
+        let prev_owned = OWNED.with(|o| o.get() && o.replace(false));
+        return Opened { zone: None, outer: None, owns: false, prev_owned };
+    }
+    let prev_owned = OWNED.with(|o| o.replace(true));
+    let zone = open();
+    let outer = STAGE.with(|s| s.take());
+    Opened { zone: Some(zone), outer, owns: true, prev_owned }
+}
+
+fn submission_if(connected: bool, open_sub: impl FnOnce() -> Zone, open_lock: impl FnOnce() -> Zone) -> Opened {
+    if !larp_tracy::ON {
+        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+    }
+    if !connected {
+        let prev_owned = OWNED.with(|o| o.get() && o.replace(false));
+        return Opened { zone: None, outer: None, owns: false, prev_owned };
+    }
+    let prev_owned = OWNED.with(|o| o.replace(true));
+    let zone = open_sub();
+    let lock = open_lock();
+    let outer = STAGE.with(|s| s.replace(Some(lock)));
+    Opened { zone: Some(zone), outer, owns: true, prev_owned }
+}
+
+fn to_if(connected: bool, open: impl FnOnce() -> Zone) {
+    if !larp_tracy::ON || !OWNED.with(Cell::get) {
+        return;
+    }
+    drop(STAGE.with(|s| s.take()));
+    if connected {
+        let next = open();
+        STAGE.with(|s| *s.borrow_mut() = Some(next));
+    }
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
     }
-    let zone = of(place);
-    let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    enter_if(larp_tracy::connected(), || of(place))
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, owns: false, prev_owned: false };
     }
-    let zone = larp_tracy::zone!("submission");
-    let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    submission_if(larp_tracy::connected(), || larp_tracy::zone!("submission"), || of(Place::Lock))
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        if !larp_tracy::ON {
+        if !larp_tracy::ON || (!self.owns && !self.prev_owned) {
             return;
         }
-        // Its last stage, then itself, then the stage it interrupted
-        // goes on: zones end in the order they began.
-        drop(STAGE.with(|s| s.take()));
-        drop(self.zone.take());
-        let outer = self.outer.take();
-        STAGE.with(|s| *s.borrow_mut() = outer);
+        if self.owns {
+            // Its last stage, then itself, then the stage it interrupted
+            // goes on: zones end in the order they began.
+            drop(STAGE.with(|s| s.take()));
+            drop(self.zone.take());
+            let outer = self.outer.take();
+            STAGE.with(|s| *s.borrow_mut() = outer);
+        }
+        OWNED.set(self.prev_owned);
     }
 }
 
@@ -170,9 +213,7 @@ pub(crate) fn to(place: Place) {
     if !larp_tracy::ON {
         return;
     }
-    drop(STAGE.with(|s| s.take()));
-    let next = of(place);
-    STAGE.with(|s| *s.borrow_mut() = Some(next));
+    to_if(larp_tracy::connected(), || of(place));
 }
 
 /// A wait or host call, a zone until it goes.
@@ -192,4 +233,114 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn stage_some() -> bool {
+        STAGE.with(|s| s.borrow().is_some())
+    }
+
+    #[test]
+    fn connect_mid_submission_leaves_stage_empty_without_borrowing() {
+        if !larp_tracy::ON {
+            let opened = submission();
+            assert!(!opened.owns && !opened.prev_owned && opened.zone.is_none());
+            return;
+        }
+        STAGE.with(|s| {
+            let _borrowed = s.borrow_mut();
+            let opened = submission_if(false, || panic!("sub"), || panic!("lock"));
+            assert!(!opened.owns && !opened.prev_owned);
+            assert!(opened.zone.is_none() && opened.outer.is_none());
+            assert!(!OWNED.with(Cell::get));
+
+            to_if(true, || panic!("must not open stage without owning scope"));
+            assert!(!OWNED.with(Cell::get));
+
+            let inner = enter_if(false, || panic!("enter"));
+            assert!(!inner.owns && !inner.prev_owned);
+            drop(inner);
+            drop(opened);
+            assert!(!OWNED.with(Cell::get));
+        });
+    }
+
+    #[test]
+    fn disconnect_mid_submission_drops_stale_stage_and_cleans_on_drop() {
+        if !larp_tracy::ON {
+            return;
+        }
+        let opens = Cell::new(0usize);
+        let opened = submission_if(
+            true,
+            || {
+                opens.set(opens.get() + 1);
+                Zone::off()
+            },
+            || {
+                opens.set(opens.get() + 1);
+                Zone::off()
+            },
+        );
+        assert_eq!(opens.get(), 2);
+        assert!(opened.owns && !opened.prev_owned && opened.zone.is_some());
+        assert!(OWNED.with(Cell::get) && stage_some());
+
+        to_if(false, || panic!("must not open stage while disconnected"));
+        assert!(!stage_some(), "stale stage must be dropped on disconnect");
+        assert!(OWNED.with(Cell::get));
+
+        drop(opened);
+        assert!(!OWNED.with(Cell::get) && !stage_some());
+
+        // Also clean up if drop occurs directly after disconnect without another `to`.
+        let direct = submission_if(true, Zone::off, Zone::off);
+        assert!(stage_some() && OWNED.with(Cell::get));
+        drop(direct);
+        assert!(!stage_some() && !OWNED.with(Cell::get));
+    }
+
+    #[test]
+    fn nested_disconnect_and_reconnect_preserves_outer_stage() {
+        if !larp_tracy::ON {
+            return;
+        }
+        let outer = submission_if(true, Zone::off, Zone::off);
+        assert!(stage_some() && OWNED.with(Cell::get));
+
+        let disconnected_inner = enter_if(false, || panic!("must not open while disconnected"));
+        assert!(!disconnected_inner.owns && disconnected_inner.prev_owned);
+        assert!(!OWNED.with(Cell::get) && stage_some());
+
+        // Reconnect inside the non-owning inner scope must not touch outer's STAGE.
+        to_if(true, || panic!("non-owning scope must not replace outer stage"));
+        assert!(!OWNED.with(Cell::get) && stage_some());
+
+        // Even a new connected inner scope inside the disconnected one restores cleanly.
+        let nested_connected = enter_if(true, Zone::off);
+        assert!(nested_connected.owns && !nested_connected.prev_owned);
+        assert!(nested_connected.outer.is_some() && !stage_some());
+        assert!(OWNED.with(Cell::get));
+        to_if(true, Zone::off);
+        assert!(stage_some());
+        drop(nested_connected);
+        assert!(!OWNED.with(Cell::get) && stage_some());
+
+        drop(disconnected_inner);
+        assert!(OWNED.with(Cell::get) && stage_some());
+
+        let mut outer_to_called = false;
+        to_if(true, || {
+            outer_to_called = true;
+            Zone::off()
+        });
+        assert!(outer_to_called && stage_some());
+
+        drop(outer);
+        assert!(!OWNED.with(Cell::get) && !stage_some());
+    }
 }

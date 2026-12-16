@@ -3,13 +3,15 @@
 //! With the `tracy` feature (`larp`'s `tracy`, which turns this crate's
 //! on) the process is a Tracy client: it listens on 127.0.0.1 (port 8086,
 //! `TRACY_PORT` to change it) and gathers nothing until a profiler
-//! (`tracy-profiler`, `tracy-capture -a 127.0.0.1`) connects. Without the
+//! (`tracy-profiler`, `tracy-capture -a 127.0.0.1`) connects.
+//! With `diagnostics`, `LARP_ZONE_TRACE` records zones,
+//! plots and frame marks locally, independently of Tracy. Without either
 //! feature every macro and function here compiles to nothing: arguments are
 //! type-checked, never evaluated.
 //!
 //! - [`zone!`]: a timed zone until the value is dropped, with a static name
 //!   and optionally a text (`zone!("translate", "{stage} {hash}")`), made
-//!   only while a profiler is connected.
+//!   only while a profiler is connected or local zone tracing is active.
 //! - [`zone_fine!`]: the same in paths that run thousands of times a frame
 //!   (a list call, a draw's tables): recorded only with
 //!   `LARP_TRACY_FINE=1`, read once.
@@ -42,21 +44,44 @@ macro_rules! eprintln {
 #[doc(hidden)]
 pub use tracy_client as __client;
 
-/// Whether this build is a Tracy client: code that gathers figures only for
-/// a plot is put under `if larp_tracy::ON`.
-pub const ON: bool = cfg!(feature = "tracy");
+#[cfg(feature = "diagnostics")]
+mod recorder;
 
-/// Whether a profiler is connected now (always false without the feature).
+/// Whether this build contains any profiling backend.
+pub const ON: bool = cfg!(any(feature = "tracy", feature = "diagnostics"));
+
+/// Whether a Tracy client may connect later or local recording ever enabled card timestamps.
+#[inline(always)]
+pub fn card_zones_on() -> bool {
+    cfg!(feature = "tracy") || card_zones_latched()
+}
+
+#[inline(always)]
+fn card_zones_latched() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return recorder::card_zones_latched();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+#[inline(always)]
+fn recording() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return recorder::is_enabled();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// Whether a profiler is connected or a local trace is running.
 #[inline(always)]
 pub fn connected() -> bool {
-    #[cfg(feature = "tracy")]
-    {
-        tracy_client::Client::is_connected()
-    }
-    #[cfg(not(feature = "tracy"))]
-    {
-        false
-    }
+    __tracy_connected() || recording()
+}
+
+/// Finishes the local trace once, including on an orderly title exit.
+pub fn flush() {
+    #[cfg(feature = "diagnostics")]
+    recorder::flush();
 }
 
 /// With `LARP_TRACY_WAIT=<seconds>`, waits until a profiler connects or
@@ -71,12 +96,12 @@ pub fn wait_for_profiler() {
         };
         let started = std::time::Instant::now();
         eprintln!("tracy: waiting up to {seconds} s for a profiler on 127.0.0.1 (LARP_TRACY_WAIT)");
-        while !connected() && started.elapsed().as_secs_f64() < seconds {
+        while !tracy_client::Client::is_connected() && started.elapsed().as_secs_f64() < seconds {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         eprintln!(
             "tracy: {} after {:.1} s",
-            if connected() { "profiler connected" } else { "no profiler" },
+            if tracy_client::Client::is_connected() { "profiler connected" } else { "no profiler" },
             started.elapsed().as_secs_f64()
         );
     }
@@ -94,66 +119,93 @@ fn parse_tracy_wait(value: Option<&str>) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_tracy_wait;
-
-    #[test]
-    fn parse_tracy_wait_reads_a_padded_number_and_defaults_to_none() {
-        assert_eq!(parse_tracy_wait(None), None);
-        assert_eq!(parse_tracy_wait(Some("30")), Some(30.0));
-        assert_eq!(parse_tracy_wait(Some(" 30 ")), Some(30.0));
-        assert_eq!(parse_tracy_wait(Some("30 ")), Some(30.0));
-        assert_eq!(parse_tracy_wait(Some("0")), Some(0.0));
-        assert_eq!(parse_tracy_wait(Some("1.5")), Some(1.5));
-        assert_eq!(parse_tracy_wait(Some("soon")), None);
-        assert_eq!(parse_tracy_wait(Some("")), None);
-    }
-
-    #[test]
-    fn parse_tracy_wait_rejects_infinite_nan_and_negative_values() {
-        assert_eq!(parse_tracy_wait(Some("inf")), None);
-        assert_eq!(parse_tracy_wait(Some("NaN")), None);
-        assert_eq!(parse_tracy_wait(Some("-1")), None);
-    }
+// Kept local rather than calling `larp_core::switch`: `larp-tracy` has zero
+// workspace crate dependencies so any crate in the workspace can depend on it.
+#[cfg(any(feature = "tracy", feature = "diagnostics"))]
+fn on_word(s: &str) -> bool {
+    ["1", "on", "true", "yes"]
+        .iter()
+        .any(|word| s.trim().eq_ignore_ascii_case(word))
 }
 
-/// Whether the zones in the hottest paths are recorded
-/// (`LARP_TRACY_FINE=1`, read once).
+/// Whether to include the hottest paths (`LARP_TRACY_FINE`, read once).
 #[inline(always)]
 pub fn fine() -> bool {
-    #[cfg(feature = "tracy")]
+    #[cfg(any(feature = "tracy", feature = "diagnostics"))]
     {
         use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-        // 0: not read yet, 1: off, 2: on.
         static FINE: AtomicU8 = AtomicU8::new(0);
         match FINE.load(Relaxed) {
             0 => {
-                let on = std::env::var_os("LARP_TRACY_FINE").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"));
-                FINE.store(if on { 2 } else { 1 }, Relaxed);
-                on
+                static INIT: std::sync::Once = std::sync::Once::new();
+                INIT.call_once(|| {
+                    let on = std::env::var("LARP_TRACY_FINE").is_ok_and(|s| on_word(&s));
+                    FINE.store(if on { 2 } else { 1 }, Relaxed);
+                });
+                FINE.load(Relaxed) == 2
             }
             v => v == 2,
         }
     }
-    #[cfg(not(feature = "tracy"))]
-    {
-        false
-    }
+    #[cfg(not(any(feature = "tracy", feature = "diagnostics")))]
+    false
 }
 
 /// A zone's name, file and line ([`location!`]).
-#[cfg(feature = "tracy")]
+#[cfg(all(feature = "tracy", not(feature = "diagnostics")))]
 pub type Location = tracy_client::SpanLocation;
-/// A zone's name, file and line ([`location!`]).
-#[cfg(not(feature = "tracy"))]
+/// A placeholder when both recorders are compiled out.
+#[cfg(not(any(feature = "tracy", feature = "diagnostics")))]
 pub struct Location;
+
+/// One static call site, registered on its first recorded use.
+#[cfg(feature = "diagnostics")]
+pub struct Location {
+    name: &'static str,
+    file: &'static str,
+    line: u32,
+    id: std::sync::atomic::AtomicU32,
+    #[cfg(feature = "tracy")]
+    tracy: &'static tracy_client::SpanLocation,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Location {
+    #[doc(hidden)]
+    pub const fn __new(
+        name: &'static str,
+        file: &'static str,
+        line: u32,
+        #[cfg(feature = "tracy")] tracy: &'static tracy_client::SpanLocation,
+    ) -> Self {
+        Self {
+            name,
+            file,
+            line,
+            id: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "tracy")]
+            tracy,
+        }
+    }
+}
+
+#[cfg(feature = "tracy")]
+#[inline(always)]
+fn connected_client() -> Option<tracy_client::Client> {
+    if tracy_client::Client::is_connected() {
+        tracy_client::Client::running()
+    } else {
+        None
+    }
+}
 
 /// A timed zone: from its making to its drop, on the thread that made it.
 #[must_use = "a zone ends when it is dropped"]
 pub struct Zone {
     #[cfg(feature = "tracy")]
     span: Option<tracy_client::Span>,
+    #[cfg(feature = "diagnostics")]
+    local: Option<recorder::Guard>,
 }
 
 impl Zone {
@@ -163,39 +215,47 @@ impl Zone {
         Zone {
             #[cfg(feature = "tracy")]
             span: None,
+            #[cfg(feature = "diagnostics")]
+            local: None,
         }
     }
 
-    /// A zone at `location` if a profiler is connected.
+    /// A zone at `location` if a profiler is connected or local zone tracing is active.
     #[inline(always)]
     pub fn at(location: &'static Location) -> Zone {
-        #[cfg(feature = "tracy")]
-        {
-            if connected() {
-                return Zone {
-                    span: tracy_client::Client::running().map(|c| c.span(location, 0)),
-                };
-            }
-        }
         let _ = location;
-        Zone::off()
+        Zone {
+            #[cfg(feature = "diagnostics")]
+            local: if recording() {
+                recorder::at(location)
+            } else {
+                None
+            },
+            #[cfg(feature = "tracy")]
+            span: connected_client().map(|c| {
+                #[cfg(feature = "diagnostics")]
+                let location = location.tracy;
+                c.span(location, 0)
+            }),
+        }
     }
 
-    /// A zone whose name is made at run time, if a profiler is connected:
-    /// for a set of names not known when this is compiled. The profiler
-    /// keeps a copy of the name with every such zone.
+    /// A zone whose name is made at run time, if a profiler is connected or
+    /// local zone tracing is active: for a set of names not known when this is
+    /// compiled. The profiler keeps a copy of the name with every such zone.
     #[inline(always)]
     pub fn named(name: &str) -> Zone {
-        #[cfg(feature = "tracy")]
-        {
-            if connected() {
-                return Zone {
-                    span: tracy_client::Client::running().map(|c| c.span_alloc(Some(name), "", "", 0, 0)),
-                };
-            }
-        }
         let _ = name;
-        Zone::off()
+        Zone {
+            #[cfg(feature = "diagnostics")]
+            local: if recording() {
+                recorder::named(name)
+            } else {
+                None
+            },
+            #[cfg(feature = "tracy")]
+            span: connected_client().map(|c| c.span_alloc(Some(name), "", "", 0, 0)),
+        }
     }
 
     /// [`Zone::at`] if the fine zones are on ([`fine`]).
@@ -204,9 +264,13 @@ impl Zone {
         if fine() { Zone::at(location) } else { Zone::off() }
     }
 
-    /// Whether the zone is being recorded (a text for it is worth making).
+    /// Whether either backend is recording this zone.
     #[inline(always)]
     pub fn on(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if self.local.is_some() {
+            return true;
+        }
         #[cfg(feature = "tracy")]
         {
             self.span.is_some()
@@ -284,16 +348,38 @@ impl std::fmt::Write for Text {
 #[inline(always)]
 pub fn __unused(_: std::fmt::Arguments<'_>) {}
 
-/// A `&'static Location` for a zone named `$name` (a string literal).
-#[cfg(feature = "tracy")]
+/// A static location without any lazy initialization on the hot path.
+#[cfg(all(feature = "diagnostics", not(feature = "tracy")))]
 #[macro_export]
 macro_rules! location {
-    ($name:literal) => {
-        $crate::__client::span_location!($name)
-    };
+    ($name:literal) => {{
+        static LOC: $crate::Location = $crate::Location::__new($name, file!(), line!());
+        &LOC
+    }};
 }
-/// A `&'static Location` for a zone named `$name` (a string literal).
-#[cfg(not(feature = "tracy"))]
+
+/// Tracy builds its source location lazily, so the wrapper must be lazy too.
+#[cfg(all(feature = "diagnostics", feature = "tracy"))]
+#[macro_export]
+macro_rules! location {
+    ($name:literal) => {{
+        static LOC: ::std::sync::LazyLock<$crate::Location> = ::std::sync::LazyLock::new(|| {
+            $crate::Location::__new(
+                $name,
+                file!(),
+                line!(),
+                $crate::__client::span_location!($name),
+            )
+        });
+        &*LOC
+    }};
+}
+
+#[cfg(all(feature = "tracy", not(feature = "diagnostics")))]
+pub use tracy_client::span_location as location;
+
+/// A placeholder for a static zone when instrumentation is compiled out.
+#[cfg(not(any(feature = "tracy", feature = "diagnostics")))]
 #[macro_export]
 macro_rules! location {
     ($name:literal) => {
@@ -302,22 +388,25 @@ macro_rules! location {
 }
 
 /// A [`Zone`] named `$name`, with an optional text in `format!` form,
-/// recorded while a profiler is connected.
-#[cfg(feature = "tracy")]
+/// recorded while a profiler is connected or local zone tracing is active.
+#[cfg(any(feature = "tracy", feature = "diagnostics"))]
 #[macro_export]
 macro_rules! zone {
     ($name:literal) => {
-        if $crate::connected() { $crate::Zone::at($crate::location!($name)) } else { $crate::Zone::off() }
+        if $crate::__tracy_only_idle() { $crate::Zone::off() }
+        else { $crate::Zone::at($crate::location!($name)) }
     };
     ($name:literal, $($text:tt)+) => {{
         let zone = $crate::zone!($name);
-        zone.text(format_args!($($text)+));
+        if $crate::__tracy_connected() {
+            zone.text(format_args!($($text)+));
+        }
         zone
     }};
 }
 /// A [`Zone`] named `$name`, with an optional text in `format!` form,
-/// recorded while a profiler is connected.
-#[cfg(not(feature = "tracy"))]
+/// recorded while a profiler is connected or local zone tracing is active.
+#[cfg(not(any(feature = "tracy", feature = "diagnostics")))]
 #[macro_export]
 macro_rules! zone {
     ($name:literal) => {
@@ -333,7 +422,7 @@ macro_rules! zone {
 
 /// [`zone!`] in a path that runs thousands of times a frame: recorded only
 /// with `LARP_TRACY_FINE=1`.
-#[cfg(feature = "tracy")]
+#[cfg(any(feature = "tracy", feature = "diagnostics"))]
 #[macro_export]
 macro_rules! zone_fine {
     ($name:literal) => {
@@ -345,7 +434,7 @@ macro_rules! zone_fine {
 }
 /// [`zone!`] in a path that runs thousands of times a frame: recorded only
 /// with `LARP_TRACY_FINE=1`.
-#[cfg(not(feature = "tracy"))]
+#[cfg(not(any(feature = "tracy", feature = "diagnostics")))]
 #[macro_export]
 macro_rules! zone_fine {
     ($($any:tt)+) => {
@@ -356,8 +445,12 @@ macro_rules! zone_fine {
 /// The end of a frame: the main frame mark (the present).
 #[inline(always)]
 pub fn frame_mark() {
+    #[cfg(feature = "diagnostics")]
+    if recording() {
+        recorder::frame_mark();
+    }
     #[cfg(feature = "tracy")]
-    if connected() {
+    if tracy_client::Client::is_connected() {
         tracy_client::frame_mark();
     }
 }
@@ -368,7 +461,7 @@ pub fn frame_mark() {
 #[macro_export]
 macro_rules! frame_mark_named {
     ($name:literal) => {
-        if $crate::connected() {
+        if $crate::__tracy_connected() {
             $crate::__client::secondary_frame_mark!($name);
         }
     };
@@ -381,25 +474,58 @@ macro_rules! frame_mark_named {
     ($name:literal) => {};
 }
 
-/// Adds `$value` (any number, taken `as f64`) to the plot named `$name` (a
-/// string literal); evaluated only while a profiler is connected.
+// Do not initialize Tracy's lazy location until a client needs it.
+#[doc(hidden)]
+#[inline(always)]
+pub fn __tracy_only_idle() -> bool {
+    cfg!(feature = "tracy") && !connected()
+}
+
+#[doc(hidden)]
+#[inline(always)]
+pub fn __tracy_connected() -> bool {
+    #[cfg(feature = "tracy")]
+    return tracy_client::Client::is_connected();
+    #[cfg(not(feature = "tracy"))]
+    false
+}
+
+#[doc(hidden)]
+#[inline(always)]
+pub fn __plot(name: &'static str, value: f64) {
+    #[cfg(feature = "diagnostics")]
+    if recording() {
+        recorder::plot(name, value);
+    }
+    let _ = (name, value);
+}
+
 #[cfg(feature = "tracy")]
+#[doc(hidden)]
 #[macro_export]
-macro_rules! plot {
+macro_rules! __tracy_plot {
     ($name:literal, $value:expr) => {
-        if $crate::connected() {
-            $crate::__client::plot!($name, ($value) as f64);
+        if $crate::__tracy_connected() {
+            $crate::__client::plot!($name, $value);
         }
     };
 }
-/// Adds `$value` (any number, taken `as f64`) to the plot named `$name` (a
-/// string literal); evaluated only while a profiler is connected.
+
 #[cfg(not(feature = "tracy"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tracy_plot {
+    ($name:literal, $value:expr) => {};
+}
+
+/// Samples a plot once, only when at least one backend is recording.
 #[macro_export]
 macro_rules! plot {
     ($name:literal, $value:expr) => {
-        if false {
-            let _ = $value;
+        if $crate::ON && $crate::connected() {
+            let value = ($value) as f64;
+            $crate::__plot($name, value);
+            $crate::__tracy_plot!($name, value);
         }
     };
 }
@@ -410,7 +536,7 @@ macro_rules! plot {
 #[macro_export]
 macro_rules! message {
     ($($text:tt)+) => {
-        if $crate::connected() {
+        if $crate::__tracy_connected() {
             $crate::__message(&format!($($text)+));
         }
     };
@@ -439,6 +565,10 @@ pub fn __message(text: &str) {
 /// description). For threads the layer starts.
 #[inline(always)]
 pub fn thread_name(name: &str) {
+    #[cfg(feature = "diagnostics")]
+    if recording() {
+        recorder::thread_name(name);
+    }
     #[cfg(feature = "tracy")]
     if let Some(client) = tracy_client::Client::running() {
         client.set_thread_name(name);
@@ -453,6 +583,10 @@ pub fn thread_name(name: &str) {
 /// on, so a name the title gave its thread stays.
 #[inline(always)]
 pub fn title_thread_name(name: &str) {
+    #[cfg(all(feature = "diagnostics", not(feature = "tracy")))]
+    if recording() {
+        recorder::title_thread_name(name);
+    }
     #[cfg(feature = "tracy")]
     {
         use std::cell::Cell;
@@ -498,27 +632,44 @@ fn described() -> bool {
 /// the last one given for a clock that wrapped.
 pub struct CardRow {
     #[cfg(feature = "tracy")]
-    context: tracy_client::GpuContext,
+    context: Option<tracy_client::GpuContext>,
+    #[cfg(feature = "diagnostics")]
+    local: Option<recorder::Gpu>,
     #[cfg(feature = "tracy")]
     next: std::sync::atomic::AtomicU16,
 }
 
 impl CardRow {
     /// A row named `name` for a clock that reads `now` at this call and
-    /// ticks every `tick_ns` nanoseconds. None without the feature or
-    /// without a running client.
+    /// ticks every `tick_ns` nanoseconds. None if neither backend can use it.
     pub fn new(name: &str, now: i64, tick_ns: f32) -> Option<CardRow> {
+        let _ = (name, now, tick_ns);
         #[cfg(feature = "tracy")]
-        {
-            let client = tracy_client::Client::running()?;
-            let context = client.new_gpu_context(Some(name), tracy_client::GpuContextType::Direct3D12, now, tick_ns).ok()?;
-            Some(CardRow { context, next: std::sync::atomic::AtomicU16::new(0) })
-        }
+        let context = tracy_client::Client::running().and_then(|client| {
+            client
+                .new_gpu_context(
+                    Some(name),
+                    tracy_client::GpuContextType::Direct3D12,
+                    now,
+                    tick_ns,
+                )
+                .ok()
+        });
+        #[cfg(feature = "tracy")]
+        let available = context.is_some();
         #[cfg(not(feature = "tracy"))]
-        {
-            let _ = (name, now, tick_ns);
-            None
+        let available = false;
+        if !available && !recording() {
+            return None;
         }
+        Some(CardRow {
+            #[cfg(feature = "tracy")]
+            context,
+            #[cfg(feature = "tracy")]
+            next: std::sync::atomic::AtomicU16::new(0),
+            #[cfg(feature = "diagnostics")]
+            local: recording().then(|| recorder::Gpu::new(name, tick_ns)),
+        })
     }
 
     /// Tells the profiler the clock reads `now` at this call: the two
@@ -526,7 +677,9 @@ impl CardRow {
     #[inline(always)]
     pub fn sync(&self, now: i64) {
         #[cfg(feature = "tracy")]
-        self.context.sync_gpu_time(now);
+        if let Some(context) = &self.context {
+            context.sync_gpu_time(now);
+        }
         #[cfg(not(feature = "tracy"))]
         let _ = now;
     }
@@ -541,11 +694,17 @@ impl CardRow {
     /// A zone named `name` that the card began at `at` by its clock.
     #[inline(always)]
     pub fn begin(&self, name: &str, at: i64) {
-        #[cfg(feature = "tracy")]
+        #[cfg(feature = "diagnostics")]
+        if recording()
+            && let Some(local) = &self.local
         {
+            local.begin(name, at);
+        }
+        #[cfg(feature = "tracy")]
+        if let Some(context) = &self.context {
             let id = self.id();
-            self.context.begin_span_alloc(name, "", "", 0, id);
-            self.context.upload_gpu_timestamp(id, at);
+            context.begin_span_alloc(name, "", "", 0, id);
+            context.upload_gpu_timestamp(id, at);
         }
         #[cfg(not(feature = "tracy"))]
         let _ = (name, at);
@@ -554,13 +713,43 @@ impl CardRow {
     /// The zone begun last and not ended ended at `at`.
     #[inline(always)]
     pub fn end(&self, at: i64) {
-        #[cfg(feature = "tracy")]
+        #[cfg(feature = "diagnostics")]
+        if recording()
+            && let Some(local) = &self.local
         {
+            local.end(at);
+        }
+        #[cfg(feature = "tracy")]
+        if let Some(context) = &self.context {
             let id = self.id();
-            self.context.end_span(id);
-            self.context.upload_gpu_timestamp(id, at);
+            context.end_span(id);
+            context.upload_gpu_timestamp(id, at);
         }
         #[cfg(not(feature = "tracy"))]
         let _ = at;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tracy_wait;
+
+    #[test]
+    fn parse_tracy_wait_reads_a_padded_number_and_defaults_to_none() {
+        assert_eq!(parse_tracy_wait(None), None);
+        assert_eq!(parse_tracy_wait(Some("30")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some(" 30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("0")), Some(0.0));
+        assert_eq!(parse_tracy_wait(Some("1.5")), Some(1.5));
+        assert_eq!(parse_tracy_wait(Some("soon")), None);
+        assert_eq!(parse_tracy_wait(Some("")), None);
+    }
+
+    #[test]
+    fn parse_tracy_wait_rejects_infinite_nan_and_negative_values() {
+        assert_eq!(parse_tracy_wait(Some("inf")), None);
+        assert_eq!(parse_tracy_wait(Some("NaN")), None);
+        assert_eq!(parse_tracy_wait(Some("-1")), None);
     }
 }

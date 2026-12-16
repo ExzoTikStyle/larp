@@ -19735,6 +19735,7 @@ struct Presenter {
 /// Each is read at every present and the difference plotted; a counter
 /// taken by a line counts from 0 again.
 struct Plots {
+    connected: bool,
     at: Option<std::time::Instant>,
     last: [u64; PLOTTED],
 }
@@ -19747,7 +19748,15 @@ const TAKEN_BY_LINES: [usize; 7] = [10, 11, 12, 13, 14, 15, 16];
 
 impl Plots {
     fn new() -> Plots {
-        Plots { at: None, last: Plots::read() }
+        Self::with_initial(larp_tracy::ON && larp_tracy::connected(), Plots::read)
+    }
+
+    fn with_initial(connected: bool, read: impl FnOnce() -> [u64; PLOTTED]) -> Plots {
+        Plots {
+            connected,
+            at: None,
+            last: if connected { read() } else { [0; PLOTTED] },
+        }
     }
 
     fn read() -> [u64; PLOTTED] {
@@ -19779,17 +19788,48 @@ impl Plots {
         v
     }
 
+    fn advance(
+        &mut self,
+        connected: bool,
+        at: impl FnOnce() -> std::time::Instant,
+        read: impl FnOnce() -> [u64; PLOTTED],
+    ) -> Option<(Option<f64>, [f64; PLOTTED])> {
+        if !connected {
+            self.connected = false;
+            self.at = None;
+            return None;
+        }
+        let at = at();
+        let now = read();
+        if !self.connected {
+            // Re-seed baselines on connect/reconnect so unmonitored activity never
+            // produces an accumulated delta or frame-time spike.
+            self.connected = true;
+            self.last = now;
+            self.at = Some(at);
+            return None;
+        }
+        let d: [f64; PLOTTED] = std::array::from_fn(|i| now[i].saturating_sub(self.last[i]) as f64);
+        self.last = now;
+        let frame_ms = self
+            .at
+            .replace(at)
+            .map(|before| at.saturating_duration_since(before).as_secs_f64() * 1e3);
+        Some((frame_ms, d))
+    }
+
     /// A frame was presented: its plots.
     fn frame(&mut self) {
         if !larp_tracy::ON {
             return;
         }
-        let now = Plots::read();
-        let d: [f64; PLOTTED] = std::array::from_fn(|i| now[i].saturating_sub(self.last[i]) as f64);
-        self.last = now;
-        let at = std::time::Instant::now();
-        if let Some(before) = self.at.replace(at) {
-            larp_tracy::plot!("frame ms", (at - before).as_secs_f64() * 1e3);
+        let connected = larp_tracy::connected();
+        let Some((frame_ms, d)) = self.advance(connected, std::time::Instant::now, Plots::read)
+        else {
+            return;
+        };
+        if let Some(frame_ms) = frame_ms {
+            larp_tracy::plot!("frame ms", frame_ms);
         }
         larp_tracy::plot!("draws", d[0]);
         larp_tracy::plot!("dispatches", d[1]);
@@ -19819,6 +19859,92 @@ impl Plots {
         for &i in which {
             self.last[i] = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod plots_tests {
+    use super::{PLOTTED, Plots};
+    use std::time::{Duration, Instant};
+
+    fn counters(base: u64) -> [u64; PLOTTED] {
+        std::array::from_fn(|i| base + i as u64)
+    }
+
+    #[test]
+    fn connected_from_start_emits_frame_1_deltas_and_frame_2_frame_ms() {
+        let t0 = Instant::now();
+        let mut plots = Plots::with_initial(true, || counters(100));
+
+        let f1 = plots
+            .advance(true, || t0 + Duration::from_millis(10), || counters(110))
+            .expect("frame 1 emits deltas");
+        assert_eq!(f1.0, None);
+        assert_eq!(f1.1, [10.0; PLOTTED]);
+
+        let f2 = plots
+            .advance(true, || t0 + Duration::from_millis(26), || counters(125))
+            .expect("frame 2 emits deltas and frame ms");
+        assert!((f2.0.unwrap() - 16.0).abs() < 1e-9);
+        assert_eq!(f2.1, [15.0; PLOTTED]);
+    }
+
+    #[test]
+    fn late_first_connect_seeds_baseline_without_spike() {
+        let t0 = Instant::now();
+        let mut plots = Plots::with_initial(false, || panic!("disconnected init must not read"));
+        assert!(
+            plots
+                .advance(
+                    false,
+                    || panic!("disconnected frame must not read clock"),
+                    || panic!("disconnected frame must not read"),
+                )
+                .is_none()
+        );
+
+        // Profiler connects after 1,000,000 prior draws: frame seeds baseline only.
+        assert!(
+            plots
+                .advance(true, || t0 + Duration::from_secs(5), || counters(1_000_000))
+                .is_none()
+        );
+
+        let next = plots
+            .advance(true, || t0 + Duration::from_secs(5) + Duration::from_millis(12), || {
+                counters(1_000_042)
+            })
+            .expect("next connected frame emits exact 1-frame deltas");
+        assert!((next.0.unwrap() - 12.0).abs() < 1e-9);
+        assert_eq!(next.1, [42.0; PLOTTED]);
+    }
+
+    #[test]
+    fn disconnect_and_reconnect_seeds_baseline_without_spike_or_frame_ms_jump() {
+        let t0 = Instant::now();
+        let mut plots = Plots::with_initial(true, || counters(50));
+        assert!(plots.advance(true, || t0 + Duration::from_millis(16), || counters(60)).is_some());
+
+        // Disconnect clears `at` and skips clock/counter reads.
+        assert!(
+            plots
+                .advance(
+                    false,
+                    || panic!("disconnected frame must not read clock"),
+                    || panic!("must not read"),
+                )
+                .is_none()
+        );
+
+        // Reconnect 10 s and 500,000 draws later: re-seeds cleanly with zero spike.
+        let reconnect = t0 + Duration::from_secs(10);
+        assert!(plots.advance(true, || reconnect, || counters(500_060)).is_none());
+
+        let next = plots
+            .advance(true, || reconnect + Duration::from_millis(8), || counters(500_067))
+            .expect("frame after reconnect emits exact deltas");
+        assert!((next.0.unwrap() - 8.0).abs() < 1e-9);
+        assert_eq!(next.1, [7.0; PLOTTED]);
     }
 }
 

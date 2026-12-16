@@ -1,5 +1,5 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
-//! its client, `larp_tracy::ON`), and in any build with
+//! its client or tracing locally, `larp_tracy::card_zones_on()`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
 //! line ([`report`]). Nothing otherwise.
 //!
@@ -131,7 +131,7 @@ pub(crate) fn times() -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 pub fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::card_zones_on() || times()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.

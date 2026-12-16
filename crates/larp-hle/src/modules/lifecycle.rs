@@ -488,25 +488,66 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     }
 }
 
-/// In a relaunched `larp`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
+/// In a relaunched `larp`, waits (30 s at most) for the process it replaces.
+/// Returns `true` when no predecessor handle is inherited or the predecessor
+/// exited within the wait, and `false` on malformed/zero handles,
+/// `WAIT_TIMEOUT`, or `WAIT_FAILED` so callers avoid truncating shared files.
+pub fn wait_for_previous() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    let Some(handle) = std::env::var(RELAUNCHED_FROM)
-        .ok()
+    wait_for_previous_with(
+        || std::env::var_os(RELAUNCHED_FROM),
+        || {
+            // SAFETY: removing our own variable before any other thread reads it.
+            unsafe { std::env::remove_var(RELAUNCHED_FROM) };
+        },
+        |handle| {
+            wait_for_handle(
+                handle as HANDLE,
+                30_000,
+                |handle, timeout| {
+                    // SAFETY: the inherited process handle the previous process gave us.
+                    unsafe { WaitForSingleObject(handle, timeout) }
+                },
+                |handle| {
+                    // SAFETY: close the inherited process handle exactly once.
+                    unsafe { CloseHandle(handle) };
+                },
+            )
+        },
+    )
+}
+
+fn parse_inherited_handle(raw: &std::ffi::OsStr) -> Option<usize> {
+    raw.to_str()
         .and_then(|h| h.parse::<usize>().ok())
-    else {
-        return;
+        .filter(|&handle| handle != 0)
+}
+
+fn wait_for_previous_with(
+    read_env: impl FnOnce() -> Option<std::ffi::OsString>,
+    remove_env: impl FnOnce(),
+    wait_and_close: impl FnOnce(usize) -> bool,
+) -> bool {
+    let Some(raw) = read_env() else {
+        return true;
     };
-    // SAFETY: removing our own variable before any other thread reads it.
-    unsafe { std::env::remove_var(RELAUNCHED_FROM) };
-    let handle = handle as HANDLE;
-    // SAFETY: the inherited process handle the previous process gave us.
-    unsafe {
-        WaitForSingleObject(handle, 30_000);
-        CloseHandle(handle);
-    }
+    remove_env();
+    let Some(handle) = parse_inherited_handle(&raw) else {
+        return false;
+    };
+    wait_and_close(handle)
+}
+
+fn wait_for_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    timeout_ms: u32,
+    wait: impl FnOnce(windows_sys::Win32::Foundation::HANDLE, u32) -> u32,
+    close: impl FnOnce(windows_sys::Win32::Foundation::HANDLE),
+) -> bool {
+    let result = wait(handle, timeout_ms);
+    close(handle);
+    result == windows_sys::Win32::Foundation::WAIT_OBJECT_0
 }
 
 /// Hooks that run once when an orderly shutdown begins. `end` runs them
@@ -694,6 +735,134 @@ mod wndproc_tests {
 mod tests {
     use super::*;
     use windows_sys::core::w;
+
+    #[test]
+    fn predecessor_timeout_disallows_shared_trace_file_and_closes_handle() {
+        let sentinel = 0x1234usize as windows_sys::Win32::Foundation::HANDLE;
+        let closed = std::cell::Cell::new(false);
+        let finished = wait_for_handle(
+            sentinel,
+            30_000,
+            |handle, timeout| {
+                assert_eq!(handle, sentinel);
+                assert_eq!(timeout, 30_000);
+                windows_sys::Win32::Foundation::WAIT_TIMEOUT
+            },
+            |handle| {
+                assert_eq!(handle, sentinel);
+                assert!(!closed.replace(true));
+            },
+        );
+        assert!(!finished);
+        assert!(closed.get());
+    }
+
+    #[test]
+    fn predecessor_wait_requires_a_signaled_process_handle() {
+        for (wait_result, expected) in [
+            (windows_sys::Win32::Foundation::WAIT_OBJECT_0, true),
+            (windows_sys::Win32::Foundation::WAIT_FAILED, false),
+            (windows_sys::Win32::Foundation::WAIT_ABANDONED, false),
+        ] {
+            let sentinel = 0x5678usize as windows_sys::Win32::Foundation::HANDLE;
+            let closed = std::cell::Cell::new(false);
+            let finished = wait_for_handle(
+                sentinel,
+                30_000,
+                |handle, timeout| {
+                    assert_eq!(handle, sentinel);
+                    assert_eq!(timeout, 30_000);
+                    wait_result
+                },
+                |handle| {
+                    assert_eq!(handle, sentinel);
+                    assert!(!closed.replace(true));
+                },
+            );
+            assert_eq!(finished, expected, "wait_result={wait_result}");
+            assert!(closed.get(), "handle not closed for {wait_result}");
+        }
+    }
+
+    #[test]
+    fn predecessor_wait_handles_absent_malformed_zero_and_valid_handles() {
+        // Absent env var: predecessor wait is not applicable, returns true without waiting.
+        let mut removed = false;
+        let mut waited = false;
+        assert!(wait_for_previous_with(
+            || None,
+            || removed = true,
+            |_| {
+                waited = true;
+                false
+            },
+        ));
+        assert!(!removed);
+        assert!(!waited);
+
+        // Zero and malformed values: remove env var, skip Win32 wait/close, return false.
+        for raw in ["", "0", "not-a-handle", "-1", " 42"] {
+            let mut removed = false;
+            let mut waited = false;
+            let finished = wait_for_previous_with(
+                || Some(raw.into()),
+                || removed = true,
+                |_| {
+                    waited = true;
+                    true
+                },
+            );
+            assert!(!finished, "expected false for {raw:?}");
+            assert!(removed, "expected env removal for {raw:?}");
+            assert!(!waited, "must not wait on invalid handle {raw:?}");
+        }
+
+        // Valid handle value: removes env var and forwards parsed handle to wait/close.
+        for wait_result in [true, false] {
+            let mut removed = false;
+            let mut seen_handle = None;
+            let finished = wait_for_previous_with(
+                || Some("42".into()),
+                || removed = true,
+                |handle| {
+                    seen_handle = Some(handle);
+                    wait_result
+                },
+            );
+            assert_eq!(finished, wait_result);
+            assert!(removed);
+            assert_eq!(seen_handle, Some(42));
+        }
+    }
+
+    #[test]
+    fn predecessor_wait_for_handle_exercises_real_win32_event() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        for (initial_state, expected) in [(0, false), (1, true)] {
+            // SAFETY: unnamed manual-reset event created and owned by this test.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, initial_state, std::ptr::null()) };
+            assert!(!event.is_null());
+            let closed = std::cell::Cell::new(false);
+            let finished = wait_for_handle(
+                event,
+                0,
+                |handle, timeout| {
+                    // SAFETY: `handle` is an open Win32 event handle owned by this test.
+                    unsafe { WaitForSingleObject(handle, timeout) }
+                },
+                |handle| {
+                    // SAFETY: `handle` is closed once by `wait_for_handle`.
+                    let ok = unsafe { CloseHandle(handle) };
+                    assert_ne!(ok, 0);
+                    closed.set(true);
+                },
+            );
+            assert_eq!(finished, expected);
+            assert!(closed.get());
+        }
+    }
 
     #[test]
     fn direct_and_system_close_requests_are_recognized_and_target_filtered() {
