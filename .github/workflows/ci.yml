@@ -232,6 +232,11 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
           cache-targets: false
+          # Leave CARGO_HOME\bin alone. On a self-hosted runner it holds
+          # rustup itself, shared by the runners on that machine: when the
+          # cache was saved, its clean-up deleted rustup.exe from there and
+          # every later job on that machine failed to start cargo.
+          cache-bin: false
 
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true'
