@@ -85,6 +85,24 @@ fn packaged_executable_names_the_missing_built_shader() {
 }
 
 #[test]
+fn retired_atmospheric_gather_shaders_are_not_packaged() {
+    let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
+    assert!(
+        built.lines().any(|name| name.ends_with(".compute.dxil")),
+        "expected active compute replacements in shader-replacements.txt"
+    );
+    for retired in [
+        "7c1419b5888b6d38.compute.dxil",
+        "136986812880cead.compute.dxil",
+    ] {
+        assert!(
+            !built.lines().any(|name| name == retired),
+            "{retired} is still packaged"
+        );
+    }
+}
+
+#[test]
 fn packaged_executable_names_a_missing_built_sidecar() {
     let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
     let interface = built
