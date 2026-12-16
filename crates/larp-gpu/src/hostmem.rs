@@ -85,6 +85,8 @@ pub(crate) enum Pool {
     FrameGen,
     /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
     Sharpen,
+    /// Ray reconstruction's guide textures.
+    RayReconstruction,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
     /// Memory the card writes for the CPU to read: read-back buffers,
@@ -100,7 +102,7 @@ pub(crate) enum Pool {
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 14] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -110,6 +112,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::Bind,
     Pool::FrameGen,
     Pool::Sharpen,
+    Pool::RayReconstruction,
     Pool::Upload,
     Pool::ReadBack,
     Pool::Diagnostics,
@@ -130,6 +133,7 @@ impl Pool {
             Pool::Bind => ("pool.bind", "bind scratch, tables"),
             Pool::FrameGen => ("pool.frame_gen", "frame generation"),
             Pool::Sharpen => ("pool.sharpen", "sharpening"),
+            Pool::RayReconstruction => ("pool.ray_reconstruction", "ray reconstruction"),
             Pool::Upload => ("pool.upload", "upload, staging"),
             Pool::ReadBack => ("pool.read_back", "read-backs"),
             Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
@@ -554,10 +558,19 @@ fn continued(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVERY, MOST, continued, take_pass, wanted};
+    use super::{EVERY, MOST, POOLS, continued, take_pass, wanted};
     use std::sync::atomic::AtomicBool;
 
     const E: u64 = EVERY.as_millis() as u64;
+
+    /// The account indexes its counts by a pool's discriminant, so the list
+    /// holds each pool once, at its own index.
+    #[test]
+    fn every_pool_is_listed_once_at_its_own_index() {
+        for (i, &pool) in POOLS.iter().enumerate() {
+            assert_eq!(pool as usize, i, "{pool:?} is listed at index {i}");
+        }
+    }
 
     #[test]
     fn a_use_over_the_budget_is_written_without_debug() {

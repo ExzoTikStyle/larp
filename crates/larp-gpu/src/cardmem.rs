@@ -87,6 +87,7 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
+        | Pool::RayReconstruction
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -352,6 +353,19 @@ pub(crate) fn snapshot() -> Option<Snapshot> {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     snapshot().map(|s| s.local)
+}
+
+/// The card's free memory under the target this frame, in bytes: what an
+/// optional feature may still take. `None` where that is not known (the
+/// system reports no figures, or a budget of 0): no sign of a full card,
+/// which is `Some(0)`. Takes the frame's look, so not under a lock of the
+/// title's, where [`room`] is the one to read.
+pub(crate) fn headroom() -> Option<u64> {
+    headroom_of(figures())
+}
+
+fn headroom_of(figures: Option<Figures>) -> Option<u64> {
+    figures.filter(|f| f.budget != 0).map(|f| f.target().saturating_sub(f.used))
 }
 
 fn figures_with_look() -> (Option<Snapshot>, u64) {
@@ -1205,6 +1219,19 @@ mod tests {
                 f,
             )
         }
+    }
+
+    /// Figures that are not there, or with no budget, are no full card.
+    #[test]
+    fn headroom_tells_an_unknown_budget_from_a_full_card() {
+        let at = |budget, used| Some(Figures { budget, system: budget, used });
+        assert_eq!(headroom_of(None), None, "no figures");
+        assert_eq!(headroom_of(at(0, 0)), None, "no budget reported");
+        assert_eq!(headroom_of(at(0, 5 * GB)), None, "no budget reported, with a use");
+        // A budget of 10 GB keeps a thirty-second, 320 MB, free.
+        assert_eq!(headroom_of(at(10 * GB, 6 * GB)), Some(4 * GB - 320 * MB));
+        assert_eq!(headroom_of(at(10 * GB, 10 * GB - 320 * MB)), Some(0), "at the target");
+        assert_eq!(headroom_of(at(10 * GB, 12 * GB)), Some(0), "past the budget");
     }
 
     #[test]

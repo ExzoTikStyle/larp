@@ -83,6 +83,28 @@ pub(crate) extern "system" fn release(this: This) -> u32 {
     refs.load(Ordering::Relaxed)
 }
 
+/// Takes a reference to an object the title may be releasing on another
+/// thread: one more, and `true`, while any is left; `false`, and the count
+/// left at 0, once the last is gone.
+///
+/// The caller found `this` in a table and still holds that table's lock,
+/// and the object's release takes it off the table under the same lock
+/// before the object is dropped ([`release_boxed_after`]): so the count is
+/// readable here, whichever the answer. After `false` the object is not
+/// touched again; after `true` the reference is the caller's to give back,
+/// through the object's own release.
+pub(crate) fn add_ref_alive(this: This) -> bool {
+    // SAFETY: the object is not freed while the caller holds its table's
+    // lock (above). The reference made is to the count alone, an atomic:
+    // none to the object, which its last release is about to own.
+    let refs = unsafe { &(*this).refs };
+    // Relaxed, as in `add_ref`: the count's own order decides alone between
+    // this and the last release's decrement (that one frees only if it took
+    // the count from 1 to 0, and this one adds only to a count above 0);
+    // what is read of the object is ordered by the table's lock.
+    refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| if n == 0 { None } else { n.checked_add(1) }).is_ok()
+}
+
 /// Answers an interface query (or any call handing out an object): a new
 /// reference to `found`, or null and `E_NOINTERFACE`.
 pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
@@ -163,6 +185,17 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
         Ok(n) => n - 1,
         Err(_) => 0,
     }
+}
+
+/// [`release_boxed`] for an object that others find by its address in a
+/// table: at the last reference, and only then, `before_drop` is called with
+/// it, to take it off that table under the table's lock, before the box that
+/// owns it exists again. From the box on nothing else may refer to the
+/// object, not even to read its count, so leaving the table in `T`'s own
+/// drop would be too late. ([`release_boxed_held`] also keeps the locks
+/// until the object is freed.)
+pub(crate) fn release_boxed_after<T>(this: This, before_drop: impl FnOnce(This)) -> u32 {
+    release_boxed_held::<T, ()>(this, || before_drop(this))
 }
 
 /// Private data of every object, by object address and id.
@@ -514,6 +547,60 @@ mod tests {
         assert_eq!(get_private_data(this, &id1, &mut check_len, out.as_mut_ptr()), NOT_FOUND);
         assert_eq!(check_len, 0);
         assert_eq!(get_private_data(this, &id2, &mut check_len, out.as_mut_ptr()), NOT_FOUND);
+    }
+
+    /// A reference is taken only while one is left: none once the count is
+    /// 0 (the last release frees the object then), and one more on a live
+    /// object. The count is read back through `add_ref` and `release`.
+    #[test]
+    fn add_ref_alive_refuses_a_released_object() {
+        let object = Object::new(&DUMMY_TABLE);
+        let this: This = &object;
+        assert!(!add_ref_alive(this), "a count of 0 is refused");
+        assert_eq!(add_ref(this), 1, "the refused call left the count at 0");
+        assert!(add_ref_alive(this), "a count of 1 takes one more");
+        assert_eq!(release(this), 1, "the count was 2");
+        assert_eq!(release(this), 0);
+        assert!(!add_ref_alive(this), "released again, it is refused again");
+        // A full count is refused too, not wrapped to 0.
+        object.refs.store(u32::MAX, Ordering::Relaxed);
+        assert!(!add_ref_alive(this));
+        assert_eq!(object.refs.load(Ordering::Relaxed), u32::MAX);
+    }
+
+    /// The last release calls `before_drop` with the object still whole and
+    /// its count at 0, then drops it; a release that leaves a reference
+    /// calls neither.
+    #[test]
+    fn release_boxed_after_calls_back_before_the_object_is_dropped() {
+        use std::cell::RefCell;
+        thread_local! {
+            static SEEN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        }
+        #[repr(C)]
+        struct Told {
+            header: Object,
+            value: u64,
+        }
+        impl Drop for Told {
+            fn drop(&mut self) {
+                SEEN.with_borrow_mut(|s| s.push("dropped"));
+            }
+        }
+        let boxed = Box::into_raw(Box::new(Told { header: Object::new(&DUMMY_TABLE), value: 0xDEAD_BEEF }));
+        let this: This = boxed.cast_const().cast();
+        assert_eq!((add_ref(this), add_ref(this)), (1, 2));
+        let last = |dead: This| {
+            assert!(std::ptr::eq(dead, this));
+            assert!(!add_ref_alive(dead), "the count is 0: no one takes a reference now");
+            // SAFETY: not yet dropped, which this test is about.
+            assert_eq!(unsafe { (*dead.cast::<Told>()).value }, 0xDEAD_BEEF);
+            SEEN.with_borrow_mut(|s| s.push("before"));
+        };
+        assert_eq!(release_boxed_after::<Told>(this, last), 1);
+        assert!(SEEN.with_borrow(Vec::is_empty), "a reference is left");
+        assert_eq!(release_boxed_after::<Told>(this, last), 0);
+        assert_eq!(SEEN.take(), ["before", "dropped"]);
     }
 
     #[test]

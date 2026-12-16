@@ -295,6 +295,24 @@ pub(crate) fn with_recording<R>(
     Some(f(host, &mut state))
 }
 
+/// The type the title made its list `this` with (a D3D12 command list type;
+/// 0: the graphics queue's), if it is one of ours (its function table is
+/// ours). The host's lists are all of one type, so only this tells which of
+/// the title's queues runs it.
+pub(crate) fn kind_of(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a command list, ours or not: an object whose first field is
+    // its function table.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+        return None;
+    }
+    // SAFETY: one of our lists, by its table; its type is fixed when it is made.
+    Some(unsafe { (*this.cast::<List>()).kind })
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
@@ -479,6 +497,7 @@ fn maybe_cut(this: This, units: u32) {
     }
     list.cut_units = units;
     if let Some(host) = list.host.as_ref() {
+        host.rr.records_for(list.kind);
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -698,6 +717,7 @@ fn cut_with(
     list.cut_units = 0;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        host.rr.records_for(list.kind);
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -821,6 +841,7 @@ fn end_at_write_with(
     list.cut_units = 0;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        host.rr.records_for(list.kind);
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1174,6 +1195,7 @@ fn new_list(
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
                 list.mark_title();
+                list.rr.records_for(kind);
                 Some(list)
             }
             Err(e) => {
@@ -1241,7 +1263,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let kind = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -1255,10 +1277,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         list.cut_units = 0;
-    }
+        list.kind
+    };
     with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
+        host.rr.records_for(kind);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

@@ -41,6 +41,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// DLSS Ray Reconstruction in place of DLSS's upscaling
+    /// (`larp_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
@@ -103,6 +106,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
+            Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
@@ -133,6 +137,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -474,6 +479,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Reconstruction",
+        about: "Denoises ray-traced lighting with NVIDIA DLSS Ray Reconstruction while upscaling. Needs an RTX card, DLSS as the upscaler, and the Ray Reconstruction runtime (nvngx_dlssd.dll); otherwise the normal upscaler is used.",
+        target: Target::RayReconstruction,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "hud_placement",
@@ -878,7 +893,7 @@ pub const SETTINGS: &[Setting] = &[
 
 #[cfg(test)]
 mod picture_effect_tests {
-    use super::{Kind, SETTINGS, Setting, Target, When};
+    use super::{Kind, Page, SETTINGS, Setting, Target, When};
 
     fn option(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
@@ -899,6 +914,20 @@ mod picture_effect_tests {
             assert_eq!(target.layer_default(), Some("on"));
             assert!(!target.in_block());
         }
+    }
+
+    #[test]
+    fn ray_reconstruction_is_an_off_by_default_switch_of_the_menu_and_the_file_with_no_variable() {
+        let s = option("ray_reconstruction");
+        assert_eq!(s.target, Target::RayReconstruction);
+        assert_eq!(s.page, Page::Picture);
+        // F10 and settings.ini only, taken while the title runs.
+        assert_eq!(s.env, None);
+        assert_eq!(s.when, When::Now);
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // Opt-in: left at default, DLSS upscales as it does without it.
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert!(!s.target.in_block());
     }
 
     #[test]

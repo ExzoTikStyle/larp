@@ -117,6 +117,31 @@ fn mip_one_barrier(list: &HostList, texture: This, from_undefined: bool) {
     );
 }
 
+/// The title gives up what its render target `texture` holds, in no layout from
+/// here on, or (`back`) takes it up again as one.
+pub(crate) fn discard_target(list: &HostList, texture: This, back: bool) {
+    let mut sync = [SYNC_RENDER_TARGET, SYNC_NONE];
+    let mut access = [ACCESS_RENDER_TARGET, ACCESS_NO_ACCESS];
+    let mut layout = [LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED];
+    if back {
+        sync.reverse();
+        access.reverse();
+        layout.reverse();
+    }
+    title_barrier(
+        list,
+        TextureRecord {
+            sync,
+            access,
+            layout,
+            resource: texture as usize,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        },
+    );
+}
+
 fn title_barrier(list: &HostList, entry: TextureRecord) {
     title_barriers(list, &[entry]);
 }
@@ -155,9 +180,11 @@ unsafe extern "system" fn message(
         }
     }
 }
-struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
+/// Listens for the debug layer's errors from its making until it is dropped;
+/// the static keeps the first one's number.
+pub(crate) struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
 impl Callback {
-    fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
+    pub(crate) fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
         let queue = host.device.cast::<ID3D12InfoQueue1>().ok()?;
         error.store(-1, Relaxed);
         let mut cookie = 0;
@@ -173,7 +200,7 @@ impl Callback {
         Some(Self(queue, cookie, error))
     }
 
-    fn assert_clean(&self) {
+    pub(crate) fn assert_clean(&self) {
         assert_eq!(self.2.load(Relaxed), -1, "D3D12 validation message ID");
     }
 }

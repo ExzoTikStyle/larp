@@ -120,7 +120,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction"]),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
@@ -2070,6 +2070,28 @@ pub(super) mod tests {
                 LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
                 "{key} has no row"
             );
+        }
+    }
+
+    #[test]
+    fn the_upscaler_group_has_the_ray_reconstruction_row_after_the_sharpening() {
+        let tab = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.upscaling").expect("upscaling tab");
+        let rows = tab.1.iter().find(|(title, _)| *title == "look.section.upscaler").map(|(_, keys)| *keys).expect("upscaler group");
+        assert!(rows.ends_with(&["upscaler_sharpening", "ray_reconstruction"]), "{rows:?}");
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "ray_reconstruction"), "ray_reconstruction is no option");
+        // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
+        for key in [
+            "setting.ray_reconstruction.label",
+            "setting.ray_reconstruction.about",
+            "status.rr_off",
+            "status.rr_no_rtx",
+            "status.rr_no_dlss",
+            "status.rr_no_runtime",
+            "status.rr_stopped",
+            "status.rr_on",
+            "status.rr_waiting",
+        ] {
+            assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
         }
     }
 

@@ -374,6 +374,9 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
+    /// The G-buffer pass the title bound last, until a draw into it
+    /// ([`State::gbuffer_drawn`]): a bind nothing is drawn to feeds no guides.
+    pending_gbuffer: Option<crate::rr::gbuffer::GbufferCandidate>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -3866,6 +3869,7 @@ impl State {
         use crate::host::Reuse;
         let State {
             hud_radar_group,
+            pending_gbuffer,
             pipeline,
             heaps,
             graphics,
@@ -3928,6 +3932,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *hud_radar_group = 0;
+        *pending_gbuffer = None;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -4294,12 +4299,42 @@ impl State {
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
-        self.targets_viewed(list);
+        self.targets_viewed(list, true);
+    }
+
+    /// The title bound targets in `list`: `bind`, where they may be its
+    /// G-buffer pass. Any bind of the title's takes the place of the pass
+    /// bound before it.
+    fn gbuffer_bound(&mut self, list: &HostList, bind: Option<&crate::rr::gbuffer::Bind>) {
+        self.pending_gbuffer = bind.and_then(|bind| crate::rr::gbuffer::note_bind(list, bind));
+    }
+
+    /// A draw was recorded into `list` that draws something or not, as far as
+    /// the recording tells (`draws`): the first that does into a bound
+    /// G-buffer pass makes the pass the list's latest for ray reconstruction.
+    /// Every other draw pays for one check.
+    #[inline]
+    fn gbuffer_drawn(&mut self, list: &HostList, draws: bool) {
+        if self.pending_gbuffer.is_some() {
+            self.record_gbuffer(list, draws);
+        }
+    }
+
+    #[cold]
+    fn record_gbuffer(&mut self, list: &HostList, draws: bool) {
+        if !draws {
+            return;
+        }
+        if let Some(pass) = self.pending_gbuffer.take() {
+            list.rr.note_gbuffer(pass, crate::frame::current(), list.id());
+        }
     }
 
     /// The targets the title set last, set on `list`: host views of the
-    /// views its handles named then.
-    fn targets_viewed(&mut self, list: &HostList) {
+    /// views its handles named then. `title_bind`: the title sets them now;
+    /// not where they are set again behind work of the layer's, which is no
+    /// bind of the title's and leaves the G-buffer pass it bound as it is.
+    fn targets_viewed(&mut self, list: &HostList, title_bind: bool) {
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -4309,8 +4344,16 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // One atomic load while ray reconstruction is off; else only a bind
+        // of the G-buffer pass's shape gathers its targets, on the stack.
+        let mut gbuffer = (title_bind && crate::rr::gbuffer::wants(self.target_views.len(), self.depth_view.is_some()))
+            .then(crate::rr::gbuffer::Bind::default);
         for record in &self.target_views {
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let host_texture = crate::resource::host_resource(record.resource);
+            if let Some(bind) = gbuffer.as_mut() {
+                bind.push(gbuffer_target(record.resource, host_texture, record.desc().as_ref()));
+            }
+            let Some(texture) = host_texture else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -4340,6 +4383,9 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        if title_bind {
+            self.gbuffer_bound(list, gbuffer.as_ref());
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -4491,7 +4537,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
-            self.targets_viewed(list);
+            self.targets_viewed(list, false);
         } else {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
@@ -6822,6 +6868,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             list.draw_counts.drew();
+            self.gbuffer_drawn(list, x != 0);
             true
         } else {
             false
@@ -8264,6 +8311,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             list.draw_counts.drew();
+            self.gbuffer_drawn(list, count != 0 && instances != 0);
         }
         self.queried(list, ran);
         if !ran {
@@ -8550,6 +8598,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             list.draw_counts.drew();
+            self.gbuffer_drawn(list, indices != 0 && instances != 0);
         }
         self.queried(list, ran);
         if !ran {
@@ -8819,6 +8868,19 @@ impl State {
             list.draw_counts.dispatched();
         } else {
             list.draw_counts.drew();
+            // How many records the card takes from a counter is not known
+            // here, and may be none: the bind waits for a draw that is
+            // certain.
+            if counter.is_some() && self.pending_gbuffer.is_some() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::debug!(
+                        "ray reconstruction: an indirect draw into the G-buffer whose count is the card's does not \
+                         make it the latest (said once)"
+                    );
+                });
+            }
+            self.gbuffer_drawn(list, counter.is_none() && max != 0);
         }
         Prepare::Ready
     }
@@ -9126,6 +9188,44 @@ impl Built {
 /// at every read.
 fn lasts_of(steady: Option<Steady>) -> Lasts {
     steady.map_or(Lasts::Counts, Steady::lasts)
+}
+
+/// One target of a bind that may be the title's G-buffer pass: its title
+/// texture, the host texture that stands for it now, and the format it is
+/// drawn through.
+fn gbuffer_target(
+    title: This,
+    host: Option<&ID3D12Resource>,
+    view: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+) -> crate::rr::gbuffer::Target {
+    // SAFETY: a live host texture.
+    let size = host.map(|t| unsafe { t.GetDesc() }).map_or([0; 2], |d| [u32::try_from(d.Width).unwrap_or(0), d.Height]);
+    crate::rr::gbuffer::Target {
+        title: title as usize,
+        host: host.map_or(0, |t| t.as_raw() as usize),
+        format: first_level_format(view),
+        size,
+    }
+}
+
+/// The format of a view of a 2D texture's first subresource, alone; 0, which
+/// is no format of the pass, for a view of any other or of more than it, of a
+/// texture of another dimension, and where there is no description.
+fn first_level_format(view: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> u32 {
+    view.filter(|d| match d.ViewDimension {
+        D3D12_RTV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the member the dimension names.
+            let v = unsafe { d.Anonymous.Texture2D };
+            (v.MipSlice, v.PlaneSlice) == (0, 0)
+        }
+        D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: the member the dimension names.
+            let v = unsafe { d.Anonymous.Texture2DArray };
+            (v.MipSlice, v.FirstArraySlice, v.ArraySize, v.PlaneSlice) == (0, 0, 1, 0)
+        }
+        _ => false,
+    })
+    .map_or(0, |d| d.Format.0 as u32)
 }
 
 /// What a depth view does with its texture: `DEPTH_READ` if the view
@@ -9797,6 +9897,116 @@ fn advance_hud_radar_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GBUFFER: [u32; 2] = [1600, 904];
+
+    /// A list of the title's graphics queue, and its state behind the title's
+    /// bind of a G-buffer pass.
+    fn gbuffer_pass_bound() -> (HostList, State) {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        list.rr.records_for(0);
+        let mut state = State::default();
+        state.pending_gbuffer = Some(crate::rr::gbuffer::candidate_for_test(GBUFFER));
+        (list, state)
+    }
+
+    /// Whether `list` drew a G-buffer pass.
+    fn gbuffer_at(list: &HostList) -> bool {
+        list.rr.own_gbuffer(GBUFFER).is_some()
+    }
+
+    #[test]
+    fn a_gbuffer_pass_is_kept_at_its_first_draw_not_at_its_bind() {
+        let (list, mut state) = gbuffer_pass_bound();
+        assert!(!gbuffer_at(&list), "bound, nothing drawn");
+        state.gbuffer_drawn(&list, true);
+        let pass = list.rr.own_gbuffer(GBUFFER).expect("drawn to");
+        assert_eq!(pass.recording_id, list.id());
+        assert!(state.pending_gbuffer.is_none(), "the draws after the first have nothing to keep");
+        list.rr.take_gbuffer();
+        state.gbuffer_drawn(&list, true);
+        assert!(!gbuffer_at(&list), "a later draw kept it again");
+    }
+
+    #[test]
+    fn a_draw_that_may_draw_nothing_keeps_no_gbuffer_pass() {
+        let (list, mut state) = gbuffer_pass_bound();
+        state.gbuffer_drawn(&list, false);
+        assert!(!gbuffer_at(&list));
+        assert!(state.pending_gbuffer.is_some(), "the bind waits for one that does");
+        state.gbuffer_drawn(&list, true);
+        assert!(gbuffer_at(&list));
+    }
+
+    #[test]
+    fn another_bind_of_the_titles_or_a_reset_drops_a_pass_nothing_was_drawn_to() {
+        let (list, mut state) = gbuffer_pass_bound();
+        state.gbuffer_bound(&list, None);
+        state.gbuffer_drawn(&list, true);
+        assert!(!gbuffer_at(&list), "the draw went into another bind's targets");
+        let (list, mut state) = gbuffer_pass_bound();
+        state.clear();
+        state.gbuffer_drawn(&list, true);
+        assert!(!gbuffer_at(&list), "the draw is in another recording");
+    }
+
+    #[test]
+    fn targets_set_again_behind_the_layers_work_leave_the_titles_bind_as_it_is() {
+        let (list, mut state) = gbuffer_pass_bound();
+        state.targets_set = true;
+        state.after_foreign(&list);
+        assert!(!gbuffer_at(&list), "set again is not drawn to");
+        assert!(state.pending_gbuffer.is_some(), "the title's bind still waits for its draw");
+        state.gbuffer_drawn(&list, true);
+        assert!(gbuffer_at(&list));
+    }
+
+    #[test]
+    fn first_level_format_is_a_2d_views_of_the_first_subresource_alone() {
+        let view = |dimension, member| D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT(29),
+            ViewDimension: dimension,
+            Anonymous: member,
+        };
+        let flat = |mip, plane| {
+            let member = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: plane };
+            view(D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2D: member })
+        };
+        let array = |mip, first, count, plane| {
+            let member =
+                D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: first, ArraySize: count, PlaneSlice: plane };
+            view(D3D12_RTV_DIMENSION_TEXTURE2DARRAY, D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2DArray: member })
+        };
+        for (what, view, format) in [
+            ("the first level", flat(0, 0), 29),
+            ("the second level", flat(1, 0), 0),
+            ("the second plane", flat(0, 1), 0),
+            ("the first slice, alone", array(0, 0, 1, 0), 29),
+            ("its second level", array(1, 0, 1, 0), 0),
+            ("the second slice", array(0, 1, 1, 0), 0),
+            ("two slices", array(0, 0, 2, 0), 0),
+            ("every slice from the first on", array(0, 0, u32::MAX, 0), 0),
+            ("no slice", array(0, 0, 0, 0), 0),
+            ("the slice's second plane", array(0, 0, 1, 1), 0),
+            (
+                "a volume's first level",
+                view(
+                    D3D12_RTV_DIMENSION_TEXTURE3D,
+                    D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_RTV { MipSlice: 0, FirstWSlice: 0, WSize: 1 },
+                    },
+                ),
+                0,
+            ),
+            ("a multisampled texture", view(D3D12_RTV_DIMENSION_TEXTURE2DMS, Default::default()), 0),
+            ("no dimension", view(D3D12_RTV_DIMENSION_UNKNOWN, Default::default()), 0),
+        ] {
+            assert_eq!(first_level_format(Some(&view)), format, "{what}");
+        }
+        assert_eq!(first_level_format(None), 0);
+        let none = gbuffer_target(std::ptr::without_provenance(0x100), None, Some(&flat(0, 0)));
+        assert_eq!((none.title, none.host, none.size), (0x100, 0, [0; 2]));
+    }
 
     #[test]
     fn hud_radar_group_excludes_trailing_stat_bar_heart_icon() {

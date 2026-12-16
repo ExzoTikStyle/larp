@@ -51,6 +51,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("queue", "command queue submission wrapper"),
     ("regions", "memory region alias tracking"),
     ("residency", "MakeResident / Evict paging manager"),
+    ("rr", "ray reconstruction's G-buffer bind capture and guide conversion at the upscaler dispatch, not shader/PSO naming"),
     ("safecopy", "diagnostics-only safe buffer copy helpers"),
     ("shadow", "title address shadow table bookkeeping"),
     ("shows", "diagnostics-only descriptor inspection formatting"),

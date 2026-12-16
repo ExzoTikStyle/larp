@@ -1587,6 +1587,8 @@ struct Hosted {
     /// copy made after one is filled from its memory. It stays the host's
     /// otherwise.
     locked: std::sync::atomic::AtomicBool,
+    /// It left the tables others find it in ([`unlist`]), for good.
+    unlisted: std::sync::atomic::AtomicBool,
     /// The formats the title's own castable list names (device 0x3f8,
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
@@ -1706,6 +1708,64 @@ pub(crate) static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// the memory line. A texture leaves the table before it is freed.
 static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Puts the title texture `this`, just handed out, into the tables others
+/// find it in ([`TEXTURES`], [`TARGETS_AT`]). Not before it is handed out:
+/// until then a box owns it, beside which no one may refer to it.
+fn list_texture(this: This) {
+    textures().insert(this as usize);
+    let r = resource(this);
+    if !fills(&r.desc) {
+        TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(r.data() as u64, this as usize);
+        object_changed(r.data() as u64);
+    }
+}
+
+/// Takes the title texture `this` out of every table others find it in
+/// ([`TEXTURES`], [`TARGETS_AT`], [`ADDRESSED`], the texture events'); does
+/// nothing for one that is in none or left them already. Called at its last
+/// release before a box owns it again ([`resource_release`]): whoever looks
+/// at a texture in one of the tables does so under the table's lock, so once
+/// this returns no one refers to the texture but its release. `this` is not
+/// yet freed.
+fn unlist(this: This) {
+    let r = resource(this);
+    // (Relaxed: only the release that ends the texture and its drop behind
+    // it, on one thread, ask.)
+    if r.host.unlisted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(test)]
+    held_texture_tests::note_unlist(this as usize);
+    if r.desc.dimension == BUFFER {
+        return;
+    }
+    let object = this as usize;
+    textures().remove(&object);
+    crate::texevents::object_released(this);
+    if !fills(&r.desc) {
+        let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let at = r.data() as u64;
+        if targets.get(&at) == Some(&object) {
+            targets.remove(&at);
+            object_changed(at);
+        }
+    }
+    // One the title created at an address ([`ADDRESSED`]; those
+    // `texture_at` makes are marked placed).
+    if let Backing::Address(at) = r.backing
+        && !r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(objects) = addressed.get_mut(&(at as u64)) {
+            objects.retain(|&o| o != object);
+            if objects.is_empty() {
+                addressed.remove(&(at as u64));
+                object_changed(at as u64);
+            }
+        }
+    }
+}
 
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
@@ -2483,6 +2543,117 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// A title texture held for a pass of the layer's own outside the title's
+/// commands (ray reconstruction's inputs): its host copy, what the pass
+/// needs to know of it, and a reference to the title's object, so that
+/// neither is freed while this lives ([`held_texture`]). Its drop may be the
+/// object's last release, which takes the locks of the tables of textures
+/// ([`unlist`]): it is never dropped under one of them.
+pub(crate) struct HeldTexture {
+    /// The host copy's texture.
+    pub(crate) resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// The host copy: the layout it has at a point of a list
+    /// (`crate::host::HostList::layout_of_now`), for a list to hold.
+    pub(crate) host: std::sync::Arc<HostTexture>,
+    /// The size of its first level, in texels, and its levels.
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) mip_levels: u16,
+    /// The host copy's own format, which the title's may not be
+    /// ([`host_desc`]): what views it takes, [`HeldTexture::allows_srv_format`]
+    /// says.
+    pub(crate) format: u32,
+    /// It was made without shader access: no shader view of it is legal.
+    pub(crate) deny_shader_resource: bool,
+    /// It lies in the alias pool's heap ([`HostTexture::pooled`]): other
+    /// textures share its memory, so what it holds lasts only between the
+    /// title's barriers that hand that memory from one to another.
+    pub(crate) alias: bool,
+    _title: TitleRef,
+}
+
+impl HeldTexture {
+    /// Whether the host takes a shader resource view of it in `format`
+    /// ([`srv_format_allowed`]), by how the host copy was made.
+    pub(crate) fn allows_srv_format(&self, format: u32) -> bool {
+        srv_format_allowed(self.format, self.host.casts(), self.deny_shader_resource, format)
+    }
+}
+
+/// Whether a texture made in host format `own`, castable to `casts`
+/// ([`HostTexture::casts`]: empty where the host refused the list or does
+/// not cast) and with (`deny`) or without the flag that denies shader
+/// access, takes a shader resource view in `view`: in its own format, in one
+/// of its castable ones, or, if it is typeless, in one of its family. A
+/// typed texture takes no other format of its family: whether the device
+/// casts those is not asked where textures are made. A typeless format and a
+/// depth one (a typed depth texture's own) are no shader view's.
+fn srv_format_allowed(own: u32, casts: &[u32], deny: bool, view: u32) -> bool {
+    if deny || view == 0 || crate::barriers::typeless(view) || DEPTH_FORMATS.iter().any(|&(typed, _)| typed == view) {
+        return false;
+    }
+    view == own || casts.contains(&view) || (crate::barriers::typeless(own) && family(view) == own)
+}
+
+/// A reference to a title resource that [`hold_listed`] took, given back
+/// at drop through the resource's own release, which frees the resource
+/// if the title let go of it meanwhile.
+struct TitleRef(This);
+
+impl Drop for TitleRef {
+    fn drop(&mut self) {
+        // The reference `add_ref_alive` took is this one's, released once.
+        resource_release(self.0);
+    }
+}
+
+/// The title texture whose object is at `address` (the object's address,
+/// as the title names the resource), held ([`HeldTexture`]). `None` for 0,
+/// for an address that is no live title texture (never one, or released),
+/// for one whose host copy is not made (none is made here: asking is no
+/// use) and for one whose width the host gives past `u32`. No reference is
+/// kept by a miss.
+///
+/// Sound against the title's release on another thread: the address is
+/// looked up and the reference taken under the table's lock, through the
+/// object's count alone ([`object::add_ref_alive`]), and the last release
+/// takes that lock to unlist the texture before a box owns it
+/// ([`resource_release`]). So either the release is first, and the address
+/// is not listed or its count is 0 (the release then waits for the lock, the
+/// texture whole); or the reference is first, and that release is not the
+/// last.
+pub(crate) fn held_texture(address: usize) -> Option<HeldTexture> {
+    let title = hold_listed(&textures(), address)?;
+    // The table's lock is let go: the reference keeps the object, and the
+    // object its host copy.
+    let (host, _) = hosted(title.0, false)?;
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { host.texture.GetDesc() };
+    let deny = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    Some(HeldTexture {
+        resource: host.texture.clone(),
+        width: u32::try_from(desc.Width).ok()?,
+        height: desc.Height,
+        mip_levels: desc.MipLevels,
+        format: desc.Format.0 as u32,
+        deny_shader_resource: desc.Flags.0 & deny.0 != 0,
+        alias: host.pooled(),
+        host,
+        _title: title,
+    })
+}
+
+/// A reference to the title texture at `address` if `all`, the table of
+/// title textures under its lock ([`textures`]), lists it and the title
+/// still holds it ([`object::add_ref_alive`]).
+fn hold_listed(all: &std::collections::BTreeSet<usize>, address: usize) -> Option<TitleRef> {
+    if !all.contains(&address) {
+        return None;
+    }
+    let this = address as This;
+    object::add_ref_alive(this).then(|| TitleRef(this))
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
@@ -2911,25 +3082,20 @@ fn hand_out_resource(
     out: *mut This,
 ) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
-    // The host copy waits for the texture's first use ([`Hosted`]).
-    if desc.dimension != BUFFER {
-        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        textures().insert(at);
-        if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
-            object_changed(resource.data() as u64);
-        }
-    }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
     // binds there are the piece's buffer's.
     if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64, desc.width) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    let made = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    // The host copy waits for the texture's first use ([`Hosted`]).
+    if made == S_OK && desc.dimension != BUFFER {
+        // SAFETY: on success the out pointer holds the resource, which the
+        // title has no word of before this call returns.
+        list_texture(unsafe { out.read() });
+    }
+    made
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -2959,6 +3125,7 @@ fn new_resource(
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
+            unlisted: std::sync::atomic::AtomicBool::new(false),
             casts: casts.into(),
         },
     })
@@ -2966,35 +3133,13 @@ fn new_resource(
 
 impl Drop for Resource {
     fn drop(&mut self) {
-        // Out of the table of textures first: whoever looks at the ones in
-        // it does so under its lock.
-        if self.desc.dimension != BUFFER {
-            textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
-            crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
-            if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
-                    object_changed(at);
-                }
-            }
-            // One the title created at an address ([`ADDRESSED`]; those
-            // `texture_at` makes are marked placed).
-            if let Backing::Address(at) = self.backing
-                && self.desc.dimension != BUFFER
-                && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(objects) = addressed.get_mut(&(at as u64)) {
-                    let this = std::ptr::from_ref::<Resource>(self) as usize;
-                    objects.retain(|&o| o != this);
-                    if objects.is_empty() {
-                        addressed.remove(&(at as u64));
-                        object_changed(at as u64);
-                    }
-                }
-            }
+        #[cfg(test)]
+        held_texture_tests::note_drop(std::ptr::from_ref::<Resource>(self) as usize);
+        // Its last release took it out of the tables ([`resource_release`]),
+        // as it must before it is owned here. One dropped another way was
+        // never handed out or is a test's; it leaves them now.
+        if !*self.host.unlisted.get_mut() {
+            unlist(std::ptr::from_ref::<Resource>(self).cast());
         }
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
@@ -3858,7 +4003,9 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    // Out of the tables before a box owns it: [`held_texture`] and the
+    // tables' other readers refer to it under their locks until then.
+    object::release_boxed_after::<Resource>(this, unlist)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
@@ -5347,5 +5494,342 @@ mod clearable_desc_tests {
             false
         });
         assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
+    }
+}
+
+#[cfg(test)]
+mod held_texture_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Barrier, Mutex, MutexGuard};
+
+    /// Resources a box owned for their drop while the table of textures
+    /// still listed them (must be none but for the test's own).
+    static LISTED_AT_DROP: AtomicU64 = AtomicU64::new(0);
+
+    /// `Drop for Resource` starts for the resource at `address`.
+    pub(super) fn note_drop(address: usize) {
+        if textures().contains(&address) {
+            LISTED_AT_DROP.fetch_add(1, Relaxed);
+        }
+    }
+
+    thread_local! {
+        /// The resources this thread took out of the tables, in order.
+        static UNLISTED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// `unlist` goes through the tables for the resource at `address`.
+    pub(super) fn note_unlist(address: usize) {
+        UNLISTED.with_borrow_mut(|u| u.push(address));
+    }
+
+    /// The tests that read [`LISTED_AT_DROP`] or list textures take turns:
+    /// a texture freed in one leaves its address to another's.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A title heap for the textures' memory. Each texture holds a reference
+    /// to it and gives it back when it is dropped, so its count says how many
+    /// are not.
+    fn heap() -> This {
+        let properties = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        let desc = HeapDesc { size: 1 << 20, properties, alignment: 0, flags: 0 };
+        let mut heap = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &desc, &HEAP_IIDS[0], &mut heap), S_OK);
+        heap
+    }
+
+    /// The references to `heap` beside the test's own: its textures not yet
+    /// dropped.
+    fn alive(heap: This) -> u32 {
+        object::add_ref(heap);
+        heap_release(heap) - 1
+    }
+
+    /// A texture the title creates, `width` texels wide, in `heap`: through
+    /// the title's own creation call, listed, with the title's one reference
+    /// and no host copy.
+    fn title_texture(heap: This, width: u64) -> This {
+        let desc = ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 1, // render target: in the table of those too
+        };
+        let mut this = std::ptr::null();
+        let made = create_placed(std::ptr::null(), heap, 0, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this);
+        assert_eq!(made, S_OK);
+        this
+    }
+
+    fn target_at(this: This) -> Option<usize> {
+        let at = resource(this).data() as u64;
+        TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&at).copied()
+    }
+
+    /// A listed live texture is held, and given back at drop; one the title
+    /// released is missed, and so is an address the table never listed. No
+    /// miss takes a reference.
+    #[test]
+    fn a_texture_is_held_only_while_the_title_has_it() {
+        let _alone = alone();
+        let heap = heap();
+        let this = title_texture(heap, 64);
+        let at = this as usize;
+        assert_eq!(target_at(this), Some(at), "listed where the host's targets are found");
+
+        let held = hold_listed(&textures(), at);
+        assert!(held.is_some(), "a listed live texture is held");
+        assert_eq!(object::add_ref(this), 3, "the title's and the held one");
+        assert_eq!(resource_release(this), 2);
+        drop(held);
+        assert_eq!(object::add_ref(this), 2, "the held reference was given back");
+        assert_eq!(resource_release(this), 1);
+
+        assert!(hold_listed(&textures(), 0).is_none());
+        assert!(hold_listed(&textures(), at + 8).is_none(), "never listed");
+        assert!(held_texture(at).is_none(), "it has no host copy, and none is made");
+        assert!(resource(this).host.made.lock().unwrap().is_none());
+        assert_eq!(object::add_ref(this), 2, "no miss kept a reference");
+        assert_eq!(resource_release(this), 1);
+
+        // The title lets go while the pass holds it: the texture lives on,
+        // listed, until the pass does too.
+        let held = hold_listed(&textures(), at).expect("a live texture");
+        assert_eq!(resource_release(this), 1);
+        assert_eq!((resource(this).desc.width, alive(heap)), (64, 1));
+        drop(held);
+        assert_eq!(alive(heap), 0, "the held reference was the last");
+        assert!(!textures().contains(&at));
+        assert!(held_texture(at).is_none(), "released");
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    /// The order the aliasing rules ask for: a texture is out of the tables
+    /// when a box owns it for its drop. The one dropped while listed shows
+    /// that the count would tell, and that its drop unlists it.
+    #[test]
+    fn a_released_texture_leaves_the_tables_before_a_box_owns_it() {
+        let _alone = alone();
+        let heap = heap();
+        let before = LISTED_AT_DROP.load(Relaxed);
+        let this = title_texture(heap, 64);
+        assert!(textures().contains(&(this as usize)));
+        assert_eq!(resource_release(this), 0);
+        assert_eq!((LISTED_AT_DROP.load(Relaxed) - before, alive(heap)), (0, 0));
+
+        let this = title_texture(heap, 64);
+        // SAFETY: made by the creation call in a box, with no other reference
+        // and no other thread that knows of it.
+        drop(unsafe { Box::from_raw(this.cast_mut().cast::<Resource>()) });
+        assert_eq!((LISTED_AT_DROP.load(Relaxed) - before, alive(heap)), (1, 0), "positive control");
+        assert!(!textures().contains(&(this as usize)));
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    /// The tables' locks are taken once for a texture's end: by its last
+    /// release, or by the drop of one that had none.
+    #[test]
+    fn a_texture_is_taken_out_of_the_tables_once() {
+        let _alone = alone();
+        let heap = heap();
+        let this = title_texture(heap, 64);
+        let at = this as usize;
+        drop(UNLISTED.take());
+        object::add_ref(this);
+        assert_eq!(resource_release(this), 1);
+        assert_eq!(UNLISTED.take(), [0; 0], "the title still has it");
+        assert_eq!(resource_release(this), 0);
+        assert_eq!(UNLISTED.take(), [at], "by the release, and not by the drop behind it");
+        assert!(!textures().contains(&at));
+
+        let this = title_texture(heap, 64);
+        let at = this as usize;
+        // SAFETY: made by the creation call in a box, with no other reference
+        // and no other thread that knows of it.
+        drop(unsafe { Box::from_raw(this.cast_mut().cast::<Resource>()) });
+        assert_eq!(UNLISTED.take(), [at], "by the drop");
+        assert!(!textures().contains(&at));
+        assert_eq!(alive(heap), 0);
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    /// A creation that only asks, or asks for an interface that is not
+    /// there, lists nothing: the box is dropped at once.
+    #[test]
+    fn a_texture_not_handed_out_is_never_listed() {
+        let _alone = alone();
+        let heap = heap();
+        let (listed, before) = (textures().clone(), LISTED_AT_DROP.load(Relaxed));
+        let this = title_texture(heap, 64);
+        let desc = resource(this).desc;
+        let mut out = std::ptr::null();
+        let create = |iid: *const Iid, out: *mut This| {
+            create_placed(std::ptr::null(), heap, 0, &desc, 0, std::ptr::null(), iid, out)
+        };
+        assert_eq!(create(&RESOURCE_IIDS[0], std::ptr::null_mut()), object::S_FALSE);
+        assert_eq!(create(&[0xEE; 16], &mut out), object::E_NOINTERFACE);
+        assert!(out.is_null());
+        assert_eq!(resource_release(this), 0);
+        assert_eq!((LISTED_AT_DROP.load(Relaxed), alive(heap)), (before, 0));
+        assert_eq!(*textures(), listed);
+        assert_eq!(heap_release(heap), 0);
+    }
+
+    /// Threads that look a texture up by its address and hold it, against the
+    /// title's last release of it, each round with a texture of its own that
+    /// is freed for good: whoever gets it reads that round's texture, none
+    /// gets it once it is gone, and each is dropped once, off the tables. (It
+    /// cannot see an aliasing rule broken: that is the order
+    /// [`a_released_texture_leaves_the_tables_before_a_box_owns_it`] checks.)
+    #[test]
+    fn holding_a_texture_races_its_last_release() {
+        const ROUNDS: usize = 4_000;
+        const HOLDERS: usize = 3;
+        const TRIES: usize = 256;
+        let _alone = alone();
+        let heap = heap();
+        let before = LISTED_AT_DROP.load(Relaxed);
+        let (address, width) = (AtomicUsize::new(0), AtomicU64::new(0));
+        let (start, end) = (Barrier::new(HOLDERS + 1), Barrier::new(HOLDERS + 1));
+        // The holders that looked the round's texture up, and all holds taken.
+        let (holders, holds) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let wrong = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..HOLDERS {
+                s.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        start.wait();
+                        // (The barriers order these and the round's end.)
+                        let (at, expected) = (address.load(Relaxed), width.load(Relaxed));
+                        for i in 0..TRIES {
+                            let held = hold_listed(&textures(), at);
+                            if i == 0 {
+                                holders.fetch_add(1, Relaxed);
+                            }
+                            let Some(title) = held else { break };
+                            if resource(title.0).desc.width != expected {
+                                wrong.fetch_add(1, Relaxed);
+                            }
+                            holds.fetch_add(1, Relaxed);
+                            // The last release may be this one.
+                            drop(title);
+                        }
+                        end.wait();
+                    }
+                });
+            }
+            for round in 0..ROUNDS {
+                let expected = 16 + (round % 1_000) as u64;
+                let this = title_texture(heap, expected);
+                address.store(this as usize, Relaxed);
+                width.store(expected, Relaxed);
+                holders.store(0, Relaxed);
+                start.wait();
+                // Released ahead of the holders in one round, and once one,
+                // two or all of them are at it in the next ones (none of
+                // which misses it while the title has it: the count of holds
+                // below).
+                while holders.load(Relaxed) < round % (HOLDERS + 1) {
+                    std::hint::spin_loop();
+                }
+                resource_release(this);
+                end.wait();
+                // Counted, not asserted: a panic here would leave the
+                // others at the barrier.
+                let gone = hold_listed(&textures(), this as usize).is_none() && alive(heap) == 0;
+                wrong.fetch_add(u64::from(!gone), Relaxed);
+            }
+        });
+        assert_eq!(wrong.load(Relaxed), 0, "another round's texture read, or one not gone at its round's end");
+        assert!(holds.load(Relaxed) >= ROUNDS / (HOLDERS + 1) * 6, "the rounds' 0, 1, 2 and 3 holders held it");
+        assert_eq!(LISTED_AT_DROP.load(Relaxed), before, "a box owned a texture still listed");
+        assert_eq!(heap_release(heap), 0, "every texture was dropped, once");
+    }
+
+    /// By DXGI's numbers: 27 R8G8B8A8_TYPELESS, 28 its UNORM, 29 its sRGB,
+    /// 30 its UINT, 10 R16G16B16A16_FLOAT, 42 R32_UINT, 67 R9G9B9E5, 90
+    /// B8G8R8A8_TYPELESS, 87 its UNORM, 39 R32_TYPELESS, 40 D32_FLOAT, 41
+    /// R32_FLOAT, 44 R24G8_TYPELESS, 45 D24_UNORM_S8_UINT, 46 its depth read
+    /// by shaders.
+    #[test]
+    fn a_shader_view_is_allowed_by_how_the_texture_was_made() {
+        let allowed = |own, casts: &[u32], view| srv_format_allowed(own, casts, false, view);
+        assert!(allowed(28, &[], 28) && allowed(10, &[], 10), "its own format");
+        assert!(allowed(27, &[], 28) && allowed(27, &[], 29) && allowed(90, &[], 87), "a typeless one's family");
+        assert!(allowed(39, &[], 41) && allowed(44, &[], 46), "a typeless depth's readable formats");
+        assert!(!allowed(28, &[], 29) && !allowed(29, &[], 28), "a typed one's family is not proven castable");
+        assert!(allowed(28, &[29], 29) && allowed(42, &[67], 67), "made castable to it");
+        assert!(!allowed(28, &[29], 30) && !allowed(42, &[67], 41), "castable to another");
+        assert!(!allowed(27, &[], 10) && !allowed(39, &[], 67), "another family");
+        assert!(!allowed(27, &[], 27) && !allowed(28, &[27], 27), "no view is typeless");
+        assert!(!allowed(39, &[], 40) && !allowed(40, &[], 40) && !allowed(44, &[], 45), "no shader view is a depth one");
+        assert!(!allowed(28, &[], 0));
+        assert!(!srv_format_allowed(28, &[29], true, 28) && !srv_format_allowed(28, &[29], true, 29), "denied");
+    }
+
+    /// A title texture with a host copy, held: what is said of it is the host
+    /// copy's, and only a castable list the title gives makes a typed one
+    /// readable in another format of its family.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+    fn a_held_texture_describes_its_host_copy_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        let _alone = alone();
+        assert!(crate::host::host().is_some(), "D3D12 host with enhanced barriers");
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        let deny = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32;
+        // (Format, flags, castable list; views allowed, views not.)
+        let cases: [(u32, u32, &[u32], &[u32], &[u32]); 5] = [
+            (28, 1, &[], &[28], &[29, 30]),
+            (28, 1, &[29], &[28, 29], &[30]),
+            (27, 1, &[], &[28, 29, 30], &[27, 10]),
+            (10, 1 | 4, &[], &[10], &[11]),
+            (40, 2 | deny, &[], &[], &[40, 41]),
+        ];
+        for (format, flags, casts, yes, no) in cases {
+            let desc = ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 320,
+                height: 180,
+                depth_or_array_size: 1,
+                mip_levels: 3,
+                format,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags,
+            };
+            let mut this = std::ptr::null();
+            let made = committed(&heap, 0, &desc, 0, std::ptr::null(), casts, &RESOURCE_IIDS[0], &mut this);
+            assert_eq!(made, S_OK);
+            let at = this as usize;
+            assert!(held_texture(at).is_none(), "no host copy yet");
+            let copy = host_copy(this).expect("a host copy");
+            let held = held_texture(at).expect("held");
+            assert!(std::sync::Arc::ptr_eq(&held.host, &copy) && held.resource == copy.texture);
+            assert_eq!((held.width, held.height, held.mip_levels, held.format), (320, 180, 3, format));
+            assert_eq!((held.deny_shader_resource, held.alias), (flags & deny != 0, false));
+            for &view in yes {
+                assert!(held.allows_srv_format(view), "{format} {casts:?} in {view}");
+            }
+            for &view in no {
+                assert!(!held.allows_srv_format(view), "{format} {casts:?} in {view}");
+            }
+            assert_eq!(resource_release(this), 1, "the pass holds it past the title");
+            drop(held);
+            assert!(held_texture(at).is_none());
+        }
     }
 }

@@ -680,6 +680,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+        // How Ray Reconstruction stands as the run starts: asked for or
+        // not, and what it lacks (`larp_gpu::rr`).
+        println!("dlss           {}", larp_gpu::rr::status());
     }
     Ok(())
 }

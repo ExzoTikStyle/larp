@@ -400,6 +400,7 @@ fn env_with(
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
+        | Target::RayReconstruction
         | Target::AntiLag2 => switch_value(&text),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
@@ -478,6 +479,7 @@ fn env_values(s: &Setting) -> String {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
+        | Target::RayReconstruction
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
@@ -514,6 +516,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(larp_gpu::sharpen::DEFAULT)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v >= 0.5)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -582,6 +585,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -1299,6 +1303,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1354,6 +1359,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -2335,6 +2341,74 @@ mod tests {
     }
 
     #[test]
+    fn ray_reconstruction_setting_parses_the_shared_switch_words() {
+        let s = SETTINGS.iter().find(|s| s.key == "ray_reconstruction").expect("the ray reconstruction option");
+        // `settings.ini` and the menu: the switch's own words or their numbers.
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
+        assert_eq!(parse(s, "boost"), None);
+        // No variable sets it, so the text is handed to `env_with` directly
+        // (no process-wide variable): its arm is the shared switch words.
+        assert_eq!(s.env, None);
+        let read = |text: &str, rejected: &mut Vec<String>| {
+            let text = text.to_owned();
+            env_with(s, "ray_reconstruction", &|_| Some(text.clone()), rejected).map(|(_, v)| v)
+        };
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(read(off, &mut Vec::new()), Some(0.0), "{off:?}");
+        }
+        for on in ["1", "on", "True", " yes\t"] {
+            assert_eq!(read(on, &mut Vec::new()), Some(1.0), "{on:?}");
+        }
+        let mut rejected = Vec::new();
+        for junk in ["2", "maybe", "0.5"] {
+            assert_eq!(read(junk, &mut rejected), None, "{junk:?}");
+        }
+        // A rejected value is named with the hint, which lists every word taken.
+        assert_eq!(rejected.len(), 3);
+        let hint = env_values(s);
+        for word in ["on", "off", "1", "0", "true", "false", "yes", "no"] {
+            assert!(hint.contains(word), "hint {hint:?} is missing {word:?}");
+        }
+        assert!(rejected.iter().all(|r| r.contains(&hint)), "{rejected:?}");
+    }
+
+    #[test]
+    fn ray_reconstruction_applied_is_what_the_menus_status_tells() {
+        // The layer's ask and the menu's language are the process's.
+        let _held = test_globals();
+        let s = SETTINGS.iter().find(|s| s.key == "ray_reconstruction").expect("the ray reconstruction option");
+        struct LeftAtDefault;
+        impl Drop for LeftAtDefault {
+            fn drop(&mut self) {
+                super::ours(Target::RayReconstruction, None);
+            }
+        }
+        let _guard = LeftAtDefault;
+        let status_of = |text: &str| {
+            let pick = parse(s, text).expect("a value of the option");
+            super::ours(s.target, pick.map(|i| s.choices[i].value));
+            super::ours_status(s.target)
+        };
+        let off = larp_core::i18n::text("status.rr_off");
+        assert_eq!(status_of("default"), off);
+        // On tells what it lacks, waits for or does, by the host; never off.
+        let on = status_of("on");
+        assert!(!on.is_empty() && on != off, "{on:?}");
+        assert_eq!(status_of("off"), off);
+        // One of the layer's own options: the title's block has no value of it.
+        let mut block = [0u8; BLOCK_SIZE];
+        // SAFETY: a whole settings block of this test's own.
+        unsafe {
+            put(block.as_mut_ptr(), s.target, 1.0);
+            assert_eq!(get(block.as_ptr(), s.target), None);
+        }
+        assert!(block.iter().all(|b| *b == 0), "the title's block was written");
+    }
+
+    #[test]
     fn a_number_field_keeps_its_variables_range() {
         // `LARP_FRAME_RATE` is a field too, and no switch.
         const VAR: &str = "LARP_TEST_CAMERA_FRAME_RATE";
@@ -2496,6 +2570,8 @@ mod tests {
     /// The only test of this module that switches `larp_core::i18n`.
     #[test]
     fn display_text_localizes_title_defaults() {
+        // Held against the tests that compare text of the menu's language.
+        let _held = test_globals();
         struct RestoreEnglish;
         impl Drop for RestoreEnglish {
             fn drop(&mut self) {
