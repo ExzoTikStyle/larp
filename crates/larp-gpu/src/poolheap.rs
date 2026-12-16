@@ -43,12 +43,14 @@
 //!
 //! A placed resource holds its heap (private data), so the heap of a layout
 //! the title has replaced goes with the last resource in it. The title
-//! releases its members before it places the pool again, but a view slot
+//! normally releases its members before it places the pool again, but a view slot
 //! keeps what it shows until something looks at the slot, and the title need
 //! not write it again: so a replaced layout is kept here ([`Replaced`]) while
 //! a submission has the slots that still show a resource in its heaps made
 //! again from their records (`crate::host` `let_replaced_pools_go`), and
-//! until nothing is placed in them.
+//! until nothing is placed in them. A recorded list can keep a host copy
+//! long after the title released every member. Give back residency then,
+//! after outstanding submissions finish, even if the heap itself lives on.
 //!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`). Where that hangs on what the members
@@ -70,8 +72,8 @@
 //! A submission takes it for its look at the replaced layouts with only its
 //! own lock held, and never while it looks at or makes slots.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -79,7 +81,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    ID3D12Pageable, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -115,18 +117,29 @@ struct Layout {
     places: HashMap<usize, Place>,
 }
 
+/// Share the layout's one COM reference with retirement so that [`left`]
+/// does not count the retirement itself as a placed resource.
+type Heaps = Arc<[ID3D12Heap]>;
+
 /// A layout the title replaced: it placed the pool again, or freed the
 /// reservation. Nothing is placed in its heaps any more.
 struct Replaced {
     placement: u64,
     /// Held here so that a resource placed in one is known by it
     /// ([`heap_of`]): no other heap has its address meanwhile.
-    heaps: Vec<ID3D12Heap>,
+    heaps: Heaps,
     /// The view slots that let go of a resource in them, the looks made
     /// for such slots, and when the next is due (`crate::host::now_ms`).
     slots: usize,
     looks: u64,
     due: u64,
+}
+
+/// An old title object can survive both address reuse and the last look
+/// for stale slots. Its release, not the slot scan, permits eviction.
+struct Waiting {
+    heaps: Heaps,
+    owners: HashSet<usize>,
 }
 
 /// A replaced layout's end here ([`State::ended`], [`State::looked`]).
@@ -146,8 +159,12 @@ const LOOK_AGAIN_MS: u64 = 1000;
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    /// Unlike `members`, retain every object at an address until its own
+    /// release, with the placement in which it was registered.
+    objects: HashMap<usize, (usize, u64)>,
     layouts: Vec<Layout>,
     replaced: Vec<Replaced>,
+    waiting: Vec<Waiting>,
     /// Reservations (with their placement) whose members each have memory
     /// of their own: no heap could be made, or the card has room. Not tried
     /// again.
@@ -158,17 +175,53 @@ unsafe impl Send for State {}
 
 impl State {
     /// The layouts of placements before `placement`, and of reservations
-    /// not in `live`, are replaced.
-    fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
+    /// not in `live`, are replaced. Return heaps ready for retirement.
+    fn replace(&mut self, placement: u64, live: &[(usize, usize)]) -> Vec<Heaps> {
+        let mut due = Vec::new();
         for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
-            self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, slots: 0, looks: 0, due: 0 });
+            let owners: HashSet<_> = self
+                .objects
+                .iter()
+                .filter_map(|(&object, &(address, since))| {
+                    (since <= l.placement && l.places.contains_key(&address)).then_some(object)
+                })
+                .collect();
+            let heaps: Heaps = l.heaps.into();
+            if owners.is_empty() {
+                due.push(heaps.clone());
+            } else {
+                self.waiting.push(Waiting { heaps: heaps.clone(), owners });
+            }
+            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0 });
         }
+        due
+    }
+
+    fn gone(&mut self, object: usize, address: usize) -> Vec<Heaps> {
+        if self.members.get(&address).is_some_and(|m| m.object == object) {
+            self.members.remove(&address);
+        }
+        if self.objects.remove(&object).is_none() {
+            return Vec::new();
+        }
+        self.waiting
+            .extract_if(.., |w| w.owners.remove(&object) && w.owners.is_empty())
+            .map(|w| w.heaps)
+            .collect()
     }
 
     /// Takes the replaced layouts with nothing placed in their heaps
     /// (`left`: how many resources are).
     fn ended(&mut self, left: impl Fn(&Replaced) -> usize) -> Vec<Ended> {
-        self.replaced.extract_if(.., |r| left(r) == 0).map(|layout| Ended { layout, left: 0 }).collect()
+        self.replaced
+            .extract_if(.., |r| left(r) == 0)
+            .map(|layout| {
+                // A member need not have made a host copy. Do not retain
+                // empty heaps on its behalf.
+                self.waiting.retain(|w| !Arc::ptr_eq(&w.heaps, &layout.heaps));
+                Ended { layout, left: 0 }
+            })
+            .collect()
     }
 
     /// The slots of replaced layouts were looked for at time `now`, and
@@ -225,7 +278,9 @@ const UNLIKE: usize = 4;
 const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
-const COUNTS: usize = 8;
+const EVICTED: usize = 8;
+const NOT_EVICTED: usize = 9;
+const COUNTS: usize = 10;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -239,16 +294,19 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.objects.insert(object, (address, crate::regions::pool_placements()));
+    s.members.insert(address, Member { object, end, desc, casts });
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    if s.members.get(&address).is_some_and(|m| m.object == object) {
-        s.members.remove(&address);
-    }
+    let due = s.gone(object, address);
+    drop(g);
+    retire(due);
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -319,14 +377,15 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     if OLDEST.load(Relaxed) >= placement && DUE.load(Relaxed) > now {
         return None;
     }
-    let (ended, heaps) = {
+    let (due, ended, heaps) = {
         let mut g = state();
         let s = g.as_mut()?;
-        s.replace(placement, &crate::regions::pool_ranges());
+        let due = s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
         s.publish();
-        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+        (due, ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
     };
+    retire(due);
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
 }
@@ -354,6 +413,56 @@ fn raw(heap: &ID3D12Heap) -> usize {
     windows::core::Interface::as_raw(heap) as usize
 }
 
+fn retire(due: Vec<Heaps>) {
+    for heaps in due {
+        crate::host::retire(Evicted(heaps));
+    }
+}
+
+/// Dropped after the last submission that could use these heaps. An idle
+/// retire can drop inline under a texture lock, and synchronous completion
+/// under the submission lock. Only the worker makes the driver call.
+struct Evicted(Heaps);
+
+impl Drop for Evicted {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        static WORKER: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Heaps>>>> = OnceLock::new();
+        let worker = WORKER.get_or_init(|| {
+            crate::work_queue::spawn_pool("larp-pool-evict", 1, None, 0, || {}, |heaps: Heaps| {
+                let Some(host) = crate::host::host_if_initialized() else { return };
+                if evict(&heaps, |heaps| {
+                    let pageables: Vec<_> = heaps.iter().cloned().map(|h| Some(ID3D12Pageable::from(h))).collect();
+                    // SAFETY: the host created these heaps, held through the call.
+                    // The layout is retired, its title objects are gone and
+                    // host::retire has waited out all outstanding submissions.
+                    unsafe { host.device.Evict(&pageables) }
+                }) {
+                    COUNT[EVICTED].fetch_add(1, Relaxed);
+                }
+            })
+        });
+        if !worker.as_ref().is_some_and(|q| q.push(self.0.clone())) {
+            COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn evict<T>(heaps: &[T], driver: impl FnOnce(&[T]) -> windows::core::Result<()>) -> bool {
+    if heaps.is_empty() {
+        return false;
+    }
+    if let Err(e) = driver(heaps) {
+        COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(error = %e, "alias pool: Evict failed, leaving the heaps to their last resource (said once)"));
+        return false;
+    }
+    true
+}
+
 /// How many resources are placed in the heaps of `layout`: each holds its
 /// heap once ([`hold`]), beside the reference the layout has. (A heap
 /// [`place`] gave for a resource not made yet counts as one too.)
@@ -374,7 +483,7 @@ impl Ended {
              showed there in {looks} look(s), {} resources are still placed in it: {}",
             bytes >> 20,
             self.left,
-            if self.left == 0 { "freed" } else { "not freed, they hold it; not looked at again" },
+            if self.left == 0 { "no resources left" } else { "still held, not looked at again" },
         );
     }
 }
@@ -421,6 +530,75 @@ mod replaced_tests {
 
     fn placements(s: &State) -> (Vec<u64>, Vec<u64>) {
         (s.layouts.iter().map(|l| l.placement).collect(), s.replaced.iter().map(|r| r.placement).collect())
+    }
+
+    fn with_owner() -> State {
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.layouts[0].places.insert(POOL.0, Place { heap: 0, offset: 0, desc: buffer_desc(1) });
+        s.objects.insert(10, (POOL.0, 1));
+        s
+    }
+
+    #[test]
+    fn only_freed_and_older_layouts_are_scheduled_once() {
+        let mut s = laid_out(&[(POOL, 1), (ELSEWHERE, 2), (POOL, 2), (POOL, 3)]);
+        let due = s.replace(2, &[POOL]);
+        assert_eq!(placements(&s), (vec![2, 3], vec![1, 2]));
+        assert_eq!(due.len(), 2);
+        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
+        assert!(Arc::ptr_eq(&due[1], &s.replaced[1].heaps));
+        assert!(s.replace(2, &[POOL]).is_empty());
+    }
+
+    #[test]
+    fn a_live_object_keeps_its_old_heap_resident_across_address_reuse() {
+        let mut s = with_owner();
+        s.layouts.extend(laid_out(&[(POOL, 2)]).layouts);
+        s.objects.insert(11, (POOL.0, 1));
+        s.objects.insert(12, (POOL.0, 2));
+        assert!(s.replace(2, &[POOL]).is_empty());
+        assert!(s.gone(10, POOL.0).is_empty());
+        let due = s.gone(11, POOL.0);
+        assert_eq!(due.len(), 1);
+        assert!(Arc::ptr_eq(&due[0], &s.replaced[0].heaps));
+        assert!(s.gone(12, POOL.0).is_empty());
+        assert_eq!(placements(&s), (vec![2], vec![1]));
+    }
+
+    #[test]
+    fn a_member_without_a_host_copy_does_not_pin_unused_heaps() {
+        let mut s = with_owner();
+        assert!(s.replace(2, &[POOL]).is_empty());
+        assert_eq!(s.waiting.len(), 1);
+        assert_eq!(s.ended(|_| 0).len(), 1);
+        assert!(s.waiting.is_empty());
+        assert!(s.gone(10, POOL.0).is_empty());
+    }
+
+    #[test]
+    fn eviction_still_follows_the_last_release_after_slot_checks_stop() {
+        let mut s = with_owner();
+        assert!(s.replace(2, &[POOL]).is_empty());
+        for _ in 0..LOOKS {
+            let now = s.replaced[0].due;
+            s.looked(now, |_| Some(0), |_| 1);
+        }
+        assert!(s.replaced.is_empty());
+        assert_eq!(s.gone(10, POOL.0).len(), 1);
+    }
+
+    #[test]
+    fn eviction_skips_empty_batches_and_tolerates_driver_failure() {
+        use windows::Win32::Foundation::E_NOTIMPL;
+        let mut calls = Vec::new();
+        let mut driver = |heaps: &[u32]| {
+            calls.push(heaps.to_vec());
+            if heaps == [1, 2] { Err(E_NOTIMPL.into()) } else { Ok(()) }
+        };
+        assert!(!evict(&[], &mut driver));
+        assert!(!evict(&[1, 2], &mut driver));
+        assert!(evict(&[3], &mut driver));
+        assert_eq!(calls, [vec![1, 2], vec![3]]);
     }
 
     /// The same range placed again replaces the layout it had; a thread
@@ -529,11 +707,26 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
+    let mut due = Vec::new();
+    let placed = place_in(s, address, desc, range, placement, &mut due);
+    drop(g);
+    retire(due);
+    placed
+}
+
+fn place_in(
+    s: &mut State,
+    address: usize,
+    desc: &D3D12_RESOURCE_DESC,
+    range: (usize, usize),
+    placement: u64,
+    due: &mut Vec<Heaps>,
+) -> Option<(ID3D12Heap, u64)> {
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one, and of reservations the
         // title freed, are replaced: a submission has their heaps let go.
         let live = crate::regions::pool_ranges();
-        s.replace(placement, &live);
+        *due = s.replace(placement, &live);
         s.publish();
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
@@ -786,7 +979,7 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
+         pages' table was busy {}, heaps refused {}, replaced layouts evicted {}, evictions skipped or failed {}",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -799,6 +992,8 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        c[EVICTED],
+        c[NOT_EVICTED],
     );
 }
 
