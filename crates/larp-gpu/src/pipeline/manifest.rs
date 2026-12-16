@@ -77,6 +77,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_CARD_SPLIT",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_INPUT_SCRIPT",
@@ -1452,6 +1453,21 @@ mod tests {
             assert_eq!(with(Some(("LARP_WATER_DISTURBER_ORDER", value))), base, "LARP_WATER_DISTURBER_ORDER={value}");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    #[test]
+    fn card_split_keeps_the_warm_manifest() {
+        let identity = |key: &str, value: &str| {
+            let mut p = parts();
+            p.env = blob_env(std::iter::once((OsString::from(key), OsString::from(value))));
+            p.identity()
+        };
+        let mut base = parts();
+        base.env.clear();
+        for value in ["0", "1"] {
+            assert_eq!(identity("LARP_CARD_SPLIT", value), base.identity());
+        }
+        assert_ne!(identity("LARP_CARD_SPLIT_EXTRA", "1"), base.identity());
     }
 
     /// Switching the placed render targets (#3285) on or off keeps the warm

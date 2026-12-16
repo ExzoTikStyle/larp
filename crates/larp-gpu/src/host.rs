@@ -19806,6 +19806,7 @@ impl Meter {
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::placedrt::second();
+        crate::heaps::second(now);
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();

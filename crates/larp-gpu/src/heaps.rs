@@ -48,6 +48,9 @@
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//!
+//! The opt-in RT split and timed spare release are adapted under GPL-3.0-or-later
+//! from sousanamain/larp (91ab133c). Only the Brief spare expires here.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -74,7 +77,7 @@ fn piece_len(size: u64) -> Option<u64> {
 const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -86,12 +89,30 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// Device-local scratch, decoded inputs and instance arrays held by RT lists.
+    Brief = 4,
+}
+
+const KINDS: usize = Kind::Brief as usize + 1;
+const BRIEF_IDLE: Duration = Duration::from_secs(30);
+static CARD_SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn card_split_in(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_CARD_SPLIT", value, &["0", "1"]) == Some("1")
+}
+
+/// Whether RT lists get their own pool for transient device-local buffers.
+pub(crate) fn card_split() -> bool {
+    *CARD_SPLIT.get_or_init(|| card_split_in(std::env::var_os("LARP_CARD_SPLIT").as_deref()))
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        match self {
+            Kind::Card | Kind::Brief => crate::hostmem::Place::Card,
+            _ => crate::hostmem::Place::Pc,
+        }
     }
 }
 
@@ -234,6 +255,8 @@ struct Pool<T = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap<T>>>,
     creation: HeapCreation,
+    /// Slot and time of the last piece's return, only for the Brief pool.
+    brief_spare: Option<(usize, Instant)>,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
@@ -261,15 +284,16 @@ impl<T: Clone> Pool<T> {
             && let Some(h) = self.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            if self.brief_spare.is_some_and(|(slot, _)| slot == i) {
+                self.brief_spare = None;
+            }
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
     }
 }
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new(
-    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4],
-);
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool::new() }; KINDS]);
 
 #[cfg(test)]
 pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -278,7 +302,7 @@ pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -304,7 +328,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::Brief => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -343,7 +367,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if kind.place() == crate::hostmem::Place::Card {
+            crate::residency::Priority::Critical
+        } else {
+            crate::residency::Priority::Low
+        },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
@@ -371,7 +399,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
+fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
@@ -379,25 +407,78 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
-    let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind];
-        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
-        } else {
-            None
-        }
-    };
-    // Dropped outside the lock: the host's release of the heap.
+fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
+    let released = pools()[kind as usize].put_back(kind, heap, at, len, Instant::now);
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        release(kind, h);
+    }
+}
+
+impl<T> Pool<T> {
+    const fn new() -> Self {
+        Self { heaps: Vec::new(), creation: HeapCreation::Ready(0), brief_spare: None }
+    }
+
+    fn put_back(&mut self, kind: Kind, heap: usize, at: u64, len: u64, now: impl FnOnce() -> Instant) -> Option<Heap<T>> {
+        let h = self.heaps.get_mut(heap)?.as_mut()?;
+        h.free.give_back(at, len);
+        if !h.empty() {
+            return None;
+        }
+        if self.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
+            return self.heaps[heap].take();
+        }
+        if kind == Kind::Brief {
+            self.brief_spare = Some((heap, now()));
+        }
+        None
+    }
+}
+
+/// Called once a second during presentation. No pool lock until an RT allocation
+/// has enabled the split, and no search through in-use heaps.
+pub(crate) fn second(now: Instant) {
+    if CARD_SPLIT.get() == Some(&true) {
+        sweep_brief(&POOLS, now, |heap| release(Kind::Brief, heap));
+    }
+}
+
+fn sweep_brief<T>(table: &Mutex<[Pool<T>; KINDS]>, now: Instant, retire: impl FnOnce(Heap<T>)) {
+    let expired = {
+        let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = &mut pools[Kind::Brief as usize];
+        let Some((slot, since)) = pool.brief_spare else { return };
+        if now.saturating_duration_since(since) < BRIEF_IDLE || !pool.heaps[slot].as_ref().is_some_and(Heap::empty) {
+            return;
+        }
+        pool.brief_spare = None;
+        pool.heaps[slot].take()
+    };
+    if let Some(h) = expired {
+        retire(h);
+    }
+}
+
+// Keep the bytes charged until retirement, even after the slot has been reused.
+struct ReleasedHeap {
+    kind: Kind,
+    _heap: Heap,
+}
+
+impl Drop for ReleasedHeap {
+    fn drop(&mut self) {
+        crate::hostmem::heap_of_pieces_gone(self.kind.place(), HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+    }
+}
+
+fn release(kind: Kind, heap: Heap) {
+    let released = ReleasedHeap { kind, _heap: heap };
+    if kind == Kind::Brief {
+        // List holds protect individual pieces through completion. The idle
+        // timer only selects a spare. Both spare and surplus heaps go through
+        // the submission gate outside POOLS, since retire can drop inline.
+        crate::host::retire(released);
     }
 }
 
@@ -457,7 +538,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            give(piece.kind, piece.heap, piece.at, piece.len);
         }
         left
     }
@@ -469,7 +550,7 @@ impl Piece {
 /// Its bytes are not zeroed.
 /// Normalizes a placed buffer's `InitialState` for `CreatePlacedResource`.
 ///
-/// Per D3D12 rules, buffers on `DEFAULT` (`Card`) and `CUSTOM` (`Shared`) heaps
+/// Per D3D12 rules, buffers on `DEFAULT` (`Card` / `Brief`) and `CUSTOM` (`Shared`) heaps
 /// always start in `D3D12_RESOURCE_STATE_COMMON` (except `RAYTRACING_ACCELERATION_STRUCTURE`
 /// on `DEFAULT` heaps), while `UPLOAD` starts in `GENERIC_READ` and `READBACK` in `COPY_DEST`.
 pub(crate) fn placed_buffer_initial_state(
@@ -479,10 +560,12 @@ pub(crate) fn placed_buffer_initial_state(
     match kind {
         Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
         Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
-        Kind::Card if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE => {
+        Kind::Card | Kind::Brief
+            if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE =>
+        {
             requested
         }
-        Kind::Card | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+        Kind::Card | Kind::Brief | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
     }
 }
 
@@ -513,7 +596,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, initial_state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        give(kind, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -589,7 +672,7 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind as usize, self.number, self.at, self.len);
+        put_back(self.kind, self.number, self.at, self.len);
     }
 }
 
@@ -623,6 +706,93 @@ mod tests {
     use super::*;
 
     const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+
+    #[test]
+    fn card_split_requires_an_explicit_one() {
+        assert!(!card_split_in(None));
+        for value in ["", "0 ", "on", "2"] {
+            assert!(!card_split_in(Some(value.as_ref())), "{value}");
+        }
+        assert!(card_split_in(Some("1 ".as_ref())));
+        assert_eq!(Kind::Brief.place(), crate::hostmem::Place::Card);
+    }
+
+    fn test_pools<T>() -> Mutex<[Pool<T>; KINDS]> {
+        Mutex::new([const { Pool::new() }; KINDS])
+    }
+
+    #[test]
+    fn card_split_spare_ages_only_after_the_last_return_and_restarts_on_reuse() {
+        let pools = test_pools();
+        let start = Instant::now();
+        let due = start + Duration::from_secs(30);
+        let brief = Kind::Brief as usize;
+        {
+            let mut table = pools.lock().unwrap();
+            for kind in [Kind::Card, Kind::Brief] {
+                let pool = &mut table[kind as usize];
+                pool.heaps.push(Some(Heap { heap: 7u8, free: Free::first_taken(HEAP, 2 * STEP) }));
+                assert!(pool.put_back(kind, 0, 0, STEP, unexpected_clock).is_none());
+            }
+        }
+        let sweep = |now| {
+            let mut retired = None;
+            sweep_brief(&pools, now, |h| retired = Some(h.heap));
+            retired
+        };
+        assert_eq!(sweep(due), None, "one piece is still held by the list");
+        {
+            let mut table = pools.lock().unwrap();
+            for kind in [Kind::Card, Kind::Brief] {
+                assert!(table[kind as usize].put_back(kind, 0, STEP, STEP, || due).is_none());
+            }
+        }
+        let expiry = due + Duration::from_secs(30);
+        {
+            let mut table = pools.lock().unwrap();
+            let pool = &mut table[brief];
+            pool.heaps.push(Some(Heap { heap: 8, free: Free::first_taken(HEAP, STEP) }));
+            let surplus = pool.put_back(Kind::Brief, 1, 0, STEP, unexpected_clock);
+            assert_eq!(surplus.map(|h| h.heap), Some(8), "only one spare per pool");
+        }
+        assert_eq!(sweep(expiry - Duration::from_millis(1)), None);
+        assert_eq!(pools.lock().unwrap()[brief].request(STEP, unexpected_clock), Some(HeapRequest::Existing(7, 0, 0)));
+        assert_eq!(sweep(expiry), None, "spare in use again");
+        assert!(pools.lock().unwrap()[brief].put_back(Kind::Brief, 0, 0, STEP, || expiry).is_none());
+        assert_eq!(sweep(expiry), None, "old deadline was cancelled");
+        assert_eq!(sweep(expiry + Duration::from_secs(30)), Some(7));
+        assert_eq!(sweep(expiry + Duration::from_secs(60)), None);
+        let table = pools.lock().unwrap();
+        assert!(table[brief].heaps[0].is_none());
+        assert!(table[Kind::Card as usize].heaps[0].as_ref().unwrap().empty());
+    }
+
+    #[test]
+    fn card_split_expired_heap_can_drop_immediately_outside_the_pool_lock() {
+        use std::sync::{Arc, Weak};
+        struct Probe(Weak<Mutex<[Pool<Probe>; KINDS]>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let Some(pools) = self.0.upgrade() else { return };
+                assert!(pools.try_lock().is_ok(), "heap dropped under the pool lock");
+            }
+        }
+
+        let pools = Arc::new(test_pools());
+        let start = Instant::now();
+        {
+            let mut table = pools.lock().unwrap();
+            let pool = &mut table[Kind::Brief as usize];
+            pool.heaps.push(Some(Heap { heap: Probe(Arc::downgrade(&pools)), free: Free::first_taken(HEAP, STEP) }));
+            assert!(pool.put_back(Kind::Brief, 0, 0, STEP, || start).is_none());
+        }
+        let mut retired = false;
+        sweep_brief(&pools, start + Duration::from_secs(30), |heap| {
+            drop(heap);
+            retired = true;
+        });
+        assert!(retired);
+    }
 
     fn unexpected_clock() -> Instant {
         panic!("this creation state should not need the clock");
@@ -693,7 +863,7 @@ mod tests {
         let start = Instant::now();
         let mut pool = Pool {
             heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
-            creation: HeapCreation::Ready(0),
+            ..Pool::new()
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
             Some(HeapRequest::Grow(epoch)) => epoch,
@@ -850,6 +1020,10 @@ mod tests {
     fn placed_buffer_initial_state_normalizes_buffers_to_d3d12_rules() {
         assert_eq!(
             placed_buffer_initial_state(Kind::Card, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            D3D12_RESOURCE_STATE_COMMON
+        );
+        assert_eq!(
+            placed_buffer_initial_state(Kind::Brief, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             D3D12_RESOURCE_STATE_COMMON
         );
         assert_eq!(
