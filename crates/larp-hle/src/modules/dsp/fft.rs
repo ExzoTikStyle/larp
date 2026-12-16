@@ -11,8 +11,6 @@ pub(super) const CFFT_HALF: usize = CFFT_SIZE / 2;
 pub(super) const CFFT_LOG2: u32 = CFFT_SIZE.trailing_zeros();
 pub(super) const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
-const SWAP_PAIR_COUNT: usize = (CFFT_SIZE - (1 << (CFFT_LOG2 / 2))) / 2;
-
 const _: () = assert!(FFT_SIZE.is_power_of_two() && CFFT_SIZE >= 8);
 const _: () = assert!(HALF_BINS == CFFT_SIZE);
 const _: () = assert!(super::BLOCK_SIZE == CFFT_SIZE);
@@ -35,7 +33,6 @@ impl Spectrum {
 
 pub(super) struct FftPlan {
     bit_rev_9: [u16; CFFT_HALF],
-    swap_pairs: [(u16, u16); SWAP_PAIR_COUNT],
     /// Entries `half..2 * half` hold `W_{2 * half}^k` for `stage in 2..CFFT_LOG2`.
     fwd_twiddles: Spectrum,
     inv_twiddles: Spectrum,
@@ -53,18 +50,6 @@ pub(super) fn fft_plan() -> &'static FftPlan {
         for (q, slot) in bit_rev_9.iter_mut().enumerate() {
             *slot = (q as u16).reverse_bits() >> shift9;
         }
-
-        let mut swap_pairs = [(0u16, 0u16); SWAP_PAIR_COUNT];
-        let mut pair_idx = 0usize;
-        let shift10 = u16::BITS - CFFT_LOG2;
-        for i in 0..CFFT_SIZE {
-            let j = ((i as u16).reverse_bits() >> shift10) as usize;
-            if i < j {
-                swap_pairs[pair_idx] = (i as u16, j as u16);
-                pair_idx += 1;
-            }
-        }
-        assert_eq!(pair_idx, SWAP_PAIR_COUNT);
 
         let mut fwd_twiddles = Spectrum::ZERO;
         let mut inv_twiddles = Spectrum::ZERO;
@@ -93,7 +78,6 @@ pub(super) fn fft_plan() -> &'static FftPlan {
 
         FftPlan {
             bit_rev_9,
-            swap_pairs,
             fwd_twiddles,
             inv_twiddles,
             r2c_re,
@@ -123,11 +107,14 @@ pub(super) fn pack_zero_padded_input(
     }
 }
 
-#[inline]
-pub(super) fn bit_reverse_swap(buf: &mut Spectrum, plan: &FftPlan) {
-    for &(i, j) in &plan.swap_pairs {
-        buf.re.swap(i as usize, j as usize);
-        buf.im.swap(i as usize, j as usize);
+#[cfg(test)]
+fn bit_reverse_swap(buf: &mut Spectrum) {
+    for i in 0..CFFT_SIZE {
+        let j = i.reverse_bits() >> (usize::BITS - CFFT_LOG2);
+        if i < j {
+            buf.re.swap(i, j);
+            buf.im.swap(i, j);
+        }
     }
 }
 
@@ -250,10 +237,37 @@ pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
     }
 }
 
-/// Packs conjugate-symmetric bins `0..HALF_BINS` (with Nyquist zeroed) in-place
-/// into `2 * Z[k]` so an unnormalized 1024-point inverse FFT yields `2 * x[2n]`
-/// in `re` and `2 * x[2n + 1]` in `im`, matching `IFFT_SCALE = 2.0 / FFT_SIZE`.
-pub(super) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
+/// Packs `2 * Z[k]` with Nyquist zeroed, in the bit-reversed order consumed
+/// by the unnormalized inverse FFT. Stage 0 still runs, unlike the forward pack.
+pub(super) fn c2r_pack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
+    dst.re[0] = src.re[0];
+    dst.im[0] = src.re[0];
+    dst.re[1] = src.re[CFFT_HALF] * 2.0;
+    dst.im[1] = src.im[CFFT_HALF] * -2.0;
+    for k in 1..CFFT_HALF {
+        let nk = CFFT_SIZE - k;
+        let (ar, ai) = (src.re[k], src.im[k]);
+        let (br, bi) = (src.re[nk], src.im[nk]);
+        let er = ar + br;
+        let ei = ai - bi;
+        let dr = ar - br;
+        let di = ai + bi;
+        let (tr, ti) = (plan.r2c_re[k], plan.r2c_im[k]);
+        let pr = tr * dr + ti * di;
+        let pi = tr * di - ti * dr;
+        // The high bit becomes the low bit. nk = CFFT_HALF + (CFFT_HALF - k).
+        let even = 2 * plan.bit_rev_9[k] as usize;
+        let odd = 2 * plan.bit_rev_9[CFFT_HALF - k] as usize + 1;
+        dst.re[even] = er + pr;
+        dst.im[even] = ei + pi;
+        dst.re[odd] = er - pr;
+        dst.im[odd] = pi - ei;
+    }
+}
+
+/// Two-pass reference for the inverse FFT input, independent of the packing order.
+#[cfg(test)]
+pub(super) fn c2r_pack_then_swap(buf: &mut Spectrum, plan: &FftPlan) {
     buf.im[0] = buf.re[0];
     buf.re[CFFT_HALF] *= 2.0;
     buf.im[CFFT_HALF] *= -2.0;
@@ -273,11 +287,40 @@ pub(super) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
         buf.re[nk] = er - pr;
         buf.im[nk] = pi - ei;
     }
+    bit_reverse_swap(buf);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c2r_pack_matches_two_pass_for_every_bin() {
+        let plan = fft_plan();
+        let mut src = Spectrum::ZERO;
+        let mut packed = Spectrum::ZERO;
+        for bin in 0..HALF_BINS {
+            src.re[bin] = -0.75;
+            src.im[bin] = 0.125;
+            let mut expected = src.clone();
+            c2r_pack_then_swap(&mut expected, plan);
+
+            // The ring slot can contain arbitrary data, including at the
+            // fixed points of the permutation.
+            packed.re.fill(f32::NAN);
+            packed.im.fill(f32::NAN);
+            c2r_pack(&src, &mut packed, plan);
+            for i in 0..CFFT_SIZE {
+                assert_eq!(
+                    (packed.re[i].to_bits(), packed.im[i].to_bits()),
+                    (expected.re[i].to_bits(), expected.im[i].to_bits()),
+                    "bin {bin}, destination {i}"
+                );
+            }
+            src.re[bin] = 0.0;
+            src.im[bin] = 0.0;
+        }
+    }
 
     #[test]
     fn fft1024_roundtrip_and_skip_stage0_packing_match() {
@@ -291,9 +334,9 @@ mod tests {
             re: orig_re,
             im: orig_im,
         });
-        bit_reverse_swap(&mut buf, plan);
+        bit_reverse_swap(&mut buf);
         fft1024::<false, false>(&mut buf, plan);
-        bit_reverse_swap(&mut buf, plan);
+        bit_reverse_swap(&mut buf);
         fft1024::<true, false>(&mut buf, plan);
         for i in 0..CFFT_SIZE {
             let err_re = (buf.re[i] * inv_cfft - orig_re[i]).abs();
@@ -316,7 +359,7 @@ mod tests {
             full.re[j] = samples[2 * j];
             full.im[j] = samples[2 * j + 1];
         }
-        bit_reverse_swap(&mut full, plan);
+        bit_reverse_swap(&mut full);
         fft1024::<false, false>(&mut full, plan);
 
         assert_eq!(fast.re, full.re);
