@@ -7,6 +7,8 @@ on:
     branches: [main, amd-test, linux-test, release/**, arc/**]
   merge_group:
     branches: [main]
+  # Run by hand on a branch for a release binary of it (see the Windows job).
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -118,6 +120,8 @@ jobs:
   # or network needed. Skipped when the branch has no linux/ folder.
   linux-scripts:
     name: Linux Scripts (shellcheck & tests)
+    # Not on a push to main: the merge queue has run this on the same commit.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: [self-hosted, larp-linux-fast]
     env:
       SHELLCHECK_VERSION: v0.11.0
@@ -125,26 +129,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # A pull request needs its history for the file list below.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
           persist-credentials: false
 
-      - name: Install shellcheck
-        if: hashFiles('linux/**') != ''
+      # A pull request runs these tests only when it changes what they cover
+      # (the Linux scripts, the tools, the CI files). The merge queue always does.
+      - name: Decide what this run does
+        id: filter
         run: |
-          curl -fsSL -o shellcheck.tar.xz \
-            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
-          echo "$SHELLCHECK_SHA256  shellcheck.tar.xz" | sha256sum -c -
-          tar -xJf shellcheck.tar.xz -C "$RUNNER_TEMP"
-          rm shellcheck.tar.xz
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            COVERED=$(git diff --name-only "$BASE" "$HEAD" | grep -E '^(linux/|tools/|\.github/)' || true)
+            if [ -z "$COVERED" ]; then
+              echo "No change under linux/, tools/ or .github/: skipping."
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      # Downloads are kept in the runner account's home (the runners are not
+      # thrown away after a job) and checked against their SHA-256 every time.
+      - name: Install shellcheck
+        if: steps.filter.outputs.run == 'true' && hashFiles('linux/**') != ''
+        run: |
+          f="$HOME/ci-tools/shellcheck-$SHELLCHECK_VERSION.tar.xz"
+          if ! echo "$SHELLCHECK_SHA256  $f" | sha256sum -c - > /dev/null 2>&1; then
+            mkdir -p "$HOME/ci-tools"
+            curl -fsSL -o "$f.$$" \
+              "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+            mv "$f.$$" "$f"
+          fi
+          echo "$SHELLCHECK_SHA256  $f" | sha256sum -c -
+          tar -xJf "$f" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
 
       - name: Shellcheck the Linux scripts
-        if: hashFiles('linux/**') != ''
+        if: steps.filter.outputs.run == 'true' && hashFiles('linux/**') != ''
         run: |
           shellcheck --version
           shellcheck -s bash linux/*.sh linux/tests/*.sh
 
       - name: Run linux/tests
-        if: hashFiles('linux/**') != ''
+        if: steps.filter.outputs.run == 'true' && hashFiles('linux/**') != ''
         run: |
           status=0
           for t in linux/tests/*.sh; do
@@ -160,11 +189,15 @@ jobs:
           exit "$status"
 
       - name: Install Python tool test dependencies
+        if: steps.filter.outputs.run == 'true'
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends python3-pil
+          if ! dpkg -s python3-pil > /dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends python3-pil
+          fi
 
       - name: Test the Python tools
+        if: steps.filter.outputs.run == 'true'
         run: |
           set -euo pipefail
           python3 -m venv --system-site-packages "$RUNNER_TEMP/python-tools-venv"
@@ -190,23 +223,47 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Detect docs/locales-only PR (fast path)
+      # What a run does, by event. Each commit on main is tested once, in the
+      # merge queue, and built once more for its binary:
+      #   pull_request        the tests, no release build (docs/locales-only: no Rust at all)
+      #   merge_group         the tests and the release build: the full check before main moves
+      #   push to main        the release build and its upload only; the merge queue has
+      #                       already run the tests on this very commit
+      #   other pushes, workflow_dispatch   the tests, the release build and its upload
+      # A pull request's binary: run this workflow by hand on its branch.
+      - name: Decide what this run does
         id: filter
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
-          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
-          if [ -z "$NON_DOCS" ]; then
-            echo "Docs/locales-only PR detected — skipping full Rust release build."
-            echo "code_changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-          fi
+          code_changed=true tests=true release=true upload=false
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              release=false
+              BASE="${{ github.event.pull_request.base.sha }}"
+              HEAD="${{ github.event.pull_request.head.sha }}"
+              NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+              if [ -z "$NON_DOCS" ]; then
+                echo "Docs/locales-only PR detected: skipping the Rust steps."
+                code_changed=false
+              fi
+              ;;
+            merge_group) ;;
+            push)
+              upload=true
+              if [ "$GITHUB_REF" = refs/heads/main ]; then tests=false; fi
+              ;;
+            *) upload=true ;;
+          esac
+          # An artifact name cannot hold a slash, and a branch name can.
+          artifact="larp-$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-')-${GITHUB_SHA:0:12}"
+          {
+            echo "code_changed=$code_changed"
+            echo "tests=$tests"
+            echo "release=$release"
+            echo "upload=$upload"
+            echo "artifact=$artifact"
+          } >> "$GITHUB_OUTPUT"
+          echo "code_changed=$code_changed tests=$tests release=$release upload=$upload"
 
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         if: steps.filter.outputs.code_changed == 'true'
@@ -239,32 +296,35 @@ jobs:
           cache-bin: false
 
       - name: Run workspace unit tests (includes PSO blob scoping regression)
-        if: steps.filter.outputs.code_changed == 'true'
+        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
         run: cargo test --locked --workspace
 
       - name: Check diagnostics feature build
-        if: steps.filter.outputs.code_changed == 'true'
+        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
         run: cargo check --locked --workspace --features diagnostics
 
       - name: Run shader tests with diagnostics
-        if: steps.filter.outputs.code_changed == 'true'
+        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
         run: cargo test --locked -p larp-shader --features diagnostics
 
       - name: Build release binary
-        if: steps.filter.outputs.code_changed == 'true'
+        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.release == 'true'
         run: cargo build --locked --release -p larp
 
-      - name: Upload PR test binary (7-day artifact, trusted authors only)
-        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+      # Pushes and runs started by hand only: both need write access to the
+      # repository, so no pull request from outside gets a binary built here.
+      - name: Upload the release binary (7-day artifact)
+        if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.upload == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: ${{ steps.filter.outputs.artifact }}
           path: ${{ env.CARGO_TARGET_DIR }}/release/larp.exe
           retention-days: 7
           if-no-files-found: error
 
   # Builds the workspace's Windows test binaries on Linux (cargo-xwin) and runs
   # them under Wine. Runs beside the Windows job, not after it (no `needs:`).
+  # Not on a push to main: the merge queue has run this on the same commit.
   # Default tests only, as the Windows job runs: those needing a D3D12 device
   # get one in software (lavapipe). Doc tests are not run (the Windows job
   # runs them).
@@ -303,11 +363,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Detect docs/locales-only PR (fast path)
+      - name: Decide what this run does
         id: filter
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            echo "Push to main: the merge queue has run these tests on this commit."
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -320,32 +385,35 @@ jobs:
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Restore the Wine package
-        id: wine-cache
-        if: steps.filter.outputs.code_changed == 'true'
-        uses: actions/cache@v4
-        with:
-          path: ~/wine-deb
-          key: ${{ env.WINE_DEB }}
-
+      # The runners are not thrown away after a job: what a job installs or
+      # downloads stays (packages on the machine, files in the runner account's
+      # home). So each step below installs only what is missing, and a kept
+      # download is checked against its SHA-256 before every use.
       - name: Install Linux test dependencies (LLVM, Mesa and Xvfb)
         if: steps.filter.outputs.code_changed == 'true'
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends \
-            clang lld llvm libvulkan1 mesa-vulkan-drivers xvfb xauth
+          if ! dpkg -s clang lld llvm libvulkan1 mesa-vulkan-drivers xvfb xauth > /dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends \
+              clang lld llvm libvulkan1 mesa-vulkan-drivers xvfb xauth
+          fi
 
       - name: Install Wine (WineHQ)
         if: steps.filter.outputs.code_changed == 'true'
         run: |
-          deb="$HOME/wine-deb/$WINE_DEB"
-          if [ ! -f "$deb" ]; then
-            mkdir -p "$HOME/wine-deb"
-            curl -fsSL -o "$deb" \
-              "https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine/$WINE_DEB"
+          version="${WINE_DEB#wine-devel_}"
+          version="${version%_amd64.deb}"
+          if [ "$(dpkg-query -W -f='${Version}' wine-devel 2> /dev/null)" != "$version" ]; then
+            deb="$HOME/wine-deb/$WINE_DEB"
+            if ! echo "$WINE_DEB_SHA256  $deb" | sha256sum -c - > /dev/null 2>&1; then
+              mkdir -p "$HOME/wine-deb"
+              curl -fsSL -o "$deb.$$" \
+                "https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine/$WINE_DEB"
+              mv "$deb.$$" "$deb"
+            fi
+            echo "$WINE_DEB_SHA256  $deb" | sha256sum -c -
+            sudo apt-get install -y -q "$deb"
           fi
-          echo "$WINE_DEB_SHA256  $deb" | sha256sum -c -
-          sudo apt-get install -y -q "$deb"
           echo /opt/wine-devel/bin >> "$GITHUB_PATH"
           /opt/wine-devel/bin/wine --version
           grep -a -o -m 1 'vkd3d-shader [0-9.]* (Wine bundled)' \
@@ -366,23 +434,29 @@ jobs:
       - name: Install cargo-xwin
         if: steps.filter.outputs.code_changed == 'true'
         run: |
-          curl -fsSL -o cargo-xwin.tar.gz \
-            "https://github.com/rust-cross/cargo-xwin/releases/download/$CARGO_XWIN_VERSION/cargo-xwin-$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"
-          echo "$CARGO_XWIN_SHA256  cargo-xwin.tar.gz" | sha256sum -c -
-          tar -xzf cargo-xwin.tar.gz -C "$HOME/.cargo/bin" cargo-xwin
-          rm cargo-xwin.tar.gz
+          if ! cargo xwin --version 2> /dev/null | grep -qF "${CARGO_XWIN_VERSION#v}"; then
+            curl -fsSL -o cargo-xwin.tar.gz \
+              "https://github.com/rust-cross/cargo-xwin/releases/download/$CARGO_XWIN_VERSION/cargo-xwin-$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"
+            echo "$CARGO_XWIN_SHA256  cargo-xwin.tar.gz" | sha256sum -c -
+            tar -xzf cargo-xwin.tar.gz -C "$HOME/.cargo/bin" cargo-xwin
+            rm cargo-xwin.tar.gz
+          fi
           cargo xwin --version
 
       # apps/larp's build script compiles the replacement shaders with dxc.
       - name: Install dxc
         if: steps.filter.outputs.code_changed == 'true'
         run: |
-          curl -fsSL -o dxc.tar.gz \
-            "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_RELEASE/$DXC_ASSET"
-          echo "$DXC_SHA256  dxc.tar.gz" | sha256sum -c -
+          f="$HOME/ci-tools/$DXC_RELEASE-$DXC_ASSET"
+          if ! echo "$DXC_SHA256  $f" | sha256sum -c - > /dev/null 2>&1; then
+            mkdir -p "$HOME/ci-tools"
+            curl -fsSL -o "$f.$$" \
+              "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_RELEASE/$DXC_ASSET"
+            mv "$f.$$" "$f"
+          fi
+          echo "$DXC_SHA256  $f" | sha256sum -c -
           mkdir "$RUNNER_TEMP/dxc"
-          tar -xzf dxc.tar.gz -C "$RUNNER_TEMP/dxc"
-          rm dxc.tar.gz
+          tar -xzf "$f" -C "$RUNNER_TEMP/dxc"
           echo "DXC=$RUNNER_TEMP/dxc/bin/dxc" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/dxc/bin/dxc" --version
 
@@ -407,11 +481,32 @@ jobs:
           path: ~/.xwin-cache
           key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}
 
+      # As the Windows job does: the build folder is kept between jobs, one per
+      # runner and outside the workspace (actions/checkout cleans that), so a
+      # run compiles what changed instead of everything. Nothing else cleans
+      # the folder, so it is started over once it has grown past 20 GB.
+      - name: Use a per-runner build folder outside the workspace
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          dir="$HOME/cargo-target/${RUNNER_NAME:?}"
+          if [ -d "$dir" ] && [ "$(du -sm "$dir" | cut -f1)" -gt 20000 ]; then
+            echo "Build folder over 20 GB: starting over."
+            rm -rf "$dir"
+          fi
+          mkdir -p "$dir"
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
+
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
+          # The build folder is kept on the runner (the step above), so it is
+          # neither uploaded nor downloaded here.
+          cache-targets: false
+          # The runners share one CARGO_HOME: leave its bin folder (rustup,
+          # cargo-xwin) alone, as on the Windows runners.
+          cache-bin: false
 
       - name: Build Windows test binaries
         if: steps.filter.outputs.code_changed == 'true'
@@ -443,13 +538,18 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: |
           v="$VKD3D_PROTON_VERSION"
-          curl -fsSL -o vkd3d-proton.tar.zst \
-            "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$v/vkd3d-proton-$v.tar.zst"
-          echo "$VKD3D_PROTON_SHA256  vkd3d-proton.tar.zst" | sha256sum -c -
-          tar --zstd -xf vkd3d-proton.tar.zst
-          cp "vkd3d-proton-$v/x64/d3d12.dll" "vkd3d-proton-$v/x64/d3d12core.dll" \
+          f="$HOME/ci-tools/vkd3d-proton-$v.tar.zst"
+          if ! echo "$VKD3D_PROTON_SHA256  $f" | sha256sum -c - > /dev/null 2>&1; then
+            mkdir -p "$HOME/ci-tools"
+            curl -fsSL -o "$f.$$" \
+              "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$v/vkd3d-proton-$v.tar.zst"
+            mv "$f.$$" "$f"
+          fi
+          echo "$VKD3D_PROTON_SHA256  $f" | sha256sum -c -
+          tar --zstd -xf "$f" -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/vkd3d-proton-$v/x64/d3d12.dll" "$RUNNER_TEMP/vkd3d-proton-$v/x64/d3d12core.dll" \
             "$WINEPREFIX/drive_c/windows/system32/"
-          rm -r vkd3d-proton.tar.zst "vkd3d-proton-$v"
+          rm -r "$RUNNER_TEMP/vkd3d-proton-$v"
 
       # Runs every binary, then fails if any failed. Wine can report exit 0
       # for a binary that stopped partway, so a binary passes only with exit
