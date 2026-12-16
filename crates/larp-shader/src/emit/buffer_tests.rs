@@ -1352,6 +1352,70 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    #[test]
+    fn gather4_l_honors_border_address_mode_and_clamps_mip() {
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 8, levels: 2 },
+        };
+        // (address_xy_bits, border_type, dmask, lod, u, expected_v0_x)
+        let cases_spec = [
+            // BORDER transparent black (0.0) out-of-bounds left & right
+            (0x36u32, 0u32, 0x1u32, 0.0f32, -0.25f32, 0.0f32),
+            (0x36, 0, 0x1, 0.0, 1.25, 0.0),
+            // BORDER opaque white (1.0) out-of-bounds
+            (0x36, 2, 0x1, 0.0, 1.25, 1.0),
+            // BORDER opaque black: R=0.0, A(ch=3, dmask=0x8)=1.0
+            (0x36, 1, 0x1, 0.0, 1.25, 0.0),
+            (0x36, 1, 0x8, 0.0, 1.25, 1.0),
+            // CLAMP inversion: out-of-bounds right clamps to texel 7 (mip 0) or 3 (mip 1, lod=20.0 clamped)
+            (0x12, 0, 0x1, 0.0, 1.25, 7.0),
+            (0x12, 0, 0x1, 20.0, 1.25, 3.0),
+        ];
+        for (addr, border, dmask, lod, u, expected) in cases_spec {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            let words = [
+                (20, addr),
+                (21, 12u32 << 20), // min_lod=0, max_lod=12
+                (22, 1 << 26),     // mip point filter
+                (23, border << 30),
+            ];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_gather4_l v[4..7], v1, s[12:19], s[20:23] dmask:<dmask>
+            // v4 receives (u0,v1); run_cases_with returns v0, so move v4 -> v0 after s_waitcnt.
+            body.extend([
+                0x3C << 26 | 0x44 << 18 | (dmask << 8) | 0x8,
+                1 | (4 << 8) | (3 << 16) | (5 << 21),
+                0xBF8C_0F70, // s_waitcnt vmcnt(0)
+                0x7E00_0304, // v_mov_b32 v0, v4
+            ]);
+            let shader = build_cs_full(
+                &body,
+                true,
+                test_cs_io([1, 1, 1]),
+                false,
+                true,
+                None,
+                0,
+                (|_| {}, |_| {}),
+            );
+            let cases = [[u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32]];
+            run_cases_with(&shader, &cases, Some(typed), |backend, _, got| {
+                assert_eq!(
+                    got,
+                    expected.to_bits(),
+                    "{backend}: addr={addr:#x} border={border} dmask={dmask:#x} lod={lod} u={u}: got {}, expected {expected}",
+                    f32::from_bits(got)
+                );
+            });
+        }
+    }
+
     mod host_float_tests {
         use super::*;
 
