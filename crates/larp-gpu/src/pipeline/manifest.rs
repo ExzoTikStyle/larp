@@ -220,6 +220,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SKIP_INTRO",
     "LARP_SKIP_BINK",
     "LARP_SOUND_THREADS",
+    "LARP_FRAME_SPIN_US",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1660,6 +1661,18 @@ mod tests {
         let mut replaced = base.clone();
         replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
         assert!(decode(&bytes, &replaced.identity()).is_none());
+    }
+
+    #[test]
+    fn frame_spin_switch_preserves_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for val in ["0", "1500"] {
+            let mut tuned = base.clone();
+            tuned.env.extend(blob_env([(OsString::from("LARP_FRAME_SPIN_US"), OsString::from(val))].into_iter()));
+            let entries = decode(&bytes, &tuned.identity()).expect("LARP_FRAME_SPIN_US invalidated the manifest");
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
     }
 
     fn name(n: u8) -> [u8; 16] {
