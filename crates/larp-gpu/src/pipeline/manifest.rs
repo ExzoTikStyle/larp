@@ -78,6 +78,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_CARD_SPLIT",
+    // Only sizes the host's own indirect clamp and command sequence.
+    "LARP_INDIRECT_PARTS",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_ZONE_TRACE",
@@ -1248,6 +1250,8 @@ mod tests {
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_ZONE_TRACE", "frames.jsonl"),
+            ("LARP_INDIRECT_PARTS", "4"),
+            ("LARP_INDIRECT_PARTS", "6"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
             ("LARP_OPT_RECORD_PRIORITY", "1"),

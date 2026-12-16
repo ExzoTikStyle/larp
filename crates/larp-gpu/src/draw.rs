@@ -9004,19 +9004,25 @@ impl State {
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
-        // in parts if its program's record can pass that
-        // (`crate::indirect::bounded` says no), else as the title made it.
+        // in parts if its program's record can pass that, else as made.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
             group_base(p)
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let program = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
+        let plan = program.and_then(|hash| crate::indirect::split_plan(hash, crate::host::output_size()));
+        let parts = if let Some((base, plan)) = based.zip(plan) {
+            let Some(signature) = split_signature() else {
+                why("no split dispatch signature");
+                return Prepare::Dropped;
+            };
+            Some((base, plan, signature))
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
+        let exempt = program.filter(|_| parts.is_none()).map(crate::indirect::bounded);
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -9035,9 +9041,9 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
+            let bounded = if let Some((_, plan, _)) = &parts {
                 list.leave_mesh();
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                crate::indirect::bound_split(list, (&args.buffer, offset), *plan)
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -9115,14 +9121,9 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
-                }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+            if let Some((base, plan, signature)) = &parts {
+                crate::indirect::execute_split(list, signature, (&bounded, at), *base, *plan);
+                self.sent.forget(true, base.0);
             } else {
                 list.list.ExecuteIndirect(
                     &signature,
@@ -9260,6 +9261,11 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+/// The signature shared by all parts of a clamped dispatch.
+pub(crate) fn split_signature() -> Option<ID3D12CommandSignature> {
+    host_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, crate::indirect::PART_BYTES as u32)
 }
 
 /// The host command signature for one argument of `kind` with records

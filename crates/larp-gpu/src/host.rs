@@ -20578,6 +20578,13 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Last successful swap chain size, or (0, 0) before creation. A snapshot
+/// can lag the render grid of a list being recorded.
+pub(crate) fn output_size() -> (u32, u32) {
+    let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+    ((size >> 32) as u32, size as u32)
+}
+
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
 /// is scaled down there along either axis: the scale of each axis (at most
 /// 1, what is kept of its samples) and the share of the picture's pixels
@@ -28642,8 +28649,7 @@ fn switch_borderless(hwnd: HWND) {
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         // The same switch words as the swap chain's `LARP_NO_TEARING`.
-        let size = OUTPUT_SIZE.load(Ordering::Relaxed);
-        let composed = is_oversized(((size >> 32) as u32, size as u32), pixel_size(m))
+        let composed = is_oversized(output_size(), pixel_size(m))
             || larp_core::switch::on("LARP_NO_TEARING")
             || larp_core::switch::on("LARP_BORDERLESS_COMPOSED");
         let short = Borderless {
