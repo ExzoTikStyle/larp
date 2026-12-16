@@ -5715,26 +5715,38 @@ fn positions_report(frames: f64, delta: &[u32]) {
         return;
     };
     let d = |i: u32| delta.get((POSITION_COUNTS_AT + i) as usize).copied().unwrap_or(0);
-    let blocks: Vec<String> = ["site 1", "sites 2 and 5", "site 3", "sites 4 and 6"]
-        .iter()
-        .enumerate()
-        .map(|(b, name)| {
-            let b = 3 * b as u32;
-            format!(
-                "{name}: lanes {:.0}, with positions {:.0}, normals of length 0 {:.0}",
-                f64::from(d(b)) / frames,
-                f64::from(d(b + 1)) / frames,
-                f64::from(d(b + 2)) / frames
-            )
-        })
-        .collect();
+    // Only the replacements built with their counters (`rt-counts/`) write these dwords; with
+    // `LARP_RT_COUNTS` off they stay 0, which would read as "no lane reached the test".
+    let read_by_replacements = if crate::shader_replace::rt_counts_wanted() {
+        let blocks: Vec<String> = ["site 1", "sites 2 and 5", "site 3", "sites 4 and 6"]
+            .iter()
+            .enumerate()
+            .map(|(b, name)| {
+                let b = 3 * b as u32;
+                format!(
+                    "{name}: lanes {:.0}, with positions {:.0}, normals of length 0 {:.0}",
+                    f64::from(d(b)) / frames,
+                    f64::from(d(b + 1)) / frames,
+                    f64::from(d(b + 2)) / frames
+                )
+            })
+            .collect();
+        format!(
+            "lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
+            blocks.join("; "),
+            f64::from(d(12)) / frames,
+            f64::from(d(13)) / frames,
+        )
+    } else {
+        "not counted (the replacements' counters are off; set LARP_RT_COUNTS=1)".to_owned()
+    };
     tracing::debug!(
         "  host ray tracing, vertex positions: pool {:.0} MB, {:.1} MB in use, at most {:.1} \
          MB; copies alive {copies} ({:.1} MB, {triangles} triangles), instance arrays alive {arrays} ({:.2} MB); per \
          frame: copies written {:.2} (in their own range again {:.2}) with {:.0} triangles, copies of a copy {:.2}, \
          copies refused (no room) {:.2}, instance arrays written {:.2}, arrays refused (no room: no host top level) \
          {:.2}, arrays made anew at another place for a top level that had one {:.2} (must be 0); instances whose bottom level has a copy {:.1}, whose bottom level has a host structure without one \
-         {:.1}; read by replacements, lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
+         {:.1}; read by replacements, {}",
         mb(size),
         mb(used),
         mb(most),
@@ -5750,9 +5762,7 @@ fn positions_report(frames: f64, delta: &[u32]) {
         per(X_ARRAYS_MOVED),
         per(X_WITH),
         per(X_WITHOUT),
-        blocks.join("; "),
-        f64::from(d(12)) / frames,
-        f64::from(d(13)) / frames,
+        read_by_replacements,
     );
 }
 

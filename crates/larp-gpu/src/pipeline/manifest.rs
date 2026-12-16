@@ -1555,6 +1555,28 @@ mod tests {
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
 
+    /// `LARP_RT_COUNTS` picks which replacement DXIL a diagnostics build compiles its
+    /// pipelines from (`rt-counts/` or the plain folder), so a manifest made with it
+    /// off is not valid with it on, and the other way round.
+    #[test]
+    fn the_rt_counts_switch_changes_the_warm_manifest_identity() {
+        assert!(affects_blobs(OsStr::new("LARP_RT_COUNTS")), "LARP_RT_COUNTS is left out of the identity");
+        assert!(!RUNTIME_ONLY.contains(&"LARP_RT_COUNTS"), "LARP_RT_COUNTS is listed as runtime-only");
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let unset = with(None);
+        let on = with(Some(("LARP_RT_COUNTS", "1")));
+        assert_ne!(on, unset, "LARP_RT_COUNTS=1 reuses the manifest made without it");
+        let bytes = encode(&unset, vec![(name(1), [4u8; SCOPE], name(2))]);
+        assert!(decode(&bytes, &on).is_none(), "a manifest made with the switch unset is read with it on");
+        // A decoy knob that is runtime-only keeps the identity, so the difference above is the switch's.
+        assert_eq!(with(Some(("LARP_TRACY_FINE", "1"))), unset);
+    }
+
     /// A run with its data, captures and input script somewhere else (as a
     /// test harness or a second install does) keeps the manifest.
     #[test]
