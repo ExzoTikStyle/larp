@@ -66,6 +66,7 @@ cat > "$BIN/winetricks" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" > "$LOG/winetricks.args"
 printf '%s\n' "$WINEPREFIX" > "$LOG/winetricks.prefix"
+printf '%s|%s|%s\n' "${WINE:-unset}" "${WINESERVER:-unset}" "$(command -v wine || echo none)" > "$LOG/winetricks.wine"
 if IFS= read -r line; then
   printf 'open: %s\n' "$line" > "$LOG/winetricks.stdin"
 else
@@ -232,6 +233,30 @@ for sig in HUP:129 TERM:143; do
   assert_eq "$sig_name during the repair: the log is byte for byte the original" "identical" "$(same "$WORK/before-signal-$sig_name" "$PFX/winetricks.log")"
   assert_eq "$sig_name during the repair: no copy of the log is left behind" "0" "$(leftovers)"
 done
+
+# --- 5: winetricks runs Proton's Wine ---------------------------------------
+
+# The private PATH has no wine, as on Bazzite or SteamOS (#6851): winetricks
+# must be handed the Proton's own wine and wineserver, and find them on PATH.
+mkdir -p "$WORK/proton/files/bin"
+for tool in wine wineserver; do
+  printf '#!/usr/bin/env bash\n' > "$WORK/proton/files/bin/$tool"
+  chmod +x "$WORK/proton/files/bin/$tool"
+done
+PB="$WORK/proton/files/bin"
+prefix proton-wine nodll
+run_setup proton-wine --
+assert_eq "Proton's Wine: setup succeeds" "0" "$RC"
+assert_eq "Proton's Wine: winetricks gets Proton's wine and wineserver, first on PATH" \
+  "$PB/wine|$PB/wineserver|$PB/wine" "$(cat "$LOG/winetricks.wine" 2>/dev/null)"
+
+# A WINE the user set is theirs to choose.
+prefix user-wine nodll
+run_setup user-wine WINE=/opt/mywine/bin/wine --
+assert_eq "user's WINE: setup succeeds" "0" "$RC"
+assert_eq "user's WINE: kept, and Proton's Wine is not added" \
+  "/opt/mywine/bin/wine|unset|none" "$(cat "$LOG/winetricks.wine" 2>/dev/null)"
+rm -rf "$WORK/proton/files"
 
 if [[ "$FAILED" -ne 0 ]]; then
   printf '\nsetup-d3dcompiler: FAILED\n' >&2

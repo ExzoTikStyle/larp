@@ -191,8 +191,21 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
       sed -i '/^d3dcompiler_47$/d' "$wt_log"
     fi
     # Unattended mode can accept a checksum mismatch. Decline prompts via EOF.
+    # Proton made the prefix, so winetricks runs Proton's Wine on it. Left to
+    # itself it looks for wine and wineserver on PATH, which Bazzite and
+    # SteamOS do not have, and a system Wine of another version would update
+    # Proton's prefix (#6851). A WINE set by the user is kept.
+    wt_env=(WINEPREFIX="$WINEPREFIX/pfx")
+    if [[ -z "${WINE:-}" ]]; then
+      for wt_bin in "$PROTON_DIR/files/bin" "$PROTON_DIR/dist/bin"; do
+        if [[ -x "$wt_bin/wine" && -x "$wt_bin/wineserver" ]]; then
+          wt_env+=(WINE="$wt_bin/wine" WINESERVER="$wt_bin/wineserver" PATH="$wt_bin:$PATH")
+          break
+        fi
+      done
+    fi
     wt_status=0
-    WINEPREFIX="$WINEPREFIX/pfx" winetricks d3dcompiler_47 </dev/null || wt_status=$?
+    env "${wt_env[@]}" winetricks d3dcompiler_47 </dev/null || wt_status=$?
     if [[ -n "$wt_log_saved" ]]; then
       if [[ "$wt_status" -ne 0 ]]; then
         wt_log_restore
