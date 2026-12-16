@@ -24,7 +24,8 @@ struct Fields {
     compare: u32,
     min_lod: f32,
     max_lod: f32,
-    bias: f32,
+    /// LOD bias, then secondary bias.
+    bias: [f32; 2],
     border: [f32; 4],
 }
 
@@ -68,12 +69,7 @@ impl Fields {
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias
-                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
+            MipLODBias: lod_bias(self.bias),
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
@@ -144,6 +140,26 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Sums the console's two LOD bias words into the one host bias. Both bias
+/// the LOD, and a title may set either alone: an upscaler's bias can sit in
+/// the secondary word with the first at zero. A `NaN` word counts as no bias,
+/// so it cannot wipe out the other; a sum with no value (opposite infinities)
+/// is no bias; the sum clamps to the host D3D12 range.
+///
+/// Deliberate deviation from RDNA's 6-bit `s1.4` (`[-2.0, 1.9375]`) secondary
+/// register field: the secondary word is not pre-clamped to that range so
+/// aggressive upscaling modes such as Ultra Performance (`log2(1/3) - 1`) keep
+/// their full PC mip bias within D3D12's `[-16.0, 15.99]` range.
+fn lod_bias([primary, secondary]: [f32; 2]) -> f32 {
+    let word = |bias: f32| if bias.is_nan() { 0.0 } else { bias };
+    let sum = word(primary) + word(secondary);
+    if sum.is_nan() {
+        0.0
+    } else {
+        sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+    }
+}
+
 /// Sanitizes a border color component for D3D12, replacing `NaN` with `0.0` and clamping to `[0.0, 1.0]`.
 fn border_component(value: f32) -> f32 {
     if value.is_nan() {
@@ -172,7 +188,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: [f(11), f(12)],
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -416,6 +432,44 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    /// The host bias for a description whose LOD bias word is `primary` and
+    /// secondary bias word is `secondary`, every other word left at zero.
+    fn summed_bias(primary: f32, secondary: f32) -> f32 {
+        let mut w = [0u32; 27];
+        w[11] = primary.to_bits();
+        w[12] = secondary.to_bits();
+        console(&w, true).MipLODBias
+    }
+
+    #[test]
+    fn both_lod_bias_words_add_into_the_host_bias() {
+        // An upscaler at half the output size per axis asks for
+        // log2(1/2) - 1 = -2 in the secondary word alone.
+        assert_eq!(summed_bias(0.0, -2.0), -2.0);
+        // The primary word alone keeps its meaning.
+        assert_eq!(summed_bias(0.75, 0.0), 0.75);
+        // Both words set: 0.5 + -1.5.
+        assert_eq!(summed_bias(0.5, -1.5), -1.0);
+        // A sum past the host range clamps to its D3D12 limits (-16, 15.99),
+        // even when each word alone is inside it.
+        assert_eq!(summed_bias(-10.0, -10.0), D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(summed_bias(10.0, 10.0), D3D12_MIP_LOD_BIAS_MAX);
+        assert_eq!(summed_bias(f32::INFINITY, 1.0), D3D12_MIP_LOD_BIAS_MAX);
+        assert_eq!(summed_bias(-1.0, f32::NEG_INFINITY), D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(summed_bias(f32::MAX, f32::MAX), D3D12_MIP_LOD_BIAS_MAX);
+    }
+
+    #[test]
+    fn a_nan_lod_bias_word_drops_out_of_the_sum() {
+        // A NaN word counts as no bias; the other word still applies.
+        assert_eq!(summed_bias(f32::NAN, -1.5), -1.5);
+        assert_eq!(summed_bias(0.25, f32::NAN), 0.25);
+        assert_eq!(summed_bias(f32::NAN, f32::NAN), 0.0);
+        // Opposite infinities have no sum (NaN): no bias.
+        assert_eq!(summed_bias(f32::INFINITY, f32::NEG_INFINITY), 0.0);
+        assert_eq!(summed_bias(f32::NEG_INFINITY, f32::INFINITY), 0.0);
     }
 
     #[test]
