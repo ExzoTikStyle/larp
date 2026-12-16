@@ -45,7 +45,7 @@
 //! axes after them are not read.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource};
@@ -54,6 +54,11 @@ use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGI
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
+
+/// The effect's name in log lines, and the variable that pins its provider
+/// version ([`ffx::resolve_version_override`]).
+const LABEL: &str = "FSR frame generation";
+const VERSION_VAR: &str = "LARP_FSR_FG_VERSION";
 
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
@@ -274,6 +279,21 @@ impl Drop for Context {
     }
 }
 
+/// The frame's depth and motion vectors as the preparation names them. They
+/// are our copies, of the host textures' own formats, and the title's
+/// description of them is not at hand: a typeless one is named by the view
+/// its slot reads ([`ffx::resolve_typeless_format`]).
+fn inputs(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> [Resource; 2] {
+    [(depth, ffx::Slot::Depth), (vectors, ffx::Slot::MotionVectors)]
+        .map(|(texture, slot)| ffx::resource_with_format(texture, ffx::STATE_COMPUTE_READ, 0, slot))
+}
+
+/// A picture in `state`, by the swap chain's `format` where its texture is
+/// typeless.
+fn picture(texture: &ID3D12Resource, state: u32, format: DXGI_FORMAT) -> Resource {
+    ffx::resource_with_format(texture, state, ffx::surface_format(format), ffx::Slot::Color)
+}
+
 /// What one generation is given.
 pub(crate) struct Frame<'a> {
     /// The swap chain the pictures are shown on.
@@ -341,9 +361,9 @@ impl Context {
         } else {
             Vec::new()
         };
-        let requested = std::env::var("LARP_FSR_FG_VERSION").ok();
-        let pinned = resolve_fg_version_override(library, requested.as_deref(), &offered);
-        let mut handle = create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
+        let requested = std::env::var(VERSION_VAR).ok();
+        let pinned = ffx::resolve_version_override(LABEL, VERSION_VAR, library, requested.as_deref(), &offered);
+        let mut handle = ffx::create_context_with_fallback(LABEL, VERSION_VAR, library, pinned.as_ref(), &offered, |override_id| {
             let mut ov = override_id.map(|id| ffx::OverrideVersion {
                 header: Header::new(ffx::OVERRIDE_VERSION),
                 version: id,
@@ -386,7 +406,7 @@ impl Context {
         let hudless = if proxy {
             Resource::NONE
         } else {
-            f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ))
+            f.hudless.map_or(Resource::NONE, |t| picture(t, ffx::STATE_COMPUTE_READ, f.format))
         };
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION), swap_chain: f.swap_chain,
@@ -401,17 +421,34 @@ impl Context {
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
-        let frame_ms = if f.frame_ms.is_finite() { f.frame_ms.clamp(0.1, 250.0) } else { 16.667 };
+        let (frame_ms, odd_frame_ms) = ffx::sanitize_frame_ms(f.frame_ms);
+        let (vectors_scale, odd_scale) = ffx::sanitize_motion_scale(f.vectors_scale);
+        let (jitter, odd_jitter) = ffx::sanitize_jitter(f.jitter);
+        // ([`flags`] never says the far plane is infinite.)
+        let ([near, far], odd_planes) = ffx::sanitize_camera_planes(f.planes, ffx::FarPlane::Finite);
+        let (fov, odd_fov) = ffx::sanitize_fov(f.fov);
+        if odd_frame_ms || odd_scale || odd_jitter || odd_planes || odd_fov {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    frame_ms = f.frame_ms,
+                    jitter = ?f.jitter,
+                    vectors_scale = ?f.vectors_scale,
+                    planes = ?f.planes,
+                    fov = f.fov,
+                    "FSR frame generation: a frame time, jitter, motion vector scale, plane distance or field of view was not finite or out of range; defaults used in its place (said once)"
+                );
+            }
+        }
+        let [depth, vectors] = inputs(f.depth, f.vectors);
         let prepare = Prepare {
             header: Header::new(match self.library {
                 ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
                 ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
             }),
-            frame, flags, list: list.as_raw(), render: f.render, jitter: f.jitter,
-            vectors_scale: f.vectors_scale.map(|v| if v == 0.0 || !v.is_finite() { 1.0 } else { v }),
-            frame_ms, reset: f.reset, near: f.planes[0], far: f.planes[1], fov: f.fov, meters: 0.0,
-            depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
-            vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
+            frame, flags, list: list.as_raw(), render: f.render, jitter, vectors_scale,
+            frame_ms, reset: f.reset, near, far, fov, meters: 0.0,
+            depth, vectors,
             position: f.position, up: f.up, right: f.right, forward: f.forward,
         };
         // SAFETY: as above; an open list of ours and live textures.
@@ -431,12 +468,12 @@ impl Context {
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
         let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
+        outputs[0] = picture(output, ffx::STATE_UNORDERED_ACCESS, f.format);
         let hdr = hdr(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
-            picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
+            picture: picture(f.picture, ffx::STATE_COMPUTE_READ, f.format),
             outputs,
             count: 1,
             reset: f.reset,
@@ -453,128 +490,6 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
-    }
-}
-
-fn parse_version_tuple(name: &str) -> Vec<u32> {
-    name.trim()
-        .split('.')
-        .map(|part| part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
-        .collect()
-}
-
-fn version_matches(requested: &str, offered: &str) -> bool {
-    let req = requested.trim();
-    let off = offered.trim();
-    if req.is_empty() {
-        return false;
-    }
-    off.eq_ignore_ascii_case(req)
-        || (off.len() > req.len()
-            && off.get(..req.len()).is_some_and(|p| p.eq_ignore_ascii_case(req))
-            && off.as_bytes().get(req.len()) == Some(&b'.'))
-}
-
-/// Resolves `LARP_FSR_FG_VERSION` against AMD's offered frame-generation providers.
-/// Ignored on non-AMD runtimes (e.g. DittoSR).
-fn resolve_fg_version_override(
-    library: ffx::Library,
-    requested: Option<&str>,
-    offered: &[(u64, String)],
-) -> Option<(u64, String)> {
-    if library != ffx::Library::Amd {
-        return None;
-    }
-    let req = requested.map(str::trim).filter(|s| !s.is_empty())?;
-    let best = offered
-        .iter()
-        .filter(|(_, name)| version_matches(req, name))
-        .max_by(|(_, a), (_, b)| parse_version_tuple(a).cmp(&parse_version_tuple(b)))
-        .cloned();
-    if let Some((id, name)) = best {
-        tracing::info!(requested = req, selected = %name, id, "FSR frame generation: LARP_FSR_FG_VERSION selected provider");
-        Some((id, name))
-    } else {
-        let list = offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
-        tracing::warn!(
-            requested = req,
-            offered = %list,
-            "FSR frame generation: LARP_FSR_FG_VERSION matched no offered provider; using runtime default"
-        );
-        None
-    }
-}
-
-/// Returns older offered AMD FG providers in descending version order, skipping
-/// the highest (default) provider already tried by an unpinned create call.
-fn fallback_fg_providers(offered: &[(u64, String)]) -> Vec<(u64, String)> {
-    if offered.len() <= 1 {
-        return Vec::new();
-    }
-    let mut sorted = offered.to_vec();
-    sorted.sort_by(|(_, a), (_, b)| parse_version_tuple(b).cmp(&parse_version_tuple(a)));
-    sorted.into_iter().skip(1).collect()
-}
-
-/// Attempts context creation with either a pinned `LARP_FSR_FG_VERSION` provider
-/// (retrying once unpinned on failure) or the runtime default (automatically
-/// falling back to older offered AMD FG providers on creation failure).
-fn create_fg_context_with_fallback<T, F>(
-    library: ffx::Library,
-    pinned: Option<&(u64, String)>,
-    offered: &[(u64, String)],
-    mut try_create: F,
-) -> Result<T, String>
-where
-    F: FnMut(Option<u64>) -> Result<T, String>,
-{
-    if library != ffx::Library::Amd {
-        return try_create(None);
-    }
-    if let Some((id, name)) = pinned {
-        match try_create(Some(*id)) {
-            Ok(ctx) => return Ok(ctx),
-            Err(err) => {
-                tracing::warn!(
-                    provider = %name,
-                    id,
-                    %err,
-                    "FSR frame generation: pinned LARP_FSR_FG_VERSION provider failed; retrying unpinned"
-                );
-                return try_create(None);
-            }
-        }
-    }
-    match try_create(None) {
-        Ok(ctx) => Ok(ctx),
-        Err(first_err) => {
-            let fallbacks = fallback_fg_providers(offered);
-            if fallbacks.is_empty() {
-                return Err(first_err);
-            }
-            tracing::warn!(
-                err = %first_err,
-                "FSR frame generation: default provider failed context creation; trying older offered providers"
-            );
-            let mut last_err = first_err;
-            for (id, name) in fallbacks {
-                match try_create(Some(id)) {
-                    Ok(ctx) => {
-                        tracing::info!(
-                            provider = %name,
-                            id,
-                            "FSR frame generation: fallback provider succeeded"
-                        );
-                        return Ok(ctx);
-                    }
-                    Err(err) => {
-                        tracing::warn!(provider = %name, id, %err, "FSR frame generation: fallback provider failed");
-                        last_err = err;
-                    }
-                }
-            }
-            Err(last_err)
-        }
     }
 }
 
@@ -891,80 +806,86 @@ impl Drop for Proxy {
 mod tests {
     use super::*;
 
-    #[test]
-    fn resolve_fg_version_override_picks_newest_matching_amd_provider() {
-        let offered = vec![
-            (1, "2.3.4".to_owned()),
-            (2, "3.1.4".to_owned()),
-            (3, "3.1.6".to_owned()),
-            (4, "4.0.1".to_owned()),
-            (5, "4.1.2".to_owned()),
-        ];
-
-        assert_eq!(
-            resolve_fg_version_override(ffx::Library::Amd, Some("3.1"), &offered),
-            Some((3, "3.1.6".to_owned()))
-        );
-        assert_eq!(
-            resolve_fg_version_override(ffx::Library::Amd, Some("4"), &offered),
-            Some((5, "4.1.2".to_owned()))
-        );
-        assert_eq!(
-            resolve_fg_version_override(ffx::Library::Amd, Some("4.0.1"), &offered),
-            Some((4, "4.0.1".to_owned()))
-        );
-        // Must not match "3.1" against "3.10.0" or unknown prefix
-        assert_eq!(
-            resolve_fg_version_override(ffx::Library::Amd, Some("3.1"), &[(9, "3.10.0".to_owned())]),
-            None
-        );
-        assert_eq!(
-            resolve_fg_version_override(ffx::Library::Amd, Some("9.9"), &offered),
-            None
-        );
-        // Non-AMD runtimes ignore LARP_FSR_FG_VERSION
-        assert_eq!(
-            resolve_fg_version_override(ffx::Library::Ditto, Some("3.1"), &offered),
-            None
-        );
+    /// A 64x64 texture of `format` on the machine's device, else on the
+    /// software one; none where there is neither.
+    fn texture(format: DXGI_FORMAT, flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) -> Option<ID3D12Resource> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation, into an out pointer of ours.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            // SAFETY: plain queries and creation, as above.
+            unsafe {
+                let warp: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter().ok()?;
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            }
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a live device and a description that outlives the call.
+        unsafe { device?.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
+            .unwrap_or_else(|e| panic!("a texture of {format:?}: {e}"));
+        made
     }
 
+    /// The frame's copies are typeless where the title's host textures are,
+    /// and reach the preparation under the format their slot is read in.
     #[test]
-    fn create_fg_context_falls_back_from_default_to_older_providers_in_order() {
-        let offered = vec![
-            (10, "2.3.4".to_owned()),
-            (30, "4.0.1".to_owned()),
-            (20, "3.1.6".to_owned()),
-        ];
-        let mut tried = Vec::new();
-        let res = create_fg_context_with_fallback(ffx::Library::Amd, None, &offered, |ov| {
-            tried.push(ov);
-            match ov {
-                None => Err("FidelityFX 6".to_owned()),
-                Some(20) => Ok("ctx-3.1.6"),
-                other => Err(format!("unexpected {other:?}")),
-            }
-        });
-        assert_eq!(res.as_deref(), Ok("ctx-3.1.6"));
-        // Default (None) failed -> tried 3.1.6 (id 20) next and succeeded.
-        assert_eq!(tried, vec![None, Some(20)]);
+    fn typeless_inputs_reach_the_preparation_typed() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL as DEPTH_STENCIL, D3D12_RESOURCE_FLAG_NONE as NONE};
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        // `FfxApiSurfaceFormat` (ffx_api_types.h): R16G16B16A16_FLOAT 4,
+        // R32G32_FLOAT 6, R32_UINT 8, R16G16_FLOAT 18, R16_UNORM 23,
+        // R32_FLOAT 28.
+        for (depth, want_depth, vectors, want_vectors) in [
+            (DXGI_FORMAT_R32_TYPELESS, 28, DXGI_FORMAT_R16G16_TYPELESS, 18),
+            (DXGI_FORMAT_R32G8X24_TYPELESS, 28, DXGI_FORMAT_R16G16B16A16_TYPELESS, 4),
+            (DXGI_FORMAT_R24G8_TYPELESS, 8, DXGI_FORMAT_R32G32_TYPELESS, 6),
+            (DXGI_FORMAT_R16_TYPELESS, 23, DXGI_FORMAT_R16G16_FLOAT, 18),
+            (DXGI_FORMAT_D32_FLOAT, 28, DXGI_FORMAT_R16G16B16A16_FLOAT, 4),
+        ] {
+            let (Some(d), Some(v)) = (texture(depth, DEPTH_STENCIL), texture(vectors, NONE)) else {
+                eprintln!("skipped: no D3D12 device, not even the software one");
+                return;
+            };
+            let got = inputs(&d, &v);
+            assert_eq!(got.map(|r| r.description.format), [want_depth, want_vectors], "{depth:?} and {vectors:?}");
+            assert_eq!(got.map(|r| r.resource), [d.as_raw(), v.as_raw()]);
+            assert_eq!(got.map(|r| r.state), [ffx::STATE_COMPUTE_READ; 2]);
+        }
     }
 
+    /// A typeless picture is named by the swap chain's format, a typed one
+    /// keeps its own.
     #[test]
-    fn create_fg_context_pinned_override_retries_unpinned_on_failure() {
-        let offered = vec![(20, "3.1.6".to_owned()), (30, "4.0.1".to_owned())];
-        let pinned = (30, "4.0.1".to_owned());
-        let mut tried = Vec::new();
-        let res = create_fg_context_with_fallback(ffx::Library::Amd, Some(&pinned), &offered, |ov| {
-            tried.push(ov);
-            match ov {
-                Some(30) => Err("FidelityFX 6".to_owned()),
-                None => Ok("ctx-default"),
-                _ => Err("other".to_owned()),
-            }
-        });
-        assert_eq!(res.as_deref(), Ok("ctx-default"));
-        assert_eq!(tried, vec![Some(30), None]);
+    fn a_typeless_picture_takes_the_swap_chains_format() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE as NONE;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        // R16G16B16A16_FLOAT 4, R8G8B8A8_UNORM 10, R10G10B10A2_UNORM 17.
+        for (made, shown, want) in [
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, 10),
+            (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, 17),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+        ] {
+            let Some(t) = texture(made, NONE) else {
+                eprintln!("skipped: no D3D12 device, not even the software one");
+                return;
+            };
+            assert_eq!(picture(&t, ffx::STATE_COMPUTE_READ, shown).description.format, want, "{made:?} shown as {shown:?}");
+        }
     }
 
     #[test]

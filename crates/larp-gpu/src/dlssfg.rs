@@ -1691,6 +1691,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     PENDING_ANY.store(true, Relaxed);
 }
 
+/// Test seam: whether `d`'s forwarded camera planes, field of view and depth
+/// direction match `camera` under [`View::of_dispatch`].
+#[cfg(test)]
+pub(crate) fn dispatched_matches_camera(camera: &Camera, d: &Dispatched) -> bool {
+    View::of_dispatch(camera, d.planes, d.fov, d.depth_inverted).is_some()
+}
+
 /// Remove only the dispatch recorded on this list.
 pub(super) fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
     let index = pending.iter().position(|(key, _)| *key == list)?;
@@ -2025,6 +2032,10 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
 
+/// A far plane from here on is at infinity: the projections leave it out, and
+/// the far distance that goes with them is this one, which is finite.
+const FAR_LIMIT: f32 = 1e30;
+
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
@@ -2052,6 +2063,13 @@ impl View {
 
     /// [`View::of`], from what it reads of the dispatch: its two planes, its
     /// field of view in radians and whether its depth is inverted.
+    ///
+    /// The dispatch names the camera's projection when its near plane, its
+    /// far plane and its field of view are each the record's to a thousandth.
+    /// A far plane at infinity ([`FAR_LIMIT`]) is the record's only if the
+    /// record's is there too, and the projection is then the one without a
+    /// far plane. A dispatch with a plane or a field of view no projection
+    /// has (not a number, not positive, half a turn or more) names none.
     fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
@@ -2068,16 +2086,23 @@ impl View {
         }
         // Whichever way round the record has them (the title swaps the
         // dispatch's two when its depth is inverted).
-        let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
+        let distance = |v: f32| if v >= FAR_LIMIT { f64::INFINITY } else { f64::from(v) };
+        let (near, far) = (distance(camera.near.min(camera.far)), distance(camera.near.max(camera.far)));
         let fov = f64::from(camera.fov_degrees).to_radians();
         let aspect = f64::from(camera.aspect);
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        if !(near > 0.0 && far > near && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+            return None;
+        }
+        // (`min` and `max` below pass over a NaN, so it is refused first.)
+        let dispatch_fov = f64::from(dispatch_fov);
+        if !(planes.iter().all(|&p| p > 0.0) && dispatch_fov > 0.0 && dispatch_fov < std::f64::consts::PI) {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
+        let (least, most) = (distance(planes[0].min(planes[1])), distance(planes[0].max(planes[1])));
+        // (Infinity is close to itself alone: a share of it bounds nothing.)
+        let close = |a: f64, b: f64| a == b || (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).min(f64::MAX);
+        if !(close(near, least) && close(far, most) && close(fov, dispatch_fov)) {
             return None;
         }
         let to_world = [
@@ -2096,14 +2121,15 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if depth_inverted {
-            (near / (far - near), near * far / (far - near))
-        } else {
-            (far / (near - far), near * far / (near - far))
+        let (a, b) = match (far.is_infinite(), depth_inverted) {
+            (false, true) => (near / (far - near), near * far / (far - near)),
+            (false, false) => (far / (near - far), near * far / (near - far)),
+            (true, true) => (0.0, near),
+            (true, false) => (-1.0, -near),
         };
         let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: (far as f32).min(FAR_LIMIT), fov: fov as f32, aspect: aspect as f32 })
     }
 
     /// This camera's clip space to `other`'s.
@@ -5992,6 +6018,92 @@ mod pacer_wait_tests {
         assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
         assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
         assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
+    }
+}
+
+#[cfg(test)]
+mod view_camera_tests {
+    use super::{Camera, FAR_LIMIT, M4, View, mul};
+
+    const NEAR: f32 = 0.2;
+    const FAR: f32 = 900.0;
+    const FOV_DEGREES: f32 = 60.0;
+    const ASPECT: f32 = 16.0 / 9.0;
+    const AT: [f32; 3] = [10.0, 2.0, -5.0];
+
+    fn camera() -> Camera {
+        Camera {
+            matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [AT[0], AT[1], AT[2], 1.0]],
+            near: NEAR,
+            far: FAR,
+            fov_degrees: FOV_DEGREES,
+            aspect: ASPECT,
+        }
+    }
+
+    fn depth(view: &View, ahead: f32) -> f64 {
+        let p = [f64::from(AT[0]), f64::from(AT[1]), f64::from(AT[2] - ahead), 1.0];
+        let through = |m: &M4, v: [f64; 4]| [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum::<f64>());
+        let clip = through(&view.to_clip, through(&view.from_world, p));
+        clip[2] / clip[3]
+    }
+
+    #[test]
+    fn a_field_of_view_no_projection_has_names_no_camera() {
+        let seen = |fov: f32| View::of_dispatch(&camera(), [FAR, NEAR], fov, true).is_some();
+        assert!(seen(FOV_DEGREES.to_radians()), "positive control");
+        for fov in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -FOV_DEGREES.to_radians(), std::f32::consts::PI, 7.0] {
+            assert!(!seen(fov), "{fov}");
+        }
+    }
+
+    /// The record's two planes lie within the match's thousandth of each
+    /// other, so that a plane that is no number, which `min` and `max` pass
+    /// over, would leave the other one to match both.
+    #[test]
+    fn a_plane_that_is_no_distance_names_no_camera() {
+        let thin = Camera { near: 1.0, far: 1.0005, ..camera() };
+        let seen = |planes: [f32; 2]| View::of_dispatch(&thin, planes, FOV_DEGREES.to_radians(), true).is_some();
+        assert!(seen([1.0005, 1.0]), "positive control");
+        for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.0, -0.0, -1.0] {
+            assert!(!seen([bad, 1.0]) && !seen([1.0, bad]), "{bad}");
+        }
+        assert!(!seen([f32::NAN; 2]) && !seen([f32::INFINITY; 2]));
+    }
+
+    /// A far plane at infinity is close to no finite one: it matches only a
+    /// record that has it there too, whose projection then has none. By
+    /// hand, a point at distance z has depth near / z with inverted depth,
+    /// 1 - near / z without.
+    #[test]
+    fn an_infinite_far_plane_matches_only_an_infinite_one() {
+        let fov = FOV_DEGREES.to_radians();
+        let endless = Camera { far: f32::INFINITY, ..camera() };
+        for far in [f32::INFINITY, f32::MAX] {
+            assert!(View::of_dispatch(&camera(), [far, NEAR], fov, true).is_none(), "the record's is at {FAR}");
+            assert!(View::of_dispatch(&endless, [far, 2.0 * NEAR], fov, true).is_none(), "another near plane");
+            assert!(View::of_dispatch(&endless, [far, NEAR], 2.0 * fov, true).is_none(), "another field of view");
+            for inverted in [true, false] {
+                let planes = if inverted { [far, NEAR] } else { [NEAR, far] };
+                let view = View::of_dispatch(&endless, planes, fov, inverted).expect("the dispatch's camera");
+                assert!(view.to_clip.iter().chain(&view.from_world).flatten().all(|v| v.is_finite()));
+                for ahead in [NEAR, 2.0 * NEAR, 1e3] {
+                    let share = f64::from(NEAR) / f64::from(ahead);
+                    let want = if inverted { share } else { 1.0 - share };
+                    assert!((depth(&view, ahead) - want).abs() < 1e-4, "at {ahead}: {} for {want}", depth(&view, ahead));
+                }
+            }
+        }
+        assert!(View::of_dispatch(&endless, [FAR, NEAR], fov, true).is_none(), "the dispatch's is at {FAR}");
+        // What is handed on as the far distance stays a number, and the two
+        // projections undo each other.
+        let view = View::of_dispatch(&endless, [f32::INFINITY, NEAR], fov, true).expect("the dispatch's camera");
+        assert_eq!(view.far, FAR_LIMIT);
+        for (i, row) in mul(&view.to_clip, &view.from_clip).iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                assert!((v - f64::from(i == j)).abs() < 1e-9, "{i} {j}: {v}");
+            }
+        }
     }
 }
 

@@ -5731,6 +5731,9 @@ struct Named {
     alias_copy: AliasCopyState,
     /// Whether this list has a write or write-layout barrier for the copy.
     write: bool,
+    /// The layer took it to another layout and back inside the list
+    /// ([`HostList::note_bracket`]).
+    bracket: bool,
 }
 
 impl Named {
@@ -5743,6 +5746,7 @@ impl Named {
             write_epoch: 0,
             alias_copy: AliasCopyState::default(),
             write: false,
+            bracket: false,
         }
     }
 }
@@ -8206,9 +8210,10 @@ struct TexUse {
     /// A list writes it ([`Named`]'s); else the lists only read it or
     /// state its layout.
     write: bool,
-    /// The layer takes it to a copy layout and back behind the lists, for
-    /// the copy of a texture read back (`crate::copyback::behind`): the
-    /// one layout change that is not the title's.
+    /// The layer takes it to another layout and back behind the lists, for
+    /// the copy of a texture read back (`crate::copyback::behind`), or inside
+    /// a list ([`HostList::note_bracket`]): the layout changes that are not
+    /// the title's.
     bracket: bool,
 }
 
@@ -8261,7 +8266,9 @@ impl Touch {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                let used = t.textures.entry(key).or_insert(TexUse { write: false, bracket: false });
+                used.write |= n.write;
+                used.bracket |= n.bracket;
             }
             {
                 let deferred = list.deferred();
@@ -15539,6 +15546,14 @@ impl HostList {
             n.none[1] |= terminal;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), barrier.sub, barrier.layout[1]));
+    }
+
+    /// The layer moves `copy` to another layout and back inside the list: no
+    /// barrier of the title's says so, and the list need not write it, so the
+    /// order with another queue's lists that read it hangs on this ([`Touch`]).
+    pub(crate) fn note_bracket(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).bracket = true;
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -26712,6 +26727,43 @@ mod lazy_touch_and_submit_tests {
         assert!(!meet(&none, &write).order);
         assert!(!meet(&read, &none).order);
         assert!(!meet(&none, &none).order);
+    }
+
+    /// The layer takes a texture the list only reads to another layout and
+    /// back, inside the list (such as temporary upscaler transitions): the
+    /// list's submission is ordered against another queue's read of the
+    /// texture, even when neither side writes it.
+    #[test]
+    fn touch_orders_a_bracket_inside_a_list_against_another_queues_read() {
+        const COMPUTE_READ: u32 = 0x40;
+        let texture = crate::resource::copyback_tests::host_texture();
+        let key = std::sync::Arc::as_ptr(&texture) as usize;
+        let touch = |list: &HostList| Touch::of(&[list], None, &PreludeNotes::default(), 0);
+        let [(converts, _a), (reads, _b)] = std::array::from_fn(|_| pix_test_support::mock_host_list());
+        for list in [&converts, &reads] {
+            list.uses(std::ptr::null(), &texture, COMPUTE_READ);
+        }
+        // Read where it is, by both: nothing to order.
+        let used = |list: &HostList| touch(list).textures.get(&key).map(|u| (u.write, u.bracket));
+        assert_eq!(used(&converts), Some((false, false)));
+        assert!(!meet(&touch(&converts), &touch(&reads)).order);
+
+        converts.note_bracket(&texture);
+        assert_eq!(used(&converts), Some((false, true)));
+        assert_eq!(used(&reads), Some((false, false)));
+        assert!(meet(&touch(&converts), &touch(&reads)).order);
+        assert!(meet(&touch(&reads), &touch(&converts)).order);
+        // A later use of the list's leaves it, whichever list is looked at first.
+        converts.uses(std::ptr::null(), &texture, COMPUTE_READ);
+        for lists in [[&converts, &reads], [&reads, &converts]] {
+            let both = Touch::of(&lists, None, &PreludeNotes::default(), 0);
+            assert!(both.textures[&key].bracket && !both.textures[&key].write);
+        }
+        // It goes with the recording.
+        converts.clear();
+        assert_eq!(used(&converts), None);
+        converts.uses(std::ptr::null(), &texture, COMPUTE_READ);
+        assert_eq!(used(&converts), Some((false, false)));
     }
 
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
