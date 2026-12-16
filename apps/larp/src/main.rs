@@ -61,6 +61,73 @@ fn open_shader_replacements() -> Result<()> {
     larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
 }
 
+// Verified against bundled libmimalloc-sys-0.1.49 v3 (`mimalloc/v3/include/mimalloc.h`);
+// requires mimalloc v3 (not `v2`, where `_mi_option_last == 38`).
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: std::ffi::c_int = 40;
+const PURGE_DELAY_MS: std::ffi::c_long = 200;
+
+unsafe extern "C" {
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    #[cfg(test)]
+    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+}
+
+static MIMALLOC_TUNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn ensure_mimalloc_tuned() {
+    if MIMALLOC_TUNED.load(std::sync::atomic::Ordering::Acquire) == 2 {
+        return;
+    }
+    init_mimalloc_tuning();
+}
+
+#[cold]
+fn init_mimalloc_tuning() {
+    use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+    if MIMALLOC_TUNED.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
+        // SAFETY: `mi_option_set_default` does not allocate and preserves explicit `MIMALLOC_*` env overrides.
+        unsafe {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS);
+            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        }
+        MIMALLOC_TUNED.store(2, Release);
+    } else {
+        while MIMALLOC_TUNED.load(Acquire) != 2 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+struct TunedMiMalloc;
+
+// SAFETY: `ensure_mimalloc_tuned` completes before delegating to `mimalloc::MiMalloc`, whose `GlobalAlloc` contract is preserved.
+unsafe impl std::alloc::GlobalAlloc for TunedMiMalloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.alloc(layout) }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+    }
+}
+
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the
@@ -73,13 +140,12 @@ fn open_shader_replacements() -> Result<()> {
 /// no fixed address, only a hint from 2 TiB up that falls back to an
 /// address the OS picks when that range is taken, so its blocks normally
 /// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// guarantee. `TunedMiMalloc` sets defaults `MI_OPTION_PURGE_DELAY = 200` ms
+/// and `MI_OPTION_PAGE_COMMIT_ON_DEMAND = 1` before the first allocation
+/// (while preserving explicit `MIMALLOC_*` environment overrides).
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: TunedMiMalloc = TunedMiMalloc;
 
 /// In diagnostics builds every block of ours is counted on its way to
 /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
@@ -88,7 +154,7 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+static HEAP: larp_gpu::Counting<TunedMiMalloc> = larp_gpu::Counting(TunedMiMalloc);
 
 #[derive(Parser)]
 #[command(
@@ -1206,6 +1272,42 @@ mod view_limit_tests {
     fn view_limit_ignores_missing_or_invalid_values() {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mimalloc_tuning_tests {
+    use std::alloc::{GlobalAlloc, Layout};
+
+    use super::{
+        MI_OPTION_PAGE_COMMIT_ON_DEMAND, MI_OPTION_PURGE_DELAY, MIMALLOC_TUNED, PURGE_DELAY_MS, TunedMiMalloc,
+        ensure_mimalloc_tuned, mi_option_get,
+    };
+
+    #[test]
+    fn mimalloc_defaults_are_tuned_when_env_unset() {
+        ensure_mimalloc_tuned();
+        assert_eq!(MIMALLOC_TUNED.load(std::sync::atomic::Ordering::Acquire), 2);
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, PURGE_DELAY_MS);
+        }
+        if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PAGE_COMMIT_ON_DEMAND) }, 1);
+        }
+    }
+
+    #[test]
+    fn tuned_mimalloc_alloc_realloc_dealloc_roundtrip() {
+        let initial = Layout::from_size_align(64, 16).unwrap();
+        let grown = Layout::from_size_align(256, 16).unwrap();
+        unsafe {
+            let p = TunedMiMalloc.alloc_zeroed(initial);
+            assert!(!p.is_null());
+            assert!(std::slice::from_raw_parts(p, initial.size()).iter().all(|&b| b == 0));
+            let p2 = TunedMiMalloc.realloc(p, initial, grown.size());
+            assert!(!p2.is_null());
+            TunedMiMalloc.dealloc(p2, grown);
         }
     }
 }
