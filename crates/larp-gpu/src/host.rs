@@ -26679,6 +26679,12 @@ mod inline_small_copies_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn touch_orders_lists(a: &HostList, b: &HostList) -> bool {
+    let touch = |list: &HostList| Touch::of(&[list], None, &PreludeNotes::default(), 0);
+    meet(&touch(a), &touch(b)).order
+}
+
+#[cfg(test)]
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
