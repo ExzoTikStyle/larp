@@ -273,7 +273,11 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
-        let always_keep = compute || keep_graphics_pipelines();
+        let always_keep = if compute {
+            keep_compute(&self.key)
+        } else {
+            keep_graphics_pipelines()
+        };
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
@@ -1033,8 +1037,9 @@ impl SystemCommit {
 }
 
 /// Graphics pipelines kept for draws, including those retained at warmup, compute
-/// pipelines (all kept), and the graphics pipelines released as soon as
-/// made because nothing had asked ([`Pending::make`]).
+/// pipelines kept resident (all by default; previously dispatched with
+/// `LARP_KEEP_COMPUTE=dispatched`), and pipelines released as soon as made
+/// because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
@@ -1088,6 +1093,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+        } else {
+            // The next start keeps it resident under `LARP_KEEP_COMPUTE=dispatched` ([`keep_compute`]).
+            super::created::note_dispatched(&p.key);
         }
     }
     if p.made.get().is_none() {
@@ -1307,6 +1315,79 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
+}
+
+/// How compute pipelines are retained after being made (`LARP_KEEP_COMPUTE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepCompute {
+    /// Keep every compute pipeline resident once made (the default).
+    All,
+    /// Keep only compute pipelines dispatched in earlier runs (`created::dispatched`).
+    Dispatched,
+}
+
+/// The words `LARP_KEEP_COMPUTE` takes.
+const KEEP_COMPUTE_WORDS: [&str; 2] = ["all", "dispatched"];
+
+/// Parses `LARP_KEEP_COMPUTE`: `dispatched` selects selective retention;
+/// unset, empty, `all`, or any unknown value (with a warning via
+/// `larp_core::switch::word_in`) keeps every compute pipeline.
+fn parse_keep_compute(value: Option<&std::ffi::OsStr>) -> KeepCompute {
+    match larp_core::switch::word_in("LARP_KEEP_COMPUTE", value, &KEEP_COMPUTE_WORDS) {
+        Some("dispatched") => KeepCompute::Dispatched,
+        _ => KeepCompute::All,
+    }
+}
+
+/// Whether a compute pipeline with `key` is kept resident once made, given the
+/// parsed `LARP_KEEP_COMPUTE` mode, whether dispatches wait in full
+/// ([`waits_for_all`]), and the keys of compute pipelines dispatched in earlier
+/// runs (`listed`).
+///
+/// Falls back to keeping every compute pipeline when `mode` is `All`, when
+/// full waits are disabled, or when `listed` is empty (first run, or missing,
+/// unreadable, or corrupt history).
+fn keep_compute_for(mode: KeepCompute, waits_for_all: bool, listed: &HashSet<String>, key: &str) -> bool {
+    match mode {
+        KeepCompute::All => true,
+        KeepCompute::Dispatched => !waits_for_all || listed.is_empty() || listed.contains(key),
+    }
+}
+
+/// Whether a compute pipeline is kept from its making on. Every one, unless
+/// `LARP_KEEP_COMPUTE=dispatched`: then only the ones dispatches of earlier
+/// runs asked for (`created::dispatched`), every one while none is listed, and
+/// only while a dispatch waits for a pipeline being made ([`waits_for_all`]).
+/// The rest are made for their blob and released, or passed over where the blob
+/// is on disk; a dispatch that asks for one waits while it is made again from
+/// its blob (dispatches are [`Pending::lasting`]) and lists it for the next
+/// start.
+fn keep_compute(key: &str) -> bool {
+    static MODE: OnceLock<KeepCompute> = OnceLock::new();
+    static LISTED: OnceLock<HashSet<String>> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = parse_keep_compute(std::env::var_os("LARP_KEEP_COMPUTE").as_deref());
+        if mode == KeepCompute::Dispatched {
+            tracing::info!(
+                waits = waits_for_all(),
+                "pipelines: only compute pipelines dispatched in earlier runs are kept once made, while dispatches wait \
+                 for theirs (LARP_KEEP_COMPUTE=dispatched)"
+            );
+        }
+        mode
+    });
+    if mode == KeepCompute::All || !waits_for_all() {
+        return true;
+    }
+    let listed = LISTED.get_or_init(|| {
+        let listed = super::created::dispatched();
+        tracing::info!(
+            count = listed.len(),
+            "pipelines: compute pipelines dispatched in earlier runs (LARP_KEEP_COMPUTE)"
+        );
+        listed
+    });
+    keep_compute_for(mode, true, listed, key)
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -8953,6 +9034,135 @@ mod tests {
             ran += 1;
         });
         assert_eq!(ran, 2);
+    }
+
+    #[test]
+    fn keep_compute_switch_parsing_defaults_to_all_and_accepts_dispatched() {
+        use std::ffi::OsStr;
+        let parse = |v: Option<&str>| parse_keep_compute(v.map(OsStr::new));
+
+        for all in [None, Some(""), Some("  "), Some("all"), Some(" ALL "), Some("0"), Some("1"), Some("bogus")] {
+            assert_eq!(parse(all), KeepCompute::All, "{all:?} must keep all compute pipelines");
+        }
+        for dispatched in ["dispatched", "DISPATCHED", " dispatched ", "Dispatched\r"] {
+            assert_eq!(
+                parse(Some(dispatched)),
+                KeepCompute::Dispatched,
+                "{dispatched:?} must enable selective compute retention"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let non_utf16 = std::ffi::OsString::from_wide(&[0x64, 0xD800]);
+            assert_eq!(parse_keep_compute(Some(&non_utf16)), KeepCompute::All);
+        }
+    }
+
+    #[test]
+    fn keep_compute_falls_back_to_all_when_history_empty_or_full_wait_disabled() {
+        let empty = HashSet::new();
+        let populated = HashSet::from(["aa11".to_owned()]);
+
+        // Default `All` always keeps every compute pipeline.
+        assert!(keep_compute_for(KeepCompute::All, true, &populated, "aa11"));
+        assert!(keep_compute_for(KeepCompute::All, true, &populated, "unseen"));
+        assert!(keep_compute_for(KeepCompute::All, false, &populated, "unseen"));
+
+        // `Dispatched` falls back to keeping all when history is empty (missing/empty/corrupt).
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &empty, "unseen"));
+
+        // `Dispatched` falls back to keeping all when full wait (`waits_for_all`) is disabled.
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "aa11"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "unseen"));
+
+        // `Dispatched` with full wait and populated history retains only previously dispatched keys.
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &populated, "aa11"));
+        assert!(!keep_compute_for(KeepCompute::Dispatched, true, &populated, "unseen"));
+    }
+
+    #[test]
+    fn keep_compute_dispatched_warms_drops_unseen_and_reloads_on_demand() {
+        use super::super::manifest::{Mode, Warm, warm_decision};
+
+        let dispatched_pso = pending("compute", "compute-dispatched");
+        let unseen_cold = pending("compute", "compute-unseen-cold");
+        let unseen_warm = pending("compute", "compute-unseen-warm");
+        let unseen_raced = pending("compute", "compute-unseen-raced");
+        let history = HashSet::from([dispatched_pso.key().to_owned()]);
+
+        // 1. Previously dispatched compute PSO stays resident (never blob-only or skipped).
+        let keep_dispatched = keep_compute_for(KeepCompute::Dispatched, true, &history, dispatched_pso.key());
+        assert!(keep_dispatched);
+        assert!(!dispatched_pso.needs_blob_only(keep_dispatched));
+        assert_eq!(warm_decision(Mode::On, dispatched_pso.needs_blob_only(keep_dispatched), true, true), Warm::Normal);
+        dispatched_pso.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!dispatched_pso.release_if_unasked(keep_dispatched));
+
+        // 2. Unseen compute PSO without blob on disk compiles for its blob and is then released.
+        let keep_cold = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_cold.key());
+        assert!(!keep_cold);
+        assert!(unseen_cold.needs_blob_only(keep_cold));
+        unseen_cold.queue_state.store(MAKING, Ordering::Relaxed);
+        let warmed = warm_or_make(
+            false,
+            || (Some("compiled-for-blob"), false),
+            || panic!("compiled path releases after warm_or_make"),
+            || panic!("no remake"),
+        );
+        assert_eq!(warmed, Some(Some("compiled-for-blob")));
+        assert!(unseen_cold.release_if_unasked(keep_cold), "unseen compute PSO must drop after blob warmup");
+        assert!(unseen_cold.warmed.load(Ordering::Relaxed));
+        assert_eq!(unseen_cold.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(queue_skips_warmed(unseen_cold.warmed.load(Ordering::Relaxed), unseen_cold.world.load(Ordering::Relaxed)));
+
+        // 3. Unseen compute PSO on a warm run with blob on disk is passed over and dropped without compiling.
+        let keep_warm = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_warm.key());
+        assert!(!keep_warm);
+        let warming = unseen_warm.needs_blob_only(keep_warm);
+        assert!(warming);
+        let skip = warm_decision(Mode::On, warming, true, true) == Warm::Skip;
+        assert!(skip);
+        unseen_warm.queue_state.store(MAKING, Ordering::Relaxed);
+        let skipped = warm_or_make(
+            skip,
+            || panic!("warm manifest hit must not compile or describe"),
+            || unseen_warm.release_if_unasked(keep_warm),
+            || -> Option<&str> { panic!("unasked compute PSO must not remake") },
+        );
+        assert_eq!(skipped, None);
+        assert!(unseen_warm.warmed.load(Ordering::Relaxed));
+        assert_eq!(unseen_warm.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        // 4. Runtime dispatch of a released unseen compute PSO re-queues, never drops on budget,
+        //    and reloads cleanly from its warm blob without releasing again.
+        unseen_warm.asked.store(42, Ordering::Relaxed);
+        assert!(unseen_warm.lasting(), "compute dispatches are lasting and never dropped on budget");
+        assert_eq!(
+            budgeted_wait(unseen_warm.lasting(), false, NO_DROPPED_FRAME, 42, Some(Duration::from_millis(8)), false),
+            BudgetedWait::DefaultPath
+        );
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&unseen_warm, REQUESTED), Some(true));
+        let popped = queue.pop(0).expect("requested compute PSO must pop");
+        assert!(Arc::ptr_eq(&popped, &unseen_warm));
+        assert!(!unseen_warm.needs_blob_only(keep_warm), "asked compute PSO is no longer blob-only");
+        assert_eq!(warm_decision(Mode::On, unseen_warm.needs_blob_only(keep_warm), true, true), Warm::Normal);
+        assert!(!unseen_warm.release_if_unasked(keep_warm), "asked compute PSO must stay resident after reload");
+
+        // 5. Runtime dispatch racing a manifest skip refuses release and reloads immediately.
+        let keep_raced = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_raced.key());
+        assert!(!keep_raced);
+        unseen_raced.queue_state.store(MAKING, Ordering::Relaxed);
+        unseen_raced.asked.store(43, Ordering::Relaxed);
+        let reloaded = warm_or_make(
+            true,
+            || panic!("skipped before ask"),
+            || unseen_raced.release_if_unasked(keep_raced),
+            || Some("reloaded-from-blob"),
+        );
+        assert_eq!(reloaded, Some(Some("reloaded-from-blob")));
+        assert!(!unseen_raced.warmed.load(Ordering::Relaxed));
     }
 }
 

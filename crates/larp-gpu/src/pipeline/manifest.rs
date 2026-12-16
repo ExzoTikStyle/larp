@@ -63,6 +63,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
+    "LARP_KEEP_COMPUTE",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
@@ -1284,6 +1285,9 @@ mod tests {
             ("LARP_TITLE_MEMORY", "title"),
             ("LARP_SKIP_INTRO", "0"),
             ("LARP_SKIP_INTRO", "1"),
+            ("LARP_KEEP_COMPUTE", "all"),
+            ("LARP_KEEP_COMPUTE", "dispatched"),
+            ("Larp_Keep_Compute", "dispatched"),
             ("LARP_SKIP_BINK", "0"),
             ("LARP_SKIP_BINK", "all"),
         ] {
@@ -1294,7 +1298,13 @@ mod tests {
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
         // Boundary check: longer prefix-sharing names and description switches still invalidate.
-        for longer in ["LARP_OPT_COPY_BATCH_2", "LARP_SESSION_WATCH_2", "LARP_SKIP_INTRO_2", "LARP_SAFE_MODE"] {
+        for longer in [
+            "LARP_KEEP_COMPUTE_2",
+            "LARP_OPT_COPY_BATCH_2",
+            "LARP_SESSION_WATCH_2",
+            "LARP_SKIP_INTRO_2",
+            "LARP_SAFE_MODE",
+        ] {
             let mut changed = base.clone();
             changed.env.extend(blob_env([(OsString::from(longer), OsString::from("1"))].into_iter()));
             assert!(decode(&bytes, &changed.identity()).is_none(), "{longer} should change the identity");
