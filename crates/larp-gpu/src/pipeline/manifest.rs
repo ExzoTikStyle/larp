@@ -118,11 +118,13 @@ const RUNTIME_ONLY: &[&str] = &[
     // texture is made with the same description either way, so no
     // pipeline's description or translation follows from it.
     "LARP_COMMITTED_RT_PLACED_TEST",
-    // The CPU convolution reverb's bypass (`larp_hle` `dsp`) and the title's
-    // recording-thread count (`apps/larp` `subrender`): neither reaches a
-    // pipeline's description, so live A/B of either keeps the manifest.
+    // The CPU convolution reverb's bypass (`larp_hle` `dsp`), the title's
+    // recording-thread count (`apps/larp` `subrender`), and the opt-in
+    // subrender EMA scheduler (`LARP_REA_SCHED`): none reaches a pipeline's
+    // description, so live A/B keeps the warm manifest.
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_REA_SCHED",
     // The recording threads' priority (`larp-gpu` `list`): raising them
     // changes when lists are recorded, never what a pipeline's description
     // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
@@ -1460,6 +1462,27 @@ mod tests {
                 "LARP_COMMITTED_RT_PLACED_TEST={value} changed the identity"
             );
         }
+    }
+
+    /// Enabling or disabling the opt-in subrender scheduler keeps the warm
+    /// manifest: recording queue order and phase splits name no blob.
+    #[test]
+    fn rea_sched_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(
+                with(Some(("LARP_REA_SCHED", value))),
+                base,
+                "LARP_REA_SCHED={value} changed the identity"
+            );
+        }
+        assert_ne!(with(Some(("LARP_REA_SCHED_2", "1"))), base);
     }
 
     /// A test harness gives each run its own script file; the path is no input

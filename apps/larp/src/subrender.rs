@@ -48,6 +48,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, Built, By, Fill, Site, Subrender, Table};
 
+mod schedule;
+
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
@@ -780,7 +782,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
 
-    install(&LIVE, live, |live| place(live, tls))?;
+    let scheduled = schedule::requested(blake3_hex, s.run_phases);
+    install(&LIVE, live, |live| place(live, tls, scheduled))?;
+    if scheduled {
+        schedule::activate(base);
+    }
     let replayed = s.replay.len();
     tracing::info!(
         "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
@@ -816,7 +822,7 @@ fn place_viewports(
 }
 
 /// Steps 3 to 5, the count last. Individual patches cannot undo earlier ones.
-fn place(live: &Live, tls: u32) -> Result<(), String> {
+fn place(live: &Live, tls: u32, scheduled: bool) -> Result<(), String> {
     let s = live.table;
     let base = live.base;
     let threads = BUILT + live.added.len();
@@ -923,7 +929,13 @@ fn place(live: &Live, tls: u32) -> Result<(), String> {
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
+    let runner = if scheduled {
+        schedule::place(base, detour)?;
+        schedule::run as *const ()
+    } else {
+        run_phases as *const ()
+    };
+    detour("frame_run_render_phases", s.run_phases, runner as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(())
