@@ -994,6 +994,9 @@ pub(crate) fn preflight(
     if !active() {
         return Err(Fallback::Stopped);
     }
+    // Menus and loading screens may never reach admission. Let the guides
+    // go now, but keep the frame's own fallback reason if it has one.
+    let budget = convert::check_pressure(headroom);
     if !on_graphics_queue(kind) {
         return Err(Fallback::Queue);
     }
@@ -1009,6 +1012,7 @@ pub(crate) fn preflight(
     }
     let (held, reads) = readable(&bound.targets, render)?;
     place_in(list, &held, drawn_here)?;
+    budget?;
     convert::admit(render, headroom, frame)?;
     Ok(Sources {
         bound,

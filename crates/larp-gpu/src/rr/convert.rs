@@ -20,7 +20,8 @@
 //! and are taken to the unordered access layout and back around the pass.
 //!
 //! The guides are made only while the card has room for them and something
-//! besides, and go when it runs out ([`admit`]). They are made with no lock
+//! besides ([`admit`]), and go even on skipped frames when it runs out
+//! ([`check_pressure`]). They are made with no lock
 //! held, so what lets them go meanwhile also refuses the ones being made
 //! ([`GuidesState`]).
 
@@ -380,6 +381,10 @@ const ROOM_TO_KEEP: u64 = 256 << 20;
 /// Frames until guides that could not be made are tried again.
 const RETRY_AFTER: u64 = 120;
 
+fn under_pressure(headroom: Option<u64>) -> bool {
+    headroom.is_some_and(|room| room < ROOM_TO_KEEP)
+}
+
 /// The ring's slots, each free while no list holds its token: the state
 /// [`RingState::acquire`] takes a slot from, testable without a device.
 struct RingState {
@@ -489,7 +494,7 @@ impl<T: Clone> GuidesState<T> {
         let room = headroom.is_none_or(|room| room >= bytes.saturating_add(ROOM_TO_MAKE));
         match &mut self.slot {
             GuideSlot::Ready { size, .. } if *size == render => {
-                if headroom.is_some_and(|room| room < ROOM_TO_KEEP) {
+                if under_pressure(headroom) {
                     (Err(Fallback::Budget), self.release())
                 } else {
                     (Ok(()), GuideSlot::Empty)
@@ -748,6 +753,16 @@ fn guides(
     let (guides, unwanted) = kept().finish(super::active(), generation, render, frame, made);
     drop(unwanted);
     guides
+}
+
+/// Releases the cache even when this frame cannot use guides. Below the
+/// keep threshold no new set can fit either, so skip device queries.
+pub(super) fn check_pressure(headroom: Option<u64>) -> Result<(), Fallback> {
+    if under_pressure(headroom) {
+        release_targets();
+        return Err(Fallback::Budget);
+    }
+    Ok(())
 }
 
 /// Whether a pass of `frame` at `render` pixels can have its guides, with
@@ -1524,6 +1539,62 @@ mod tests {
 
     fn empty<T>(slot: &GuideSlot<T>) -> bool {
         matches!(slot, GuideSlot::Empty)
+    }
+
+    fn check_skipped_frame(kind: u32, why: Fallback) {
+        use crate::host::pix_test_support::mock_host_list;
+        use crate::resource::copyback_tests::resource_interface;
+
+        let alone = crate::rr::Alone::new();
+        alone.active();
+        let (list, _log) = mock_host_list();
+        if why == Fallback::Stale {
+            crate::rr::gbuffer::submit_for_test(SIZE, 5);
+        }
+
+        let heap = Box::into_raw(crate::descriptor::test_view_heap());
+        crate::object::add_ref(heap.cast());
+        let guides = Arc::new(GuideSet {
+            // SAFETY: the boxed test heap owns one reference above. Only its
+            // IUnknown release runs, which takes back the box on the last drop.
+            clear_heap: unsafe { ID3D12DescriptorHeap::from_raw(heap.cast()) },
+            clear_gpu: 0,
+            textures: std::array::from_fn(|_| resource_interface()),
+        });
+        let live = Arc::downgrade(&guides);
+        let (prior, _prior_log) = mock_host_list();
+        prior.hold(Box::new(Arc::clone(&guides)));
+        kept().slot = GuideSlot::Ready {
+            size: SIZE,
+            textures: guides,
+        };
+        for (room, keep) in [
+            (None, true),
+            (Some(256 * MIB), true),
+            (Some(256 * MIB - 1), false),
+        ] {
+            let result = crate::rr::preflight(&list, Some(kind), SIZE, 8, room);
+            assert_eq!(result.err(), Some(why), "headroom {room:?}");
+            assert_eq!(kept().ready(SIZE), keep, "{why:?}, headroom {room:?}");
+        }
+        assert_eq!(live.strong_count(), 1, "held by the prior list");
+        drop(prior);
+        assert!(live.upgrade().is_none(), "no cache reference left");
+    }
+
+    #[test]
+    fn skipped_frame_releases_guides_under_pressure_without_a_gbuffer() {
+        check_skipped_frame(0, Fallback::NoGbuffer);
+    }
+
+    #[test]
+    fn skipped_frame_releases_guides_under_pressure_with_a_stale_gbuffer() {
+        check_skipped_frame(0, Fallback::Stale);
+    }
+
+    #[test]
+    fn skipped_frame_releases_guides_under_pressure_on_a_compute_queue() {
+        check_skipped_frame(2, Fallback::Queue);
     }
 
     /// The caller at `SIZE` is told to make guides: for what generation.
