@@ -167,6 +167,7 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+    let _zone = larp_tracy::zone_fine!("release_held: another look at the queues waited for");
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -477,17 +478,20 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.first() {
-                    None => break,
-                    Some(Held::Wait(wait)) if !force && !wait.met() => break,
-                    Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !force => {
-                            at_value = true;
-                            break;
-                        }
-                        met => met,
-                    },
-                    Some(_) => None,
+                let met = {
+                    let _zone = larp_tracy::zone_fine!("release_held: whether the next held thing may go");
+                    match held.first() {
+                        None => break,
+                        Some(Held::Wait(wait)) if !force && !wait.met() => break,
+                        Some(Held::Value(wait)) => match value_met(wait) {
+                            None if !force => {
+                                at_value = true;
+                                break;
+                            }
+                            met => met,
+                        },
+                        Some(_) => None,
+                    }
                 };
                 match held.remove(0) {
                     Held::Wait(..) => {}
@@ -583,6 +587,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        let _zone = larp_tracy::zone_fine!("release_held: a held signal");
                         if !crate::host::late_signal(fence.as_this(), value) {
                             crate::fence::set(fence.as_this(), value);
                         }

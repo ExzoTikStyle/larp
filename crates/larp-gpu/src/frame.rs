@@ -61,6 +61,21 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 static CAP: AtomicU32 = AtomicU32::new(0);
 static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
 
+/// What the title last asked of [`set_interval`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    interval: Duration,
+    period: u32,
+    flags: u32,
+}
+
+static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
+
+/// Keeps `now` in `last`; whether it differs from what was there.
+fn asked_anew(last: &mut Option<Asked>, now: Asked) -> bool {
+    last.replace(now) != Some(now)
+}
+
 /// The interval to pace by: the cap's where there is one, else `asked`.
 /// After a change of the cap in a run, the title goes on asking for the
 /// interval it had (#3556).
@@ -104,14 +119,23 @@ pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
     length: u32,
-    _period: u32,
-    _flags: u32,
+    period: u32,
+    flags: u32,
 ) -> HRESULT {
     let interval = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let asked = Asked { interval, period, flags };
+    let anew = asked_anew(&mut ASKED.lock().unwrap_or_else(|e| e.into_inner()), asked);
+    if anew {
+        tracing::info!(
+            ?interval,
+            period,
+            flags = format_args!("{flags:#x}"),
+            "frame interval: asked by the title (period: the intervals a frame may take to the display)"
+        );
+    }
     let mut clock = clock();
     ASKED_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
     let interval = current_interval();
@@ -299,6 +323,23 @@ mod tests {
         assert_eq!(status, S_FALSE);
         assert_eq!(count, 0);
         assert_eq!(out, [0xa5; 64]);
+    }
+
+    #[test]
+    fn an_interval_asked_for_is_new_only_when_something_of_it_changed() {
+        let first = Asked { interval: SIXTIETH, period: 2, flags: 0 };
+        let mut last = None;
+        assert!(asked_anew(&mut last, first));
+        assert!(!asked_anew(&mut last, first));
+        for changed in [
+            Asked { interval: 2 * SIXTIETH, ..first },
+            Asked { period: 3, ..first },
+            Asked { flags: 1, ..first },
+        ] {
+            assert!(asked_anew(&mut last, changed), "{changed:?}");
+            assert!(!asked_anew(&mut last, changed), "{changed:?}");
+            assert!(asked_anew(&mut last, first), "back from {changed:?}");
+        }
     }
 
     #[test]

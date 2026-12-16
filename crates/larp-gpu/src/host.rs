@@ -1905,6 +1905,27 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// What dropping a reference to `resource` gives the host back: nothing while
+/// others hold it too, else the resource's own bytes (0, not known, where the
+/// host does not say).
+fn gives_back(resource: &ID3D12Resource) -> GivesBack {
+    if references(resource) > 1 {
+        return GivesBack::Nothing;
+    }
+    // SAFETY: a plain query of a live resource.
+    let desc = unsafe { resource.GetDesc() };
+    let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        desc.Width
+    } else if let Some(host) = host_if_initialized() {
+        // SAFETY: a plain query on a live device.
+        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+    } else {
+        0
+    };
+    // All ones is the host's answer to a description it refuses.
+    GivesBack::Bytes(usize::try_from(bytes).ok().filter(|&b| b != usize::MAX).unwrap_or(0))
+}
+
 /// Whether [`Host::sweep`] should run [`sweep`] before a submission starts.
 #[inline]
 fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
@@ -2299,9 +2320,34 @@ trait ReleasePayload: Send {
     fn take_prefix(&mut self, _count: usize) -> Option<Box<dyn ReleasePayload>> {
         None
     }
+
+    /// What dropping it gives back, asked once its submission has finished
+    /// ([`bury_within`]).
+    fn gives_back(&self) -> GivesBack {
+        GivesBack::AsRetired
+    }
+}
+
+/// What dropping a [`ReleasePayload`] gives back.
+enum GivesBack {
+    /// The bytes it was retired with.
+    AsRetired,
+    /// Nothing: others hold the object too, and the drop counts one down.
+    Nothing,
+    /// So many bytes (0: not known).
+    Bytes(usize),
 }
 
 impl<T: Send> ReleasePayload for [T; 1] {}
+
+/// One of several references to a host resource ([`retire_reference`]).
+struct Reference(ID3D12Resource);
+
+impl ReleasePayload for Reference {
+    fn gives_back(&self) -> GivesBack {
+        gives_back(&self.0)
+    }
+}
 
 fn release_prefix<T>(items: &mut std::vec::IntoIter<T>, count: usize) -> std::vec::IntoIter<T> {
     items.take(count).collect::<Vec<_>>().into_iter()
@@ -2326,7 +2372,8 @@ impl<A: Send + 'static, B: Send + 'static, C: Send + 'static> ReleasePayload
 
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Admission charges currently held by `larp-reaper`; batches that
-/// would push charges over `REAPER_BYTE_BUDGET` or queued items over
+/// would push charges over their caller's limit (`REAPER_BYTE_BUDGET`, or
+/// `REAPER_RELAY_BYTE_LIMIT` at a landing) or queued items over
 /// `REAPER_ENTRY_BUDGET` drop excess inline.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REAPER_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2338,11 +2385,21 @@ static REAPER_PENDING_TIMESTAMPS: Mutex<std::collections::VecDeque<(u64, std::ti
     Mutex::new(std::collections::VecDeque::new());
 
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+/// The most the reaper is charged with at a landing. Every later landing, and
+/// what the title waits for in it, stands behind a release the relay makes
+/// itself, so a landing's burst queues past [`REAPER_BYTE_BUDGET`]. Past this
+/// the relay releases after all: with the reaper kept off the processor, what
+/// waits for it may not go on growing in the card's memory.
+const REAPER_RELAY_BYTE_LIMIT: usize = 4 * REAPER_BYTE_BUDGET;
 const REAPER_ENTRY_BUDGET: usize = 4096;
+/// Objects [`bury_within`] released itself since the last [`reaper_line`], the
+/// reaper having no room for them.
+static REAPER_NO_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const MIN_ENTRY_BYTES: usize = 4096;
 // Allow at most two 32-item descriptor bursts across queued and in-flight
-// work. Charging 1 MiB per unknown item against the same budget makes sized
-// work reduce that allowance too. This limits count, not physical allocation size.
+// work within the shared budget (a landing may queue more). Charging 1 MiB per
+// unknown item against the same budget makes sized work reduce that allowance
+// too. This limits count, not physical allocation size.
 const UNKNOWN_ENTRY_BYTES: usize = REAPER_BYTE_BUDGET / 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2365,7 +2422,6 @@ fn reaper_entry_charge(entries: usize, bytes: usize) -> (usize, usize) {
     (entries, bytes.max(min_bytes))
 }
 
-#[allow(dead_code)]
 pub(crate) fn reaper_stats() -> ReaperStats {
     let pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
     let queued_entries = REAPER_ENTRIES.load(Ordering::Acquire);
@@ -2391,8 +2447,37 @@ pub(crate) fn reaper_stats() -> ReaperStats {
     }
 }
 
+/// For the frame-rate line: the objects released by the thread that buried
+/// them as the reaper had no room ([`REAPER_NO_ROOM`]); no line where none was.
+fn reaper_line() {
+    let objects = REAPER_NO_ROOM.swap(0, Ordering::Relaxed);
+    if objects == 0 {
+        return;
+    }
+    let now = reaper_stats();
+    tracing::info!(
+        "host objects let go: {objects} since the last line released by the thread that finished their submission, as \
+         the releasing thread had no room; waiting for that thread now: {} objects charged {} MB, the oldest for {} ms \
+         (at most {} objects, {} MB and {} ms so far)",
+        now.queued_entries,
+        now.accounted_bytes >> 20,
+        now.oldest_age_ms,
+        now.peak_entries,
+        now.peak_bytes >> 20,
+        now.peak_oldest_age_ms,
+    );
+}
+
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     retire_release_payload(1, bytes, [object]);
+}
+
+/// [`retire`] for one reference to a resource others may hold too (a view
+/// slot's). Only the last one's drop frees memory, and which is the last shows
+/// when the submission has finished: that one goes to the reaper with the
+/// resource's size, the others are dropped where they are found.
+pub(crate) fn retire_reference(resource: ID3D12Resource) {
+    retire_release_payload(1, 0, Reference(resource));
 }
 
 /// Retire a release-only batch after in-flight submissions, charging each item to the reaper.
@@ -2471,9 +2556,10 @@ fn reaper_try_enqueue(
     items: Vec<ReleaseEntry>,
     entries: usize,
     bytes: usize,
+    byte_limit: usize,
 ) -> EnqueueResult {
     let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
-    reaper_try_enqueue_locked(tx, &mut pending, items, entries, bytes)
+    reaper_try_enqueue_locked(tx, &mut pending, items, entries, bytes, byte_limit)
 }
 
 fn reaper_try_enqueue_locked(
@@ -2482,11 +2568,12 @@ fn reaper_try_enqueue_locked(
     items: Vec<ReleaseEntry>,
     entries: usize,
     bytes: usize,
+    byte_limit: usize,
 ) -> EnqueueResult {
     if items.is_empty() {
         return EnqueueResult::Queued;
     }
-    if entries > REAPER_ENTRY_BUDGET || bytes > REAPER_BYTE_BUDGET {
+    if entries > REAPER_ENTRY_BUDGET || bytes > byte_limit {
         return EnqueueResult::OverBudget(items);
     }
     let cur_entries = REAPER_ENTRIES.load(Ordering::Acquire);
@@ -2497,7 +2584,7 @@ fn reaper_try_enqueue_locked(
     let Some(next_bytes) = cur_bytes.checked_add(bytes) else {
         return EnqueueResult::OverBudget(items);
     };
-    if next_entries > REAPER_ENTRY_BUDGET || next_bytes > REAPER_BYTE_BUDGET {
+    if next_entries > REAPER_ENTRY_BUDGET || next_bytes > byte_limit {
         return EnqueueResult::OverBudget(items);
     }
     let seq = REAPER_PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2548,7 +2635,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<ReaperBatch>> {
                 }
                 while let Ok(batch) = rx.recv() {
                     let ReaperBatch { seq, entries, bytes, enqueued_at, items } = batch;
-                    drop(items);
+                    {
+                        let _zone = larp_tracy::zone_fine!("reaper: a batch released", "{entries} objects");
+                        drop(items);
+                    }
                     let age_ms = enqueued_at.elapsed().as_millis() as u64;
                     let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
                     REAPER_OLDEST_AGE_MS.fetch_max(age_ms, Ordering::Relaxed);
@@ -2565,14 +2655,19 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<ReaperBatch>> {
     .as_ref()
 }
 
+/// [`bury_within`] the reaper's shared budget: for the thread that submits,
+/// whose own releases are what keeps it from getting ahead of the reaper.
+fn bury(finished: u64) {
+    bury_within(finished, REAPER_BYTE_BUDGET);
+}
+
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/textures/shadows) is handed to the bounded `larp-reaper` worker when
-/// enabled and within `REAPER_BYTE_BUDGET` and `REAPER_ENTRY_BUDGET`, falling
-/// back to inline drop for over-budget excess without stalling `relay_worker`
-/// on budgeted batches.
-fn bury(finished: u64) {
+/// enabled and while the reaper's charge stays within `byte_limit` and
+/// `REAPER_ENTRY_BUDGET`, falling back to inline drop for the excess.
+fn bury_within(finished: u64, byte_limit: usize) {
     thread_local! {
         static BURY_RETIRED_SCRATCH: std::cell::RefCell<(Vec<(u64, Retired)>, Vec<(u64, Retired)>)> =
             const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
@@ -2587,7 +2682,10 @@ fn bury(finished: u64) {
             RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
         }
     }
-    done.clear();
+    if !done.is_empty() {
+        let _zone = larp_tracy::zone_fine!("bury: retired objects dropped here", "{} objects", done.len());
+        done.clear();
+    }
     BURY_RETIRED_SCRATCH.with(|c| {
         let mut slot = c.borrow_mut();
         if keep.capacity() > slot.0.capacity() {
@@ -2610,8 +2708,31 @@ fn bury(finished: u64) {
     let recycled = if release_done.is_empty() {
         release_done
     } else if crate::perf_flags::opt_release_held() && let Some(tx) = reaper_tx() {
-        bury_release_with(tx, release_done)
+        {
+            let _zone = larp_tracy::zone_fine!(
+                "bury: shared references dropped here",
+                "of {} entries",
+                release_done.len()
+            );
+            // In order, each dropped as it is found: of several references to
+            // one resource that end here, the last is then seen as such.
+            release_done.retain_mut(|entry| match entry.object.gives_back() {
+                GivesBack::AsRetired => true,
+                GivesBack::Nothing => false,
+                GivesBack::Bytes(bytes) => {
+                    entry.bytes = bytes;
+                    true
+                }
+            });
+        }
+        if release_done.is_empty() {
+            release_done
+        } else {
+            let _zone = larp_tracy::zone_fine!("bury: releases handed to the reaper", "{} entries", release_done.len());
+            bury_release_with(tx, release_done, byte_limit)
+        }
     } else {
+        let _zone = larp_tracy::zone_fine!("bury: releases dropped here, no reaper", "{} entries", release_done.len());
         release_done.clear();
         release_done
     };
@@ -2647,9 +2768,25 @@ thread_local! {
     static REAPER_SPLIT_STAMPS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Drops `excess`, which the reaper had no room for, on this thread, and
+/// counts it ([`REAPER_NO_ROOM`]). Called with no lock held.
+fn drop_excess(excess: &mut Vec<ReleaseEntry>) {
+    if excess.is_empty() {
+        return;
+    }
+    let objects = excess.iter().map(|entry| entry.entries).sum::<usize>();
+    REAPER_NO_ROOM.fetch_add(objects as u64, Ordering::Relaxed);
+    let _zone = larp_tracy::zone_fine!("bury: releases without room in the reaper dropped here", "{objects} objects");
+    excess.clear();
+}
+
+/// Hands `release_done` to the reaper behind `tx` as far as its charge stays
+/// within `byte_limit` and [`REAPER_ENTRY_BUDGET`], and drops the rest here.
+/// Gives back an empty list to use again.
 fn bury_release_with(
     tx: &std::sync::mpsc::SyncSender<ReaperBatch>,
     mut release_done: Vec<ReleaseEntry>,
+    byte_limit: usize,
 ) -> Vec<ReleaseEntry> {
     let mut batch_entries = 0usize;
     let mut batch_bytes = 0usize;
@@ -2658,11 +2795,11 @@ fn bury_release_with(
         batch_entries = batch_entries.saturating_add(e_entries);
         batch_bytes = batch_bytes.saturating_add(e_bytes);
     }
-    if batch_entries <= REAPER_ENTRY_BUDGET && batch_bytes <= REAPER_BYTE_BUDGET {
-        match reaper_try_enqueue(tx, release_done, batch_entries, batch_bytes) {
+    if batch_entries <= REAPER_ENTRY_BUDGET && batch_bytes <= byte_limit {
+        match reaper_try_enqueue(tx, release_done, batch_entries, batch_bytes, byte_limit) {
             EnqueueResult::Queued => return Vec::new(),
             EnqueueResult::ChannelRejected(mut batch) => {
-                batch.clear();
+                drop_excess(&mut batch);
                 return batch;
             }
             EnqueueResult::OverBudget(returned) => {
@@ -2671,7 +2808,7 @@ fn bury_release_with(
         }
     }
     // Partial budget admission: offload entries that fit within remaining
-    // REAPER_ENTRY_BUDGET and REAPER_BYTE_BUDGET using the same per-item
+    // REAPER_ENTRY_BUDGET and `byte_limit` using the same per-item
     // charges as the whole-batch path. Drop only over-budget excess inline.
     let mut offload = Vec::new();
     let mut inline = Vec::new();
@@ -2684,7 +2821,7 @@ fn bury_release_with(
         let mut reserved_bytes = 0usize;
         for mut entry in release_done.drain(..) {
             // As in reap_now, keep the full byte charge for a sized prefix.
-            let free_bytes = REAPER_BYTE_BUDGET.saturating_sub(cur_bytes);
+            let free_bytes = byte_limit.saturating_sub(cur_bytes);
             let unit = if entry.bytes == 0 { UNKNOWN_ENTRY_BYTES } else { MIN_ENTRY_BYTES };
             let fit = REAPER_ENTRY_BUDGET.saturating_sub(cur_entries).min(free_bytes / unit);
             if fit > 0 && fit < entry.entries && entry.bytes <= free_bytes
@@ -2705,7 +2842,7 @@ fn bury_release_with(
             if let (Some(next_entries), Some(next_bytes)) =
                 (cur_entries.checked_add(e_entries), cur_bytes.checked_add(e_bytes))
                 && next_entries <= REAPER_ENTRY_BUDGET
-                && next_bytes <= REAPER_BYTE_BUDGET
+                && next_bytes <= byte_limit
             {
                 cur_entries = next_entries;
                 cur_bytes = next_bytes;
@@ -2747,8 +2884,8 @@ fn bury_release_with(
             }
         }
     }
-    drop(rejected);
-    drop(inline);
+    drop_excess(&mut rejected);
+    drop_excess(&mut inline);
     release_done
 }
 
@@ -2778,7 +2915,8 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: Vec<T>) {
         excess.by_ref().take(entries).collect()
     };
     let entry = ReleaseEntry { at: 0, entries, bytes, object: Box::new(prefix.into_iter()) };
-    let result = reaper_try_enqueue_locked(tx, &mut pending, vec![entry], entries, charged_bytes);
+    let result =
+        reaper_try_enqueue_locked(tx, &mut pending, vec![entry], entries, charged_bytes, REAPER_BYTE_BUDGET);
     drop(pending);
     // Channel rejection and excess items must run destructors outside the lock.
     drop(result);
@@ -3366,7 +3504,7 @@ fn presents_landed(last: u64) {
     }
 }
 
-/// For the frame-rate line: [`PresentsAhead`].
+/// For the logged frame-rate line: [`PresentsAhead`].
 fn presents_ahead_line() {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
@@ -3374,7 +3512,7 @@ fn presents_ahead_line() {
         return;
     }
     let n = p.presents as f64;
-    tracing::debug!(
+    tracing::info!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
          average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
          to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
@@ -12817,7 +12955,7 @@ impl Host {
         // Until this submission has finished (it is counted started).
         for u in uploads {
             if u.own_buffer {
-                retire(u.buffer);
+                retire_reference(u.buffer);
             }
             retire(u.host);
         }
@@ -14000,7 +14138,7 @@ impl Host {
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
         if last > 0 {
-            bury(last);
+            bury_within(last, REAPER_RELAY_BYTE_LIMIT);
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -14671,10 +14809,12 @@ impl Host {
         // submissions `send` makes are not inside them.
         {
             let _zone = crate::submitzones::enter(crate::submitzones::Place::Sweep);
+            let _tracy = larp_tracy::zone_fine!("send_late: sweep");
             self.sweep(true);
         }
         let mut submitted = {
             let _zone = crate::submitzones::enter(crate::submitzones::Place::Lock);
+            let _tracy = larp_tracy::zone_fine!("send_late: the submission lock");
             self.lock_submission(prep)
         };
         let n_lists = send(&mut submitted);
@@ -15243,10 +15383,19 @@ impl Host {
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
-        crate::descriptor::make_waiting();
+        {
+            let _zone = larp_tracy::zone_fine!("make_waiting: slots of textures made late");
+            crate::descriptor::make_waiting();
+        }
         // The title's freed view slots whose lists have finished go back to its pool.
-        crate::slotfree::send();
-        let this_submission = active.advance_started();
+        {
+            let _zone = larp_tracy::zone_fine!("make_waiting: freed view slots given back");
+            crate::slotfree::send();
+        }
+        let this_submission = {
+            let _zone = larp_tracy::zone_fine!("make_waiting: the submission counted as started");
+            active.advance_started()
+        };
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -15257,7 +15406,10 @@ impl Host {
         if queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
         }
-        let floor = self.title_ordered(queue, after);
+        let floor = {
+            let _zone = larp_tracy::zone_fine!("make_waiting: the order between host queues");
+            self.title_ordered(queue, after)
+        };
         crate::queues::submitted(queue);
         // A title list with a wait for earlier work (its setup lists): the
         // submission goes behind everything submitted before it on both
@@ -15279,7 +15431,10 @@ impl Host {
         // every list of this submission.
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
-        crate::shadow::preparing(this_submission);
+        {
+            let _zone = larp_tracy::zone_fine!("make_waiting: ranges shaders write counted");
+            crate::shadow::preparing(this_submission);
+        }
         #[cfg(feature = "diagnostics")]
         let (lock, before) = prep.diagnostic_us(std::time::Instant::now());
         #[cfg(feature = "diagnostics")]
@@ -20088,6 +20243,81 @@ impl Headline {
     }
 }
 
+/// The times between presents of one logged line, in microseconds
+/// ([`Meter::intervals_line`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Intervals {
+    count: usize,
+    shortest: u32,
+    median: u32,
+    p95: u32,
+    p99: u32,
+    longest: u32,
+    total: u64,
+    /// The change from one time to the next: none with one time alone.
+    change: Option<IntervalChange>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IntervalChange {
+    median: u32,
+    p95: u32,
+    largest: u32,
+}
+
+impl Intervals {
+    /// The figures of `times`, which are sorted here; `None` without any. One
+    /// time alone has figures too: a present that took as long as the line's
+    /// whole stretch is the only one in it.
+    fn of(times: &mut [u32]) -> Option<Intervals> {
+        let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+        times.sort_unstable();
+        steps.sort_unstable();
+        let times: &[u32] = times;
+        let at = |sorted: &[u32], share: f64| sorted[((sorted.len() - 1) as f64 * share).round() as usize];
+        let (&shortest, &longest) = (times.first()?, times.last()?);
+        Some(Intervals {
+            count: times.len(),
+            shortest,
+            median: at(times, 0.5),
+            p95: at(times, 0.95),
+            p99: at(times, 0.99),
+            longest,
+            total: times.iter().map(|&us| u64::from(us)).sum(),
+            change: steps.last().map(|&largest| IntervalChange {
+                median: at(&steps, 0.5),
+                p95: at(&steps, 0.95),
+                largest,
+            }),
+        })
+    }
+
+    /// The logged line.
+    fn text(&self) -> String {
+        let ms = |us: u32| f64::from(us) / 1e3;
+        let change = match &self.change {
+            Some(c) => format!(
+                "change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                ms(c.median),
+                ms(c.p95),
+                ms(c.largest)
+            ),
+            None => "one time alone, so no change to a next".to_owned(),
+        };
+        format!(
+            "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
+             {:.1}, longest {:.1}; {change}; total interval {} us",
+            self.count,
+            ms(self.shortest),
+            ms(self.median),
+            ms(self.p95),
+            ms(self.p99),
+            ms(self.longest),
+            self.total,
+        )
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -20141,27 +20371,8 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
-        if times.len() >= 2 {
-            let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-            times.sort_unstable();
-            steps.sort_unstable();
-            let at = |sorted: &[u32], share: f64| {
-                f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
-            };
-            tracing::info!(
-                "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; total interval {} us",
-                times.len(),
-                at(&times, 0.0),
-                at(&times, 0.5),
-                at(&times, 0.95),
-                at(&times, 0.99),
-                at(&times, 1.0),
-                at(&steps, 0.5),
-                at(&steps, 0.95),
-                at(&steps, 1.0),
-                times.iter().map(|&us| u64::from(us)).sum::<u64>(),
-            );
+        if let Some(intervals) = Intervals::of(&mut times) {
+            tracing::info!("{}", intervals.text());
         }
         times.clear();
         self.intervals = times;
@@ -20310,7 +20521,6 @@ impl Meter {
         crate::heaps::second(now);
         crate::heapfeed::line(frames);
         copy_line(frames);
-        presents_ahead_line();
         crate::shadow::back_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -20375,6 +20585,8 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            presents_ahead_line();
+            reaper_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -20596,6 +20808,55 @@ pub fn build_name() -> &'static str {
     match option_env!("LARP_BUILD") {
         Some(name) if !name.trim().is_empty() => name.trim(),
         _ => "dev",
+    }
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::{IntervalChange, Intervals};
+
+    #[test]
+    fn no_present_gives_no_interval_figures() {
+        assert_eq!(Intervals::of(&mut []), None);
+    }
+
+    /// A freeze longer than the line's stretch is the only time in it.
+    #[test]
+    fn a_stall_alone_in_its_stretch_is_reported_without_a_change() {
+        let stall = 5_264_000;
+        let alone = Intervals::of(&mut [stall]).expect("one time has figures");
+        assert_eq!(
+            alone,
+            Intervals {
+                count: 1,
+                shortest: stall,
+                median: stall,
+                p95: stall,
+                p99: stall,
+                longest: stall,
+                total: 5_264_000,
+                change: None,
+            }
+        );
+        let text = alone.text();
+        assert!(text.starts_with("times between presents over 1 frames: "), "{text}");
+        assert!(text.contains("longest 5264.0;"), "{text}");
+        // The log's readers take a change's figures from behind these words.
+        assert!(!text.contains("; change from one to the next:"), "{text}");
+        assert!(text.ends_with("; total interval 5264000 us"), "{text}");
+    }
+
+    /// The changes are between neighbours as presented, not as sorted.
+    #[test]
+    fn several_presents_have_figures_and_changes() {
+        let pair = Intervals::of(&mut [40_000, 10_000]).expect("two times have figures");
+        assert_eq!((pair.shortest, pair.longest, pair.total), (10_000, 40_000, 50_000));
+        assert_eq!(pair.change, Some(IntervalChange { median: 30_000, p95: 30_000, largest: 30_000 }));
+
+        let uneven = Intervals::of(&mut [10_000, 30_000, 20_000]).expect("three times have figures");
+        assert_eq!((uneven.count, uneven.median, uneven.longest), (3, 20_000, 30_000));
+        assert_eq!(uneven.change.as_ref().map(|c| c.largest), Some(20_000));
+        assert!(uneven.text().contains("; change from one to the next: median "), "{}", uneven.text());
     }
 }
 
@@ -23492,7 +23753,7 @@ mod execute_own_retirement_tests {
                 object: Box::new([CountDrop(Arc::clone(&dropped_full))]),
             })
             .collect();
-        let recycled = bury_release_with(&full_tx, batch_full);
+        let recycled = bury_release_with(&full_tx, batch_full, REAPER_BYTE_BUDGET);
         assert!(recycled.is_empty());
         assert_eq!(dropped_full.load(Ordering::SeqCst), 4);
         assert_eq!(REAPER_ENTRIES.load(Ordering::SeqCst), 0);
@@ -23511,7 +23772,7 @@ mod execute_own_retirement_tests {
                 object: Box::new([CountDrop(Arc::clone(&dropped_partial))]),
             })
             .collect();
-        let _ = bury_release_with(&full_tx, batch_partial);
+        let _ = bury_release_with(&full_tx, batch_partial, REAPER_BYTE_BUDGET);
         assert_eq!(dropped_partial.load(Ordering::SeqCst), REAPER_ENTRY_BUDGET + 5);
         assert_eq!(REAPER_ENTRIES.load(Ordering::SeqCst), 0);
         assert_eq!(REAPER_BYTES.load(Ordering::SeqCst), 0);
@@ -23531,13 +23792,166 @@ mod execute_own_retirement_tests {
                 object: Box::new([CountDrop(Arc::clone(&dropped_disc))]),
             })
             .collect();
-        let _ = bury_release_with(&disc_tx, batch_disc);
+        let _ = bury_release_with(&disc_tx, batch_disc, REAPER_BYTE_BUDGET);
         assert_eq!(dropped_disc.load(Ordering::SeqCst), 3);
         assert_eq!(REAPER_ENTRIES.load(Ordering::SeqCst), 0);
         assert_eq!(REAPER_BYTES.load(Ordering::SeqCst), 0);
         assert_eq!(REAPER_PEAK_ENTRIES.load(Ordering::SeqCst), 0);
         assert_eq!(REAPER_PEAK_BYTES.load(Ordering::SeqCst), 0);
         assert!(REAPER_PENDING_TIMESTAMPS.lock().unwrap().is_empty());
+    }
+
+    /// With the reaper held up, a landing's releases of unknown size queue past
+    /// the shared budget up to the relay's limit; only what is over it is
+    /// released by the landing, and all of it is gone once the reaper is done.
+    #[test]
+    fn a_landing_queues_releases_up_to_the_relays_limit_and_drops_only_the_excess() {
+        // The release that holds the reaper up takes a place too.
+        const ROOM: usize = REAPER_RELAY_BYTE_LIMIT / UNKNOWN_ENTRY_BYTES - 1;
+        const OVER: usize = 3;
+        const _: () = assert!(ROOM > REAPER_BYTE_BUDGET / UNKNOWN_ENTRY_BYTES && ROOM + OVER < REAPER_ENTRY_BUDGET);
+
+        let _state = StateGuard::enter(550, 550);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(0, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let (fits, over) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let counts = || (fits.load(Ordering::SeqCst), over.load(Ordering::SeqCst));
+        STARTED.store(551, Ordering::SeqCst);
+        for _ in 0..ROOM {
+            retire_release(0, CountDrop(fits.clone()));
+        }
+        for _ in 0..OVER {
+            retire_release(0, CountDrop(over.clone()));
+        }
+        bury_within(550, REAPER_RELAY_BYTE_LIMIT);
+        let before = (counts(), retired_waiting());
+        FINISHED.store(551, Ordering::SeqCst);
+        bury_within(551, REAPER_RELAY_BYTE_LIMIT);
+        let landed = (counts(), retired_waiting());
+        let stats = reaper_stats();
+        // The shared budget is spent meanwhile: the submitting thread queues
+        // nothing on top.
+        let submitter = Arc::new(AtomicUsize::new(0));
+        STARTED.store(552, Ordering::SeqCst);
+        retire_release(1, CountDrop(submitter.clone()));
+        FINISHED.store(552, Ordering::SeqCst);
+        bury(552);
+        let submitter_inline = submitter.load(Ordering::SeqCst);
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(before, ((0, 0), ROOM + OVER));
+        assert_eq!(landed, ((0, OVER), 0));
+        assert_eq!(stats.queued_entries, ROOM + 1);
+        assert_eq!(stats.accounted_bytes, REAPER_RELAY_BYTE_LIMIT);
+        assert_eq!(submitter_inline, 1);
+        assert_eq!(counts(), (ROOM, OVER));
+        assert_eq!(reaper_stats().accounted_bytes, 0);
+    }
+
+    /// Of several references to one object that end at a landing, those that
+    /// free nothing are dropped there and take no room; the last one, which
+    /// frees it, goes to the reaper with the object's size.
+    #[test]
+    fn a_landing_hands_over_only_the_last_reference_with_the_objects_size() {
+        const SIZE: usize = 8 * 1024 * 1024;
+        struct Shared(Arc<CountDrop>);
+        impl ReleasePayload for Shared {
+            fn gives_back(&self) -> GivesBack {
+                if Arc::strong_count(&self.0) > 1 { GivesBack::Nothing } else { GivesBack::Bytes(SIZE) }
+            }
+        }
+
+        let _state = StateGuard::enter(560, 560);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let (ended, held) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let three = Arc::new(CountDrop(ended.clone()));
+        // Still held elsewhere after the landing.
+        let kept = Arc::new(CountDrop(held.clone()));
+        STARTED.store(561, Ordering::SeqCst);
+        for _ in 0..2 {
+            retire_release_payload(1, 0, Shared(three.clone()));
+        }
+        retire_release_payload(1, 0, Shared(kept.clone()));
+        retire_release_payload(1, 0, Shared(three));
+        FINISHED.store(561, Ordering::SeqCst);
+        bury_within(561, REAPER_RELAY_BYTE_LIMIT);
+        let landed = (ended.load(Ordering::SeqCst), held.load(Ordering::SeqCst), Arc::strong_count(&kept));
+        let stats = reaper_stats();
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(landed, (0, 0, 1));
+        assert_eq!(stats.queued_entries, 2);
+        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + SIZE);
+        assert_eq!((ended.load(Ordering::SeqCst), held.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    #[test]
+    fn the_last_reference_gives_back_the_resources_bytes_and_a_shared_one_nothing() {
+        const SIZE: usize = 3 << 16;
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let Some((buffer, _)) = host.upload_buffer(Pool::Bind, SIZE as u64) else {
+            eprintln!("no upload buffer; skipped");
+            return;
+        };
+        let other = buffer.clone();
+        assert!(matches!(gives_back(&buffer), GivesBack::Nothing));
+        drop(other);
+        assert!(matches!(gives_back(&buffer), GivesBack::Bytes(SIZE)));
+
+        // A texture's width is not its bytes: the host is asked for those, and
+        // gives whole 64 KiB for no fewer than the texels take.
+        const SIDE: u32 = 512;
+        const TEXELS: usize = 4 * (SIDE * SIDE) as usize;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(SIDE),
+            Height: SIDE,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: a live device; the descriptions and the place for the
+        // texture outlive the call.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            )
+        }
+        .expect("a small texture");
+        let texture = texture.expect("a small texture");
+        let other = texture.clone();
+        assert!(matches!(gives_back(&texture), GivesBack::Nothing));
+        drop(other);
+        let GivesBack::Bytes(bytes) = gives_back(&texture) else { panic!("the last reference frees the texture") };
+        assert!(bytes >= TEXELS && bytes.is_multiple_of(64 << 10), "{bytes} bytes for {TEXELS} of texels");
     }
 
     #[test]

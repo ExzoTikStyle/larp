@@ -2386,7 +2386,7 @@ impl HostHeap {
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
         for old in old {
-            crate::host::retire(old);
+            crate::host::retire_reference(old);
         }
     }
 
@@ -2480,7 +2480,7 @@ impl HostHeap {
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_reference(old);
             }
         }
     }
@@ -2503,7 +2503,7 @@ impl HostHeap {
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_reference(old);
             }
         }
     }

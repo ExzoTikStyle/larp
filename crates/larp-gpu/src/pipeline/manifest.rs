@@ -91,6 +91,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
+    // Whether the driver's sleep runs before a game tick (`reflex`
+    // `sleep_enabled`): when the CPU starts a frame, read nowhere else.
+    "LARP_REFLEX_SLEEP",
     // Where a generated picture is inserted for 2x frame generation (`dlssfg`
     // `midframe_on`): when the GPU work of the next frame is split on the
     // single graphics queue. Present timing only; no pipeline's description
@@ -1442,6 +1445,32 @@ mod tests {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// Switching the sleep before a game tick off keeps the warm manifest. Its
+    /// neighbours by name are not left out with it, and neither is a switch a
+    /// description is made from.
+    #[test]
+    fn the_reflex_sleep_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let unset = with(None);
+        let bytes = encode(&unset, vec![(name(1), [4u8; SCOPE], name(2))]);
+        for (key, value) in [("LARP_REFLEX_SLEEP", "0"), ("LARP_REFLEX_SLEEP", "1"), ("Larp_Reflex_Sleep", "off")] {
+            let set = with(Some((key, value)));
+            assert_eq!(set, unset, "{key}={value} changed the identity");
+            let entries = decode(&bytes, &set).unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+        for decoy in ["LARP_REFLEX_SLEEP_2", "LARP_RESOLUTION", "VKD3D_CONFIG"] {
+            let set = with(Some((decoy, "0")));
+            assert_ne!(set, unset, "{decoy} is part of the identity");
+            assert!(decode(&bytes, &set).is_none(), "{decoy}=0 kept the manifest");
+        }
     }
 
     /// The water disturbers' order switch hooks title CPU code only, so its

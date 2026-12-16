@@ -2008,6 +2008,16 @@ fn let_go_idle_from<T, F: Fn(&T) -> bool>(
     }
 }
 
+/// Lets a copy the tables gave up go once the submissions running now have
+/// finished. Its drop takes back counts and releases host objects, nothing a
+/// thread waits for, so the reaper does it; charged whole, whoever else holds
+/// the copy.
+fn retire_copy(shadow: Arc<Shadow>) {
+    let card = shadow.card.as_ref().map_or(0, |card| card.size);
+    let bytes = usize::try_from(shadow.len.saturating_add(card)).unwrap_or(usize::MAX);
+    crate::host::retire_release(bytes, shadow);
+}
+
 fn retire_idle(gone: Vec<Arc<Shadow>>) {
     let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
     crate::host::trail(|| {
@@ -4263,7 +4273,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         }
     }
     for shadow in stale {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
     if take.is_some() {
         let windows = {
@@ -4298,7 +4308,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect()
     };
     for shadow in gone {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
 }
 
@@ -4396,7 +4406,7 @@ pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
         gone
     };
     for shadow in gone {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
 }
 
@@ -4746,7 +4756,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         resource,
         start,
         crate::descriptor::stage::changed,
-        crate::host::retire,
+        retire_copy,
     );
 }
 
@@ -5456,7 +5466,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 None => {}
             }
             if let Some(old) = old {
-                crate::host::retire(old);
+                retire_copy(old);
             }
             note_small(&copy);
             return Some(copy);

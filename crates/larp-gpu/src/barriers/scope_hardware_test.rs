@@ -1,6 +1,6 @@
 use std::ptr::{from_ref, null};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -182,31 +182,65 @@ unsafe extern "system" fn message(
 }
 /// Listens for the debug layer's errors from its making until it is dropped;
 /// the static keeps the first one's number.
-pub(crate) struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
-impl Callback {
-    pub(crate) fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
+pub(crate) struct Callback<T: 'static = AtomicI32>(ID3D12InfoQueue1, u32, &'static T);
+impl<T> Callback<T> {
+    /// `handler` is given `state` with each message; `None` where the debug
+    /// layer is not there.
+    fn register(host: &Host, handler: D3D12MessageFunc, state: &'static T) -> Option<Self> {
         let queue = host.device.cast::<ID3D12InfoQueue1>().ok()?;
-        error.store(-1, Relaxed);
         let mut cookie = 0;
         unsafe {
             queue.RegisterMessageCallback(
-                Some(message),
+                handler,
                 D3D12_MESSAGE_CALLBACK_FLAG_NONE,
-                from_ref(error).cast_mut().cast(),
+                from_ref(state).cast_mut().cast(),
                 &mut cookie,
             )
         }
         .unwrap();
-        Some(Self(queue, cookie, error))
+        Some(Self(queue, cookie, state))
+    }
+}
+impl Callback {
+    pub(crate) fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
+        error.store(-1, Relaxed);
+        Self::register(host, Some(message), error)
     }
 
     pub(crate) fn assert_clean(&self) {
         assert_eq!(self.2.load(Relaxed), -1, "D3D12 validation message ID");
     }
 }
-impl Drop for Callback {
+impl<T> Drop for Callback<T> {
     fn drop(&mut self) {
         let _ = unsafe { self.0.UnregisterMessageCallback(self.1) };
+    }
+}
+
+// As `message`, of every message that is a warning or worse: its number.
+unsafe extern "system" fn warned(
+    _: D3D12_MESSAGE_CATEGORY,
+    severity: D3D12_MESSAGE_SEVERITY,
+    id: D3D12_MESSAGE_ID,
+    description: PCSTR,
+    context: *mut std::ffi::c_void,
+) {
+    if severity.0 > D3D12_MESSAGE_SEVERITY_WARNING.0 {
+        return;
+    }
+    // The registration passes its own static, valid even during teardown.
+    let seen = unsafe { &*context.cast::<Mutex<Vec<i32>>>() };
+    seen.lock().unwrap_or_else(|e| e.into_inner()).push(id.0);
+    if !description.is_null() {
+        use std::io::Write;
+        // The info queue supplies a NUL-terminated description for this callback.
+        let text = unsafe { std::ffi::CStr::from_ptr(description.as_ptr().cast()) };
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "D3D12 ID {}: {}",
+            id.0,
+            text.to_string_lossy()
+        );
     }
 }
 
@@ -430,6 +464,15 @@ impl TitleTexture {
     /// The title's object of `desc` at `address` of its alias pool, with no
     /// host copy.
     fn made_in_pool(address: usize, desc: &D3D12_RESOURCE_DESC1) -> IUnknown {
+        Self::made_in_pool_for(address, desc, None)
+    }
+
+    /// [`Self::made_in_pool`], given a clear value as the title gives one.
+    fn made_in_pool_for(
+        address: usize,
+        desc: &D3D12_RESOURCE_DESC1,
+        clear: Option<&D3D12_CLEAR_VALUE>,
+    ) -> IUnknown {
         let mut raw = null();
         let device = std::ptr::without_provenance::<u8>(8); // Only compared with null.
         let made = resource::create_at_address(
@@ -437,7 +480,7 @@ impl TitleTexture {
             address as u64,
             from_ref(desc).cast(),
             LAYOUT_UNDEFINED,
-            null(),
+            clear.map_or(null(), |c| from_ref(c).cast()),
             &resource::PAGEABLE_IIDS[0],
             &mut raw,
         );
@@ -726,6 +769,178 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
             assert_ne!(stale, 0, "{what}: the two members do not share memory");
         }
     }
+}
+
+/// The layer's clears to zero of pooled textures, through the calls the title
+/// makes, are the clears the host made those textures for: the debug layer
+/// says nothing, of the creation, the clear or the submission. A clear value
+/// of the title's own stands, and a texture outside the pool is given none,
+/// which shows the layer does report such a clear here.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and the debug layer (Graphics Tools)"]
+fn a_pooled_textures_zero_clear_is_the_one_it_is_made_for_on_hardware() {
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "a_pooled_textures_zero_clear_is_the_one_it_is_made_for_on_hardware",
+        &[("LARP_D3D12_DEBUG", "1"), ("LARP_ALIAS_SHARE", "1")],
+        pooled_zero_clears,
+    );
+}
+
+fn pooled_zero_clears() {
+    let Some(host) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static SEEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let Some(_callback) = Callback::register(host, Some(warned), &SEEN) else {
+        eprintln!("skipped: no D3D12 debug layer here (Windows Graphics Tools)");
+        return;
+    };
+    let said = || std::mem::take(&mut *SEEN.lock().unwrap_or_else(|e| e.into_inner()));
+    const PART: usize = 64 << 20;
+    // Never given back: the title's memory outlives its resources.
+    let room = std::alloc::Layout::from_size_align(PART, 64 << 10).unwrap();
+    let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+    assert_ne!(base, 0);
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(PART, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+
+    const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    const TARGET: (u32, u32, u32) = (
+        SYNC_RENDER_TARGET,
+        ACCESS_RENDER_TARGET,
+        LAYOUT_RENDER_TARGET,
+    );
+    const READ: (u32, u32, u32) = (
+        SYNC_ALL_SHADING,
+        ACCESS_SHADER_RESOURCE,
+        LAYOUT_SHADER_RESOURCE,
+    );
+    const DISCARD: u32 = 1;
+    const MISMATCH: i32 = D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE.0;
+    let (rt, ua) = (
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    let typed = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let flat = |format, flags| D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: flags,
+        ..Default::default()
+    };
+    let made = |desc: &D3D12_RESOURCE_DESC1, clear: Option<&D3D12_CLEAR_VALUE>| {
+        place_pool(base, 1);
+        let owner = TitleTexture::made_in_pool_for(base, desc, clear);
+        let copy = resource::host_copy(owner.as_raw().cast()).expect("host texture");
+        let texture = TitleTexture(owner, copy);
+        assert!(texture.1.pooled(), "placed in the pool's heap");
+        texture
+    };
+    // The layer's own device work until here is not what is asked about.
+    said();
+
+    // Control: outside the pool the texture has no clear value.
+    let plain = TitleTexture::new(typed, rt | ua, 1, D3D12_RESOURCE_STATE_COMMON);
+    let mut list = host.new_list().unwrap();
+    list.mark_title();
+    title_barrier(&list, plain.entry(NOTHING, TARGET, DISCARD));
+    let rtv = host.rtv(0, Some(&plain.1.texture), None);
+    unsafe { list.list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+    list.close();
+    host.execute(&[&list]);
+    assert_eq!(
+        said(),
+        [MISMATCH],
+        "the debug layer reports a clear the texture was not made for"
+    );
+
+    for (what, desc, target) in [
+        ("unordered only", flat(typed, ua), true),
+        (
+            "unordered only, another format",
+            flat(DXGI_FORMAT_R8G8B8A8_UNORM, ua),
+            true,
+        ),
+        ("the title's target", flat(typed, rt), true),
+        ("the title's target, unordered", flat(typed, rt | ua), true),
+        (
+            "levels and slices",
+            D3D12_RESOURCE_DESC1 {
+                MipLevels: 3,
+                DepthOrArraySize: 2,
+                ..flat(typed, ua)
+            },
+            true,
+        ),
+        (
+            "volume",
+            D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                DepthOrArraySize: 8,
+                ..flat(typed, ua)
+            },
+            true,
+        ),
+        // Given zeros by a copy: no target, and no clear value.
+        (
+            "typeless",
+            flat(DXGI_FORMAT_R16G16B16A16_TYPELESS, ua),
+            false,
+        ),
+    ] {
+        let texture = made(&desc, None);
+        let flags = unsafe { texture.1.texture.GetDesc() }.Flags;
+        assert_eq!(
+            flags.contains(rt),
+            target,
+            "{what}: made as a render target"
+        );
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        title_barrier(&list, texture.entry(NOTHING, READ, DISCARD));
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(said(), [], "{what}");
+    }
+
+    // The title's clear value: its own clear matches, one to zero does not.
+    let colour = [0.25, 0.5, 0.75, 1.0];
+    let clear = D3D12_CLEAR_VALUE {
+        Format: typed,
+        Anonymous: D3D12_CLEAR_VALUE_0 { Color: colour },
+    };
+    let texture = made(&flat(typed, rt | ua), Some(&clear));
+    let mut list = host.new_list().unwrap();
+    list.mark_title();
+    title_barrier(&list, texture.entry(NOTHING, TARGET, DISCARD));
+    let rtv = host.rtv(0, Some(&texture.1.texture), None);
+    unsafe { list.list.ClearRenderTargetView(rtv, &colour, None) };
+    assert_eq!(
+        said(),
+        [],
+        "the title's clear value is the one the texture has"
+    );
+    unsafe { list.list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+    assert_eq!(
+        said(),
+        [MISMATCH],
+        "the title's clear value is not replaced by zero"
+    );
+    list.close();
+    host.execute(&[&list]);
+    assert_eq!(said(), []);
 }
 
 /// The title places its pool again while view slots still show members of
