@@ -74,6 +74,9 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// An upload went up with no settled snapshot: the next close sends
+    /// the object again whatever it finds ([`closing`]).
+    resend: AtomicBool,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -156,6 +159,76 @@ impl Readback {
         *slot = Some(hash);
         self.seq.fetch_add(2, Ordering::Release);
     }
+
+    /// One try at the upload's snapshot: with `seq` even, `out` filled
+    /// through `read` and its hash published under `self.hash` if `seq`
+    /// has not moved since. False if a landing was writing or ran meanwhile.
+    fn try_snapshot(&self, out: &mut [u8], read: &mut impl FnMut(&mut [u8])) -> bool {
+        // Acquire: pairs with the Release store in finish_land / finish_upload / try_snapshot
+        // so `read` observes all title-memory writes published before `seq`.
+        let seq = self.seq.load(Ordering::Acquire);
+        if !seq.is_multiple_of(2) {
+            return false;
+        }
+        read(out);
+        let hash = *blake3::hash(out).as_bytes();
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        // AcqRel / Acquire: pairs with begin_land's AcqRel (preventing prior
+        // loads in `read` from reordering past the CAS) and finish_land's /
+        // try_snapshot's Release; atomically verifies `seq` is unchanged and
+        // advances it by 2 (preserving even parity) while holding `self.hash`
+        // so a concurrent landing cannot begin between the check and the publish.
+        if self
+            .seq
+            .compare_exchange(seq, seq.wrapping_add(2), Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        *slot = Some(hash);
+        true
+    }
+
+    /// Fills `out` with title memory through `read` and publishes its hash
+    /// as one snapshot under the `seq` seqlock ([`Self::try_snapshot`]), so
+    /// a landing meanwhile neither sends bytes from before it up nor leaves
+    /// their hash for the next close to take for a CPU write. A try that
+    /// met a landing is made again (counted). After [`Self::TRIES`] of them
+    /// (counted): one more once `seq` is even; failing that the last read
+    /// goes up as it is and the next close sends the object again
+    /// (`resend`; counted).
+    fn snapshot_upload(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) {
+        for _ in 0..Self::TRIES {
+            if self.try_snapshot(out, &mut read) {
+                return;
+            }
+            add(UPLOAD_RETRIED, 1);
+            // A landing is a short copy on another thread.
+            std::thread::yield_now();
+        }
+        add(UPLOAD_EXHAUSTED, 1);
+        once!("readback: upload met a landing at every try (counted in the report line; said once)");
+        for _ in 0..Self::YIELDS {
+            // Acquire: pairs with the Release increment in finish_land.
+            if self.seq.load(Ordering::Acquire).is_multiple_of(2) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if self.try_snapshot(out, &mut read) {
+            return;
+        }
+        add(UPLOAD_UNSETTLED, 1);
+        // Release: pairs with the AcqRel swap in closing(). Using an RMW
+        // (`fetch_or`) keeps `resend` in a single RMW chain with `closing()`'s
+        // `swap(false, AcqRel)` (also required for loom's partial-MO tracker).
+        self.resend.fetch_or(true, Ordering::Release);
+        read(out);
+        self.finish_upload(*blake3::hash(out).as_bytes());
+    }
+
+    const TRIES: usize = 8;
+    const YIELDS: usize = 1000;
 
     /// Evaluates `sample()` under the `seq` seqlock and compares it against
     /// `self.hash` only if `seq` remained unchanged and even across both the
@@ -268,7 +341,14 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+/// Uploads' snapshots: tries made again (a landing meanwhile); uploads
+/// whose every try met one; of them sent with no settled snapshot (the
+/// next close sends again); closes that sent again for it.
+const UPLOAD_RETRIED: usize = 41;
+const UPLOAD_EXHAUSTED: usize = 42;
+const UPLOAD_UNSETTLED: usize = 43;
+const UPLOAD_RESENT: usize = 44;
+const N: usize = 45;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -300,6 +380,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        resend: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -601,10 +682,16 @@ pub(crate) fn land(backs: Vec<Back>) {
     }
 }
 
-/// `bytes`, the object's title memory, went up to its card copy
-/// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(*blake3::hash(bytes).as_bytes());
+/// The object's title memory goes up to its card copy (`crate::shadow`'s
+/// uploads): `out` (the object's length) is given the bytes to send, which
+/// are what the layer left on the card.
+pub(crate) fn upload_snapshot(rb: &Readback, out: &mut [u8]) {
+    rb.snapshot_upload(out, |out| {
+        // A page not readable reads as zeros.
+        if !crate::host::read_title(rb.start as *const u8, out) {
+            out.fill(0);
+        }
+    });
 }
 
 // ----- The title's locks -----
@@ -661,25 +748,30 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
+    // AcqRel: pairs with the Release fetch_or in snapshot_upload(); an upload
+    // that went up unsettled is sent again whatever this close finds.
+    let resend = rb.resend.swap(false, Ordering::AcqRel);
     match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
+        Compared::NotJudged if !resend => {
             add(CLOSE_NOT_JUDGED, 1);
             return;
         }
-        Compared::Equal(_, _) => {
+        Compared::Equal(_, _) if !resend => {
             add(CLOSE_UNCHANGED, 1);
             return;
         }
-        Compared::Different { .. } => {}
+        Compared::Different { .. } => {
+            add(CPU_WRITES, 1);
+            add(CPU_WRITE_BYTES, rb.len as u64);
+            #[cfg(feature = "diagnostics")]
+            rb.cpu_writes.fetch_add(1, Relaxed);
+            if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                add(CPU_WRITES_IN_AIR, 1);
+            }
+        }
+        _ => add(UPLOAD_RESENT, 1),
     }
-    add(CPU_WRITES, 1);
-    add(CPU_WRITE_BYTES, rb.len as u64);
-    #[cfg(feature = "diagnostics")]
-    rb.cpu_writes.fetch_add(1, Relaxed);
-    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        add(CPU_WRITES_IN_AIR, 1);
-    }
-    if !crate::shadow::readback_written(rb.start as u64) {
+    if !crate::shadow::readback_written(rb.start as u64) && !resend {
         add(CPU_WRITES_NO_COPY, 1);
     }
 }
@@ -846,7 +938,8 @@ pub(super) fn report(frames: f64) {
          wrote it) {:.2}; locks that may write {:.2} (since the start {}); at a lock's close {:.2}: title memory as the \
          layer left it {:.2}, a CPU write found and the object sent up whole {:.2} ({:.3} MB; of them with a copy in the \
          air {:.2}, before its card copy was made {:.2}), not judged {:.2}; the read waits for no copy (0 ms); since the \
-         start {} read locks, {} with a copy in the air, {} CPU writes found",
+         start {} read locks, {} with a copy in the air, {} CPU writes found; upload snapshot retried {} (a landing \
+         meanwhile), exhausted {}, unsettled {}, sent again at a close {}",
         per(READ_CURRENT)
             + per(READ_IN_AIR)
             + per(READ_IN_AIR + 1)
@@ -871,6 +964,10 @@ pub(super) fn report(frames: f64) {
         (READ_CURRENT..=READ_NEVER).map(|i| ever[i]).sum::<u64>(),
         (READ_IN_AIR..=READ_NOTHING).map(|i| ever[i]).sum::<u64>(),
         ever[CPU_WRITES],
+        ever[UPLOAD_RETRIED],
+        ever[UPLOAD_EXHAUSTED],
+        ever[UPLOAD_UNSETTLED],
+        ever[UPLOAD_RESENT],
     );
     for ((coherent, len), g) in &groups {
         tracing::debug!(
