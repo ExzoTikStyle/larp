@@ -218,10 +218,15 @@ const RUNTIME_ONLY: &[&str] = &[
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// Raw spellings already represented by the resolved translation settings.
-/// `LARP_HOST_FLOAT` is hashed as effective bits and `LARP_HOST_NVIDIA` as
-/// the probed host vendor; the latter environment variable is only used by
-/// the offline translate command, not runtime device selection.
-const TRANSLATION_SETTINGS_ENV: &[&str] = &["LARP_HOST_FLOAT", "LARP_HOST_NVIDIA"];
+/// `LARP_HOST_FLOAT` is hashed as effective bits, `LARP_HOST_NVIDIA` as
+/// the probed host vendor (used only by the offline translate command, not
+/// runtime device selection), and `LARP_HOST_NATIVE16` as whether native
+/// 16-bit code is in use.
+const TRANSLATION_SETTINGS_ENV: &[&str] = &[
+    "LARP_HOST_FLOAT",
+    "LARP_HOST_NVIDIA",
+    "LARP_HOST_NATIVE16",
+];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -2023,16 +2028,19 @@ mod tests {
 
     const KEY_PROBE: &str = "TEST_LARP_TRANSLATION_KEY_PROBE";
     const KEY_PROBE_WAVE: &str = "TEST_LARP_TRANSLATION_KEY_WAVE";
+    const KEY_PROBE_NATIVE16: &str = "TEST_LARP_TRANSLATION_KEY_NATIVE16";
 
     #[test]
     #[ignore = "started by translation_keys_switch_and_host_matrix in a fresh process"]
     fn translation_key_probe() {
         let Some(path) = std::env::var_os(KEY_PROBE) else { return };
         let lanes = std::env::var(KEY_PROBE_WAVE).unwrap().parse().unwrap();
+        let native16 = std::env::var(KEY_PROBE_NATIVE16).unwrap() == "1";
         // The production probe may initialize a device and overwrite the cap.
         // Use the headless path before setting the simulated host capability.
         assert!(crate::host::host_cell().set(None).is_ok());
         larp_shader::emit::set_host_max_wave(lanes);
+        larp_shader::emit::set_host_native16(native16);
         let mut current = parts();
         current.sources = *source_digest();
         current.build_config = env!("LARP_BUILD_CONFIG");
@@ -2062,11 +2070,12 @@ mod tests {
     #[test]
     fn translation_keys_switch_and_host_matrix() {
         let path = std::env::temp_dir().join(format!("larp-key-matrix-{}", std::process::id()));
-        let probe = |switch: Option<(&str, &str)>, lanes: &str| {
+        let probe = |switch: Option<(&str, &str)>, lanes: &str, native16: &str| {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "pipeline::manifest::tests::translation_key_probe", "--ignored"])
                 .env(KEY_PROBE, &path)
-                .env(KEY_PROBE_WAVE, lanes);
+                .env(KEY_PROBE_WAVE, lanes)
+                .env(KEY_PROBE_NATIVE16, native16);
             for name in larp_shader::SWITCHES {
                 cmd.env_remove(name);
             }
@@ -2080,14 +2089,20 @@ mod tests {
             let [manifest, shader]: [[u8; 32]; 2] = [bytes[..32].try_into().unwrap(), bytes[32..].try_into().unwrap()];
             (manifest, shader)
         };
-        let (manifest, shader) = probe(None, "64");
+        let (manifest, shader) = probe(None, "64", "0");
         let recorded = encode(&manifest, vec![(name(1), [4u8; SCOPE], name(2))]);
         let check = |label, (candidate_manifest, candidate_shader), reuse| {
             assert_eq!(decode(&recorded, &candidate_manifest).is_some(), reuse, "{label}");
             assert_eq!(candidate_shader == shader, reuse, "{label}");
             crate::shader_cache::tests::assert_key_reuse(&shader, &candidate_shader, reuse);
         };
-        check("host wave capability", probe(None, "32"), false);
+        check("host wave capability", probe(None, "32", "0"), false);
+        // A host that could run native 16-bit code keeps its translations until it is asked for.
+        check("native16 host, not asked for", probe(None, "64", "1"), true);
+        let opt = |mask, native16| probe(Some(("LARP_SHADER_OPT", mask)), "64", native16);
+        check("native16 in use", opt("1151", "1"), false);
+        assert_ne!(opt("1151", "1"), opt("1151", "0"), "native 16-bit code and its fallback");
+        check("native16 switch", probe(Some(("LARP_HOST_NATIVE16", "0")), "64", "0"), true);
         for (key, value, changes) in [
             ("LARP_SHADER_OPT", "0", true),
             ("LARP_MESH_EDGE_FLAGS", "1", true),
@@ -2096,11 +2111,11 @@ mod tests {
             ("LARP_LOOP_REPORT", "1", larp_shader::emit::sites::counted()),
             ("LARP_LOOP_REPORT", "0", false),
         ] {
-            check(key, probe(Some((key, value)), "64"), !changes);
+            check(key, probe(Some((key, value)), "64", "0"), !changes);
         }
         assert_eq!(
-            probe(Some(("LARP_MESH_EDGE_FLAGS", "1 ")), "64"),
-            probe(Some(("LARP_MESH_EDGE_FLAGS", "1")), "64"),
+            probe(Some(("LARP_MESH_EDGE_FLAGS", "1 ")), "64", "0"),
+            probe(Some(("LARP_MESH_EDGE_FLAGS", "1")), "64", "0"),
             "cmd padding must leave both identities unchanged",
         );
     }

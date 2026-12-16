@@ -178,10 +178,11 @@ mod work_queue;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, device_removed, dispatch_presenter_message, erase_background,
-    forget_title_window, is_noted_title_window, is_title_window, log_removal_context,
-    note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread,
-    on_presenter_message, on_report, on_wine, presentation_hwnd, set_borderless, window_destroyed,
+    WindowMessageHandler, alt_enter, apply_host_native16, device_removed, dispatch_presenter_message,
+    erase_background, forget_title_window, is_noted_title_window, is_title_window, log_removal_context,
+    native16_env_override, note_title_window, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, on_wine, presentation_hwnd, probe_device_native16, set_borderless,
+    window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;

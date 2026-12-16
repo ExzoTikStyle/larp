@@ -137,6 +137,8 @@ mod container;
 mod bary_gs;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
+pub mod fp16_probe;
+#[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
 mod made;
@@ -161,7 +163,7 @@ pub use lower::{
     EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
     coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia,
     host_is_intel, host_uses_wave32, intel_forms, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
-    set_host_max_wave,
+    set_host_max_wave, host_native16, set_host_native16,
     set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on,
 };
 pub use rect::rect_list_gs;
@@ -286,13 +288,49 @@ pub fn join_edges() -> bool {
 ///   established passes).
 ///   512 backward guarded-demand simplification (opt-in; default `127`
 ///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes).
+///   enables all passes above).
+///   1024 16-bit float code in SM 6.2 `half` where the host device passed
+///   the check at start ([`host_native16`]; opt-in: `1151` enables it with
+///   the established passes, `2047` with every pass).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(mask) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return mask;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).
+pub fn native_f16_asked() -> bool {
+    shader_opt() & bitcode::opt::NATIVE_F16 != 0
+}
+
+/// Whether translations use native `half` code: asked for, and the host
+/// device gives the console's results with it.
+pub fn native_f16() -> bool {
+    native_f16_asked() && host_native16()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(mask)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// Whether mesh primitive exports strip edge flags from their vertex indices.

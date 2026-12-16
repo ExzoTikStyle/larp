@@ -94,6 +94,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        native_f16: false,
         barycentrics_emulated: false,
         host_is_intel: false,
         intel_forms: 0,
@@ -410,6 +411,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_SHADER_OPT",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_HOST_NATIVE16",
     ];
 
     for sw in typed_switches {
@@ -419,7 +421,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         );
     }
 
-    // All 4 typed-accessor switches are skipped by collect_extra_switches in
+    // All 5 typed-accessor switches are skipped by collect_extra_switches in
     // favor of the canonical typed fields on SettingsKeyInputs/BuildKeyInputs,
     // and unrelated LARP_* env vars not in `names` are ignored completely.
     for raw_env in [
@@ -429,6 +431,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::from("0x7f")),
             ("LARP_LOOP_REPORT", OsString::from("0")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
+            ("LARP_HOST_NATIVE16", OsString::from("0")),
             ("TEST_UNRELATED_VAR", OsString::from("anything")),
             ("LARP_PIPELINE_BLOBS", OsString::from("0")),
         ]),
@@ -437,6 +440,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::from("  127  ")),
             ("LARP_LOOP_REPORT", OsString::from("1")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
+            ("LARP_HOST_NATIVE16", OsString::from("1")),
             ("LARP_GAME_DIR", OsString::from("unused-test-directory")),
         ]),
         HashMap::from([
@@ -444,6 +448,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::new()),
             ("LARP_LOOP_REPORT", OsString::new()),
             ("LARP_MESH_EDGE_FLAGS", OsString::new()),
+            ("LARP_HOST_NATIVE16", OsString::new()),
         ]),
     ] {
         for names in [&typed_switches[..], larp_shader::SWITCHES] {
@@ -465,7 +470,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         }
     }
 
-    // When every switch in `larp_shader::SWITCHES` is set, the 4 typed switches
+    // When every switch in `larp_shader::SWITCHES` is set, the 5 typed switches
     // are still skipped while any additional untyped switch in `SWITCHES` is
     // collected cleanly.
     let all_set = collect_extra_switches(larp_shader::SWITCHES, |_| Some(OsString::from("1")));
@@ -1622,6 +1627,14 @@ fn a_host_float_mode_changes_the_translation_identity() {
 fn host_vendor_changes_both_translation_digests() {
     let base = base_inputs();
     let settings = SettingsKeyInputs { host_nvidia: !base.settings.host_nvidia, ..base.settings };
+    assert_ne!(settings_digest_from(&settings), settings_digest_from(&base.settings));
+    assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
+}
+
+#[test]
+fn native_f16_changes_both_translation_digests() {
+    let base = base_inputs();
+    let settings = SettingsKeyInputs { native_f16: true, ..base.settings };
     assert_ne!(settings_digest_from(&settings), settings_digest_from(&base.settings));
     assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
 }
