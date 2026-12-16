@@ -1150,12 +1150,18 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
     Some(kind_words(CONSTANT, code << CONSTANT_ADDRESS_BITS | address))
 }
 
-/// The constant buffer view [`constant_words`] named.
-fn constant_of(i: u32, generation: u32) -> View {
+/// The address and size of the constant buffer view [`constant_words`] named.
+fn constant_parts(i: u32, generation: u32) -> (u64, u32) {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
-    View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+    (payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+/// The constant buffer view [`constant_words`] named.
+fn constant_of(i: u32, generation: u32) -> View {
+    let (address, size) = constant_parts(i, generation);
+    View::Constant(address, size)
 }
 
 /// Zeroes struct padding and unused union tail words in a placed view
@@ -2031,11 +2037,68 @@ pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
 /// name without a lookup; zero for any other view. The title's table fill copies a slot's
 /// 32 bytes whole (`descriptor_table_fill`) and its device calls copy slots
 /// whole ([`copy_simple`]); bytes 12 to 32 are the layer's alone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Record {
     pub(crate) i: u32,
     pub(crate) generation: u32,
     pub(crate) carried: [u32; 5],
+}
+
+/// Decoded classification of a 32-byte view descriptor slot snapshot
+/// ([`read_slot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlotKind {
+    /// A constant buffer view encoded whole in the record (`address`, `size`).
+    Constant(u64, u32),
+    /// Any valid non-constant view record (staged, placed, mip, or table entry).
+    Staged(Record),
+    /// No valid view record (`tag != VIEW_TAG`, or a null handle).
+    Other,
+}
+
+/// One torn-free 32-byte snapshot of a view descriptor slot ([`read_slot`]):
+/// its raw words (for carry comparison) and its decoded [`SlotKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotRead {
+    pub(crate) raw: [u64; 4],
+    pub(crate) kind: SlotKind,
+}
+
+/// Decodes an 8-word view slot snapshot into its raw `[u64; 4]` words and
+/// [`SlotKind`].
+fn decode_slot(words: [u32; 8]) -> SlotRead {
+    const _: () = assert!(cfg!(target_endian = "little"));
+    let [tag, i, generation, a, b, c, d, e] = words;
+    let raw = [
+        u64::from(tag) | u64::from(i) << 32,
+        u64::from(generation) | u64::from(a) << 32,
+        u64::from(b) | u64::from(c) << 32,
+        u64::from(d) | u64::from(e) << 32,
+    ];
+    let kind = if tag != VIEW_TAG {
+        SlotKind::Other
+    } else if generation >> KIND_SHIFT == CONSTANT {
+        let (address, size) = constant_parts(i, generation);
+        SlotKind::Constant(address, size)
+    } else {
+        SlotKind::Staged(Record { i, generation, carried: [a, b, c, d, e] })
+    };
+    SlotRead { raw, kind }
+}
+
+/// Reads a view descriptor slot in one [`read_record`] seqlock snapshot,
+/// returning both its raw 32 bytes (`[u64; 4]`) and its decoded [`SlotKind`].
+pub(crate) fn read_slot(handle: u64) -> SlotRead {
+    if handle == 0 {
+        return SlotRead { raw: [0; 4], kind: SlotKind::Other };
+    }
+    decode_slot(read_record::<8>(handle))
+}
+
+/// The view named by a previously read [`Record`], without re-reading
+/// descriptor memory.
+pub(crate) fn record_view(record: Record) -> Option<View> {
+    view_at(record.i, record.generation)
 }
 
 /// The record at `handle` (a slot of a view heap), if it names a view that
@@ -2799,5 +2862,187 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn read_slot_matches_staged_record_view_and_raw_bytes_across_record_kinds() {
+        use super::{
+            Record, SlotKind, SlotRead, VIEW_TAG, constant_words, read_slot, record_view, staged_record, view,
+            write_record, write_words,
+        };
+
+        // Null handle produces zeroed raw words and SlotKind::Other.
+        assert_eq!(read_slot(0), SlotRead { raw: [0; 4], kind: SlotKind::Other });
+        assert_eq!(view(0), None);
+
+        #[repr(align(32))]
+        struct AlignedSlot([u32; 8]);
+        let mut slot = AlignedSlot([0xDEAD_BEEF, 1, 2, 3, 4, 5, 6, 7]);
+        let handle = (&raw mut slot.0) as u64;
+
+        // 1. Non-VIEW_TAG / freed slot -> Other, matching staged_record == None and view == None.
+        // SAFETY: `slot` is an aligned 32-byte local owned by this test.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        assert_eq!(got.kind, SlotKind::Other);
+        assert_eq!(staged_record(handle), None);
+        assert_eq!(view(handle), None);
+
+        // 2. Inline Constant (< 16 KiB exact size) -> Constant(addr, size).
+        let small_addr = 0x0000_1234_5678_9AB0u64;
+        let small_size = 512u32;
+        assert!(write_record(handle, View::Constant(small_addr, small_size)));
+        // SAFETY: as above.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        assert_eq!(got.kind, SlotKind::Constant(small_addr, small_size));
+        assert_eq!(staged_record(handle), None);
+        assert_eq!(view(handle), Some(View::Constant(small_addr, small_size)));
+
+        // 3. Inline Constant (>= 16 KiB, 256-byte multiple) -> Constant(addr, size).
+        let large_addr = 0x0000_00AB_CDEF_0100u64;
+        let large_size = 65_536u32;
+        assert!(constant_words(large_addr, large_size).is_some());
+        assert!(write_record(handle, View::Constant(large_addr, large_size)));
+        // SAFETY: as above.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        assert_eq!(got.kind, SlotKind::Constant(large_addr, large_size));
+        assert_eq!(staged_record(handle), None);
+        assert_eq!(view(handle), Some(View::Constant(large_addr, large_size)));
+
+        // 4. Staged record with non-zero carried payload -> Staged(Record) matching staged_record.
+        let carried = [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888, 0x9999_AAAA];
+        write_words(handle, 42, 7, Some(carried));
+        // SAFETY: as above.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let expected_rec = Record { i: 42, generation: 7, carried };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        assert_eq!(got.kind, SlotKind::Staged(expected_rec));
+        assert_eq!(staged_record(handle), Some(expected_rec));
+        assert_eq!(got.raw[0] as u32, VIEW_TAG);
+
+        // 5. Fallback table-entry Constant (size >= 16 KiB, not multiple of 256) -> Staged(r)
+        // whose `record_view(r)` resolves to the exact same `View::Constant` as `view(handle)`.
+        let odd_addr = 0x0000_0010_2030_4000u64;
+        let odd_size = 16_385u32;
+        assert!(constant_words(odd_addr, odd_size).is_none());
+        assert!(write_record(handle, View::Constant(odd_addr, odd_size)));
+        // SAFETY: as above.
+        let expected_raw = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let got = read_slot(handle);
+        assert_eq!(got.raw, expected_raw);
+        let SlotKind::Staged(rec) = got.kind else {
+            panic!("expected fallback table-entry constant to decode as SlotKind::Staged, got {:?}", got.kind);
+        };
+        assert_eq!(staged_record(handle), Some(rec));
+        assert_eq!(record_view(rec), Some(View::Constant(odd_addr, odd_size)));
+        assert_eq!(record_view(rec), view(handle));
+    }
+
+    #[test]
+    fn read_slot_retries_torn_stripe_writes_and_observes_only_complete_records() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{TryRecvError, channel};
+        use std::time::Duration;
+        use super::{Record, SlotKind, VIEW_TAG, constant_words, decode_slot, read_slot, writing};
+
+        #[repr(align(32))]
+        struct AlignedSlot([u32; 8]);
+        let mut slot = AlignedSlot([0; 8]);
+        let ptr = &raw mut slot.0;
+        let handle = ptr as u64;
+
+        let [const_i, const_gen] = constant_words(0x1_0000_4000, 1024).expect("inline constant fits");
+        let rec_a = [VIEW_TAG, const_i, const_gen, 0, 0, 0, 0, 0];
+        let rec_b = [VIEW_TAG, 99, 5, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let expected_a = decode_slot(rec_a);
+        let expected_b = decode_slot(rec_b);
+        assert_eq!(expected_a.kind, SlotKind::Constant(0x1_0000_4000, 1024));
+        assert_eq!(
+            expected_b.kind,
+            SlotKind::Staged(Record { i: 99, generation: 5, carried: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE] })
+        );
+
+        // Part 1: Deterministic stripe hold — while a writer holds the stripe with a torn
+        // half-written slot, `read_slot` must NOT return the torn snapshot; once completed
+        // and published, it returns the full committed record.
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = channel();
+            let (done_tx, done_rx) = channel();
+
+            let guard = writing(handle);
+            // Write a torn half-record: tag and i from rec_b, generation still 0.
+            // SAFETY: exclusive writer holding stripe; `slot` outlives scope.
+            unsafe {
+                (*ptr)[0] = VIEW_TAG;
+                (*ptr)[1] = rec_b[1];
+                (*ptr)[2] = 0;
+            }
+
+            let reader = scope.spawn(move || {
+                let _ = started_tx.send(());
+                let got = read_slot(handle);
+                let _ = done_tx.send(got);
+            });
+
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader thread started");
+            std::thread::yield_now();
+            assert_eq!(
+                done_rx.try_recv(),
+                Err(TryRecvError::Empty),
+                "read_slot must not return while a write is in progress on its stripe"
+            );
+
+            // Finish writing rec_b and release the stripe guard.
+            // SAFETY: still the sole writer; `slot` outlives scope.
+            unsafe { ptr.write(rec_b) };
+            drop(guard);
+
+            let got = done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("read_slot must finish once writer drops stripe guard");
+            assert_eq!(got, expected_b);
+            reader.join().expect("reader thread exited cleanly");
+        });
+
+        // Part 2: Concurrent word-by-word writer alternating between Constant and Staged records.
+        // Every `read_slot` snapshot must equal either `expected_a` or `expected_b`, never torn.
+        // SAFETY: `slot` initialized before spawning reader.
+        unsafe { ptr.write(rec_a) };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let done_ref = &done;
+            let reader = scope.spawn(move || {
+                let mut reads = 0u64;
+                while !done_ref.load(Ordering::Acquire) || reads < 64 {
+                    let got = read_slot(handle);
+                    assert!(
+                        got == expected_a || got == expected_b,
+                        "read_slot observed torn record: {got:?}"
+                    );
+                    reads += 1;
+                }
+            });
+
+            for iter in 0..4_000u32 {
+                let target = if iter % 2 == 0 { rec_b } else { rec_a };
+                let guard = writing(handle);
+                // Write word-by-word with volatile stores to maximize tearing window if stripe fails.
+                for (idx, &w) in target.iter().enumerate() {
+                    // SAFETY: sole writer holding stripe; index 0..8 within `slot`.
+                    unsafe { ((*ptr).as_mut_ptr().add(idx)).write_volatile(w) };
+                }
+                drop(guard);
+            }
+            done.store(true, Ordering::Release);
+            reader.join().expect("concurrent reader exited cleanly");
+        });
     }
 }

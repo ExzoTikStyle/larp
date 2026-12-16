@@ -49,8 +49,8 @@ pub(crate) enum Described {
 
 /// An entry's class in a layout: its run of words (shader resource views,
 /// unordered access views, constant buffer views), in the order the title
-/// lays them out. An entry of [`entries`] is its index in the table with
-/// the class at [`CLASS_SHIFT`].
+/// lays them out. An entry of [`LayoutCache::entries`] is its index in the
+/// table with the class at [`CLASS_SHIFT`].
 pub(crate) const SRV: u32 = 0;
 pub(crate) const UAV: u32 = 1;
 pub(crate) const CBV: u32 = 2;
@@ -113,39 +113,81 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
-/// The size in slots of the table `described` describes, with its entries
-/// put into `out` (each its index in the table, its class at
-/// [`CLASS_SHIFT`]), read from its layout now. None for no description or
-/// no layout. An entry at or past the table's size is left out (said once).
-pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
-    let (layout, persistent) = match described {
-        Described::None => return None,
-        Described::Transient(layout) => (layout, false),
-        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
-    };
-    if layout == 0 {
-        return None;
-    }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
+/// Reads the 16-byte layout header (`layout + 8..layout + 24`), covering the
+/// slot count (`+8..+10`), run counts (`+10..+16`), and trailing header words
+/// (`+16..+24`).
+///
+/// # Safety
+/// `layout` must be a non-null `rage_desc_table_layout` pointer valid for at
+/// least 24 bytes.
+unsafe fn read_layout_header(layout: u64) -> [u32; 4] {
+    const _: () = assert!(cfg!(target_endian = "little"));
+    // SAFETY: caller guarantees `layout` is a valid title layout of at least 24 bytes.
+    unsafe { ((layout + 8) as *const [u32; 4]).read_unaligned() }
+}
+
+/// The `(class, count)` entry runs declared in `header` (`layout + 8..layout + 24`),
+/// in the order the title's transient or persistent fill reads them.
+fn layout_runs(persistent: bool, header: [u32; 4]) -> [(u32, u32); 3] {
+    let b10 = (header[0] >> 16) & 0xFF;
+    let b11 = (header[0] >> 24) & 0xFF;
+    let b12 = header[1] & 0xFF;
+    let b13 = (header[1] >> 8) & 0xFF;
+    let b15 = (header[1] >> 24) & 0xFF;
+    if persistent {
+        [(SRV, b10 + b11), (UAV, b12 + b13), (CBV, b15)]
     } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
-    };
-    let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
+        [(SRV, b11), (UAV, b13), (CBV, b15)]
+    }
+}
+
+/// Total count of 32-bit entry words following the header for `header` under
+/// `persistent` run rules (at most `5 * 255 = 1275` words / `5100` bytes).
+fn layout_word_count(persistent: bool, header: [u32; 4]) -> usize {
+    layout_runs(persistent, header).into_iter().map(|(_, n)| n as usize).sum()
+}
+
+/// Borrows the raw little-endian entry words (`word_count * 4` bytes) at
+/// `layout + 24`.
+///
+/// # Safety
+/// `layout` must be a non-null `rage_desc_table_layout` pointer whose entry
+/// word array at `layout + 24` is valid for immutable reads of
+/// `word_count * 4` bytes for lifetime `'a` (with `word_count * 4 <= isize::MAX as usize`),
+/// matching the run counts declared in the layout's header.
+unsafe fn read_layout_raw_bytes<'a>(layout: u64, word_count: usize) -> &'a [u8] {
+    if word_count == 0 {
+        return &[];
+    }
+    // SAFETY: caller guarantees `layout + 24` is valid for `word_count * 4`
+    // readable bytes for `'a`; `u8` has alignment 1, so unaligned `layout` is
+    // sound.
+    unsafe { std::slice::from_raw_parts((layout + 24) as *const u8, word_count * 4) }
+}
+
+/// Parses a layout's entries from its already-read 16-byte header
+/// (`layout + 8..layout + 24`) and raw little-endian entry bytes
+/// (`layout + 24..`), returning the table's slot count and appending each
+/// in-bounds entry (`k | class << CLASS_SHIFT`) to `out`. An entry at or
+/// past the table's size is left out (said once).
+fn parse_entries_from_bytes(
+    layout: u64,
+    persistent: bool,
+    header: [u32; 4],
+    raw_bytes: &[u8],
+    out: &mut Vec<u32>,
+) -> u32 {
+    let count = header[0] & 0xFFFF;
+    let runs = layout_runs(persistent, header);
+    let word_count: usize = runs.iter().map(|&(_, n)| n as usize).sum();
+    out.reserve(word_count);
+    let mut words =
+        raw_bytes.chunks_exact(4).map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     for (class, n) in runs {
         for _ in 0..n {
-            // SAFETY: as above, the layout's words.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
+            let Some(word) = words.next() else {
+                return count;
+            };
             let k = word >> 16 & 0x3FF;
             if k >= count {
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -162,7 +204,151 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
-    Some(count)
+    count
+}
+
+/// The size in slots of the table `described` describes, with its entries
+/// put into `out` (each its index in the table, its class at
+/// [`CLASS_SHIFT`]), read directly from its layout. None for no description
+/// or no layout.
+#[cfg(test)]
+pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    let (layout, persistent) = match described {
+        Described::None => return None,
+        Described::Transient(layout) => (layout, false),
+        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
+    };
+    if layout == 0 {
+        return None;
+    }
+    // SAFETY: a layout the title's fill or table object names, title data
+    // that lives as long as the program or the object using it.
+    let header = unsafe { read_layout_header(layout) };
+    let word_count = layout_word_count(persistent, header);
+    // SAFETY: as above; `layout + 24` holds the `word_count` entry words
+    // declared in `header`.
+    let raw_bytes = unsafe { read_layout_raw_bytes(layout, word_count) };
+    Some(parse_entries_from_bytes(layout, persistent, header, raw_bytes, out))
+}
+
+/// Direct-mapped slot count for [`LayoutCache`].
+const LAYOUT_CACHE_SLOTS: usize = 64;
+/// Max retained capacity per cached layout buffer across list resets.
+const LAYOUT_ENTRY_KEEP_BYTES: usize = 4 << 10;
+
+/// One cached parsed `rage_desc_table_layout`, verified by its 16-byte header
+/// (`layout + 8..layout + 24`) and raw entry words (`layout + 24..`).
+#[derive(Default)]
+struct LayoutEntry {
+    layout: u64,
+    persistent: bool,
+    header: [u32; 4],
+    raw_bytes: Vec<u8>,
+    count: u32,
+    entries: Vec<u32>,
+}
+
+/// Per-list direct-mapped cache of parsed `rage_desc_table_layout` entries,
+/// verified against the live 16-byte header and raw entry bytes on every
+/// lookup so repeated fills with an unchanged layout skip re-parsing while
+/// any header or body mutation invalidates and reparses cleanly.
+#[derive(Default)]
+pub(crate) struct LayoutCache {
+    slots: Vec<LayoutEntry>,
+    filled: usize,
+}
+
+impl LayoutCache {
+    fn slot_index(layout: u64, persistent: bool) -> usize {
+        const _: () = assert!(LAYOUT_CACHE_SLOTS.is_power_of_two());
+        let h = (layout ^ (layout >> 17) ^ u64::from(persistent)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> (64 - LAYOUT_CACHE_SLOTS.trailing_zeros())) as usize
+    }
+
+    /// Invalidates all cached layouts while retaining bounded entry buffer
+    /// capacity for recycled command lists.
+    pub(crate) fn clear(&mut self) {
+        if self.filled == 0 {
+            return;
+        }
+        for slot in &mut self.slots {
+            slot.layout = 0;
+            if slot.entries.capacity().saturating_mul(std::mem::size_of::<u32>()) > LAYOUT_ENTRY_KEEP_BYTES {
+                slot.entries = Vec::new();
+            } else {
+                slot.entries.clear();
+            }
+            if slot.raw_bytes.capacity() > LAYOUT_ENTRY_KEEP_BYTES {
+                slot.raw_bytes = Vec::new();
+            } else {
+                slot.raw_bytes.clear();
+            }
+        }
+        self.filled = 0;
+    }
+
+    /// Looks up or parses `layout` (under `persistent` run rules), verifying
+    /// the 16-byte header at `layout + 8..layout + 24` and the raw entry words
+    /// at `layout + 24..`. Appends parsed entries to `out` and returns
+    /// `(count, hit)`.
+    ///
+    /// # Safety
+    /// `layout` must be a non-null `rage_desc_table_layout` pointer valid for
+    /// its header and declared entry words.
+    pub(crate) unsafe fn entries_at(&mut self, layout: u64, persistent: bool, out: &mut Vec<u32>) -> (u32, bool) {
+        // SAFETY: caller guarantees `layout` is a valid title layout.
+        let header = unsafe { read_layout_header(layout) };
+        let word_count = layout_word_count(persistent, header);
+        // SAFETY: caller guarantees `layout + 24` is valid for the `word_count`
+        // entry words declared in `header`.
+        let live_raw = unsafe { read_layout_raw_bytes(layout, word_count) };
+        if self.slots.is_empty() {
+            self.slots.resize_with(LAYOUT_CACHE_SLOTS, LayoutEntry::default);
+        }
+        let slot = &mut self.slots[Self::slot_index(layout, persistent)];
+        if slot.layout == layout && slot.persistent == persistent && slot.header == header {
+            if slot.raw_bytes.as_slice() == live_raw {
+                out.extend_from_slice(&slot.entries);
+                return (slot.count, true);
+            }
+            #[cfg(feature = "diagnostics")]
+            add(N::LayoutCacheMismatch, 1);
+        }
+        if slot.layout == 0 {
+            self.filled += 1;
+        }
+        slot.raw_bytes.clear();
+        slot.raw_bytes.extend_from_slice(live_raw);
+        slot.entries.clear();
+        let count = parse_entries_from_bytes(layout, persistent, header, &slot.raw_bytes, &mut slot.entries);
+        slot.layout = layout;
+        slot.persistent = persistent;
+        slot.header = header;
+        slot.count = count;
+        out.extend_from_slice(&slot.entries);
+        (count, false)
+    }
+
+    /// The size in slots of the table `described` describes, with its entries
+    /// put into `out` (each its index in the table, its class at
+    /// [`CLASS_SHIFT`]), served from this cache when the 16-byte header at
+    /// `layout + 8..layout + 24` and the raw entry words at `layout + 24..`
+    /// match and re-parsed on miss. None for no description or no layout.
+    pub(crate) fn entries(&mut self, described: Described, out: &mut Vec<u32>) -> Option<u32> {
+        let (layout, persistent) = match described {
+            Described::None => return None,
+            Described::Transient(layout) => (layout, false),
+            Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
+        };
+        if layout == 0 {
+            return None;
+        }
+        // SAFETY: a layout the title's fill or table object names, title data
+        // that lives as long as the program or the object using it.
+        let (count, hit) = unsafe { self.entries_at(layout, persistent, out) };
+        add(if hit { N::LayoutCacheHits } else { N::LayoutCacheMisses }, 1);
+        Some(count)
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -373,6 +559,14 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Parsed layout cache hits and fallbacks (cold miss, collision, header
+    /// change, or entry-word change triggering a full layout parse).
+    LayoutCacheHits,
+    LayoutCacheMisses,
+    /// Diagnostics builds' counter: header-matched lookups whose raw entry
+    /// words changed and triggered a cache invalidation and reparse.
+    #[cfg(feature = "diagnostics")]
+    LayoutCacheMismatch,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -404,6 +598,11 @@ const TOGETHER: u32 = 256;
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
 pub(crate) fn add(n: N, by: u64) {
+    #[cfg(feature = "diagnostics")]
+    if matches!(n, N::LayoutCacheMismatch) {
+        TOTAL[n as usize].fetch_add(by, Relaxed);
+        return;
+    }
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
@@ -453,7 +652,8 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         layout cache: {:.0} hits, {:.0} fallbacks{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -480,6 +680,8 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::LayoutCacheHits),
+        at(N::LayoutCacheMisses),
         carry_check_text(v),
     )
 }
@@ -489,10 +691,11 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
     #[cfg(feature = "diagnostics")]
     return format!(
         "; check: {:.0} carried words compared with the word a build finds, {:.3} different, {:.3} more a slot of \
-         an ended set of views of per-frame memory",
+         an ended set of views of per-frame memory, {:.3} layout cache body-change invalidations",
         _v[N::CarryCompared as usize],
         _v[N::CarryDifferent as usize],
         _v[N::CarrySetEnded as usize],
+        _v[N::LayoutCacheMismatch as usize],
     );
     #[cfg(not(feature = "diagnostics"))]
     String::new()
@@ -623,5 +826,327 @@ mod tests {
         }
 
         writer.join().expect("writer thread completed");
+    }
+
+    #[repr(C)]
+    struct FakeLayout<const N: usize> {
+        prefix: [u8; 8],
+        header: [u32; 4],
+        words: [u32; N],
+    }
+
+    fn make_header(count: u16, b10: u8, b11: u8, b12: u8, b13: u8, b14: u8, b15: u8, h2: u32, h3: u32) -> [u32; 4] {
+        [
+            u32::from(count) | u32::from(b10) << 16 | u32::from(b11) << 24,
+            u32::from(b12) | u32::from(b13) << 8 | u32::from(b14) << 16 | u32::from(b15) << 24,
+            h2,
+            h3,
+        ]
+    }
+
+    fn slot_word(slot: u32) -> u32 {
+        (slot & 0x3FF) << 16
+    }
+
+    #[test]
+    fn layout_cache_hits_on_unchanged_header_and_matches_direct_parse() {
+        let layout = FakeLayout {
+            prefix: [0; 8],
+            // count=8, transient SRV=2 (+11), UAV=1 (+13), CBV=2 (+15)
+            header: make_header(8, 0, 2, 0, 1, 0, 2, 0x1122_3344, 0x5566_7788),
+            // Include an out-of-bounds decoy slot (slot 9 >= count 8) that must be dropped.
+            words: [slot_word(1), slot_word(9), slot_word(4), slot_word(0), slot_word(7)],
+        };
+        let ptr = std::ptr::from_ref(&layout) as u64;
+
+        let mut direct = Vec::new();
+        let direct_count = entries(Described::Transient(ptr), &mut direct).expect("valid transient layout");
+        assert_eq!(direct_count, 8);
+        assert_eq!(
+            direct,
+            vec![1 | SRV << CLASS_SHIFT, 4 | UAV << CLASS_SHIFT, 0 | CBV << CLASS_SHIFT, 7 | CBV << CLASS_SHIFT]
+        );
+
+        let mut cache = LayoutCache::default();
+        let mut out = Vec::new();
+        // SAFETY: `layout` is a valid local FakeLayout for the duration of the test.
+        let (count1, hit1) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit1, "first lookup must miss and populate the cache");
+        assert_eq!(count1, direct_count);
+        assert_eq!(out, direct);
+
+        out.clear();
+        // SAFETY: as above.
+        let (count2, hit2) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(hit2, "second lookup with unchanged 16-byte header must hit");
+        assert_eq!(count2, direct_count);
+        assert_eq!(out, direct);
+
+        // High-level `entries()` wrapper returns identical results and handles None/null.
+        out.clear();
+        assert_eq!(cache.entries(Described::Transient(ptr), &mut out), Some(direct_count));
+        assert_eq!(out, direct);
+        out.clear();
+        assert_eq!(cache.entries(Described::None, &mut out), None);
+        assert_eq!(cache.entries(Described::Transient(0), &mut out), None);
+    }
+
+    #[test]
+    fn layout_cache_invalidates_when_any_header_word_changes() {
+        let mut layout = FakeLayout {
+            prefix: [0; 8],
+            header: make_header(6, 0, 1, 0, 1, 0, 1, 0xAAAA_0001, 0xBBBB_0002),
+            words: [slot_word(0), slot_word(2), slot_word(5), slot_word(3)],
+        };
+        let mut cache = LayoutCache::default();
+        let mut out = Vec::new();
+
+        // Populate cache.
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        // SAFETY: `layout` is a valid local FakeLayout.
+        let (c0, hit0) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit0);
+        assert_eq!(c0, 6);
+        assert_eq!(out, vec![0 | SRV << CLASS_SHIFT, 2 | UAV << CLASS_SHIFT, 5 | CBV << CLASS_SHIFT]);
+
+        // Mutate header[0] (slot count 6 -> 10, SRV run 1 -> 2).
+        layout.header = make_header(10, 0, 2, 0, 1, 0, 1, 0xAAAA_0001, 0xBBBB_0002);
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        out.clear();
+        // SAFETY: `layout` has 4 words, matching 2 + 1 + 1.
+        let (c1, hit1) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit1, "changing header[0] must invalidate the cache");
+        assert_eq!(c1, 10);
+        assert_eq!(
+            out,
+            vec![0 | SRV << CLASS_SHIFT, 2 | SRV << CLASS_SHIFT, 5 | UAV << CLASS_SHIFT, 3 | CBV << CLASS_SHIFT]
+        );
+
+        // Mutate header[1] (reserved byte +14).
+        layout.header = make_header(10, 0, 2, 0, 1, 1, 1, 0xAAAA_0001, 0xBBBB_0002);
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        out.clear();
+        // SAFETY: as above.
+        let (_, hit2) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit2, "changing header[1] must invalidate the cache");
+
+        // Mutate header[2] (+16..+20) and change entry words alongside it.
+        layout.header = make_header(10, 0, 2, 0, 1, 1, 1, 0xAAAA_0002, 0xBBBB_0002);
+        layout.words[0] = slot_word(9);
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        out.clear();
+        // SAFETY: as above.
+        let (_, hit3) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit3, "changing header[2] must invalidate the cache");
+        assert_eq!(out[0], 9 | SRV << CLASS_SHIFT);
+
+        // Mutate header[3] (+20..+24) and change entry words alongside it.
+        layout.header = make_header(10, 0, 2, 0, 1, 1, 1, 0xAAAA_0002, 0xBBBB_0003);
+        layout.words[3] = slot_word(8);
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        out.clear();
+        // SAFETY: as above.
+        let (_, hit4) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit4, "changing header[3] must invalidate the cache");
+        assert_eq!(out[3], 8 | CBV << CLASS_SHIFT);
+
+        // Next lookup with unchanged header hits again; clear() forces a miss.
+        out.clear();
+        // SAFETY: as above.
+        let (_, hit5) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(hit5);
+        cache.clear();
+        out.clear();
+        // SAFETY: as above.
+        let (_, hit6) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit6, "clear() must invalidate cached layouts");
+    }
+
+    #[test]
+    fn layout_cache_distinguishes_transient_and_persistent_modes() {
+        let layout = FakeLayout {
+            prefix: [0; 8],
+            // +10=1, +11=1 (transient SRV=1, persistent SRV=2), +12=1, +13=0 (transient UAV=0, persistent UAV=1), +15=1
+            header: make_header(8, 1, 1, 1, 0, 0, 1, 0, 0),
+            words: [slot_word(0), slot_word(1), slot_word(2), slot_word(3)],
+        };
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        let mut cache = LayoutCache::default();
+        let mut transient = Vec::new();
+        let mut persistent = Vec::new();
+
+        // SAFETY: `layout` has 4 entry words, covering both transient (2) and persistent (4) runs.
+        let (tc, thit) = unsafe { cache.entries_at(ptr, false, &mut transient) };
+        let (pc, phit) = unsafe { cache.entries_at(ptr, true, &mut persistent) };
+        assert!(!thit && !phit);
+        assert_eq!(tc, 8);
+        assert_eq!(pc, 8);
+        assert_eq!(transient, vec![0 | SRV << CLASS_SHIFT, 1 | CBV << CLASS_SHIFT]);
+        assert_eq!(
+            persistent,
+            vec![
+                0 | SRV << CLASS_SHIFT,
+                1 | SRV << CLASS_SHIFT,
+                2 | UAV << CLASS_SHIFT,
+                3 | CBV << CLASS_SHIFT,
+            ]
+        );
+    }
+
+    #[test]
+    fn layout_cache_invalidates_when_body_changes_under_same_header() {
+        let mut layout = FakeLayout {
+            prefix: [0; 8],
+            header: make_header(8, 0, 1, 0, 0, 0, 1, 0x1, 0x2),
+            words: [slot_word(1), slot_word(2)],
+        };
+        let mut cache = LayoutCache::default();
+        let mut out = Vec::new();
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        // SAFETY: valid local layout.
+        let (count1, hit1) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit1, "cold lookup must miss");
+        assert_eq!(count1, 8);
+        assert_eq!(out, vec![1 | SRV << CLASS_SHIFT, 2 | CBV << CLASS_SHIFT]);
+
+        out.clear();
+        // SAFETY: valid local layout.
+        let (count2, hit2) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(hit2, "unchanged layout must hit");
+        assert_eq!(count2, 8);
+        assert_eq!(out, vec![1 | SRV << CLASS_SHIFT, 2 | CBV << CLASS_SHIFT]);
+
+        #[cfg(feature = "diagnostics")]
+        let before = TOTAL[N::LayoutCacheMismatch as usize].load(Relaxed);
+
+        // Mutate an entry word without changing the 16-byte header.
+        layout.words[0] = slot_word(5);
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        out.clear();
+        // SAFETY: valid local layout; raw-byte verification must invalidate and reparse cleanly.
+        let (count3, hit3) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit3, "mutating entry words under an unchanged header must invalidate the cache");
+        assert_eq!(count3, 8);
+        assert_eq!(out, vec![5 | SRV << CLASS_SHIFT, 2 | CBV << CLASS_SHIFT]);
+
+        #[cfg(feature = "diagnostics")]
+        assert!(
+            TOTAL[N::LayoutCacheMismatch as usize].load(Relaxed) > before,
+            "body-change invalidation must increment LayoutCacheMismatch"
+        );
+
+        // Subsequent lookup with the updated body must hit and serve the updated entries.
+        out.clear();
+        // SAFETY: valid local layout.
+        let (count4, hit4) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(hit4, "subsequent lookup after reparse must hit");
+        assert_eq!(count4, 8);
+        assert_eq!(out, vec![5 | SRV << CLASS_SHIFT, 2 | CBV << CLASS_SHIFT]);
+    }
+
+    #[test]
+    fn layout_cache_handles_empty_runs() {
+        let layout = FakeLayout::<0> {
+            prefix: [0; 8],
+            header: make_header(4, 0, 0, 0, 0, 0, 0, 0x1234, 0x5678),
+            words: [],
+        };
+        let ptr = std::ptr::from_ref(&layout) as u64;
+        assert_eq!(layout_word_count(false, layout.header), 0);
+        assert_eq!(layout_word_count(true, layout.header), 0);
+
+        let mut direct = Vec::new();
+        assert_eq!(entries(Described::Transient(ptr), &mut direct), Some(4));
+        assert!(direct.is_empty());
+
+        let mut cache = LayoutCache::default();
+        let mut out = Vec::new();
+        // SAFETY: valid local layout with zero declared entry words.
+        let (c1, hit1) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit1);
+        assert_eq!(c1, 4);
+        assert!(out.is_empty());
+
+        // SAFETY: as above.
+        let (c2, hit2) = unsafe { cache.entries_at(ptr, false, &mut out) };
+        assert!(hit2);
+        assert_eq!(c2, 4);
+        assert!(out.is_empty());
+
+        // SAFETY: as above, persistent mode with zero declared entry words.
+        let (c3, hit3) = unsafe { cache.entries_at(ptr, true, &mut out) };
+        assert!(!hit3);
+        assert_eq!(c3, 4);
+        assert!(out.is_empty());
+
+        // SAFETY: as above.
+        let (c4, hit4) = unsafe { cache.entries_at(ptr, true, &mut out) };
+        assert!(hit4);
+        assert_eq!(c4, 4);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn layout_cache_clear_trims_oversized_raw_bytes_capacity() {
+        // 1100 words = 4400 bytes > LAYOUT_ENTRY_KEEP_BYTES (4096).
+        let big = FakeLayout {
+            prefix: [0; 8],
+            header: make_header(1200, 255, 255, 255, 255, 0, 80, 0, 0),
+            words: std::array::from_fn::<u32, 1100, _>(|i| slot_word((i % 1024) as u32)),
+        };
+        let big_ptr = std::ptr::from_ref(&big) as u64;
+        assert_eq!(layout_word_count(true, big.header), 1100);
+
+        let mut cache = LayoutCache::default();
+        let mut out = Vec::new();
+        // SAFETY: valid local layout with 1100 entry words.
+        let (count, hit) = unsafe { cache.entries_at(big_ptr, true, &mut out) };
+        assert!(!hit);
+        assert_eq!(count, 1200);
+        assert_eq!(out.len(), 1100);
+
+        let big_slot = LayoutCache::slot_index(big_ptr, true);
+        assert!(cache.slots[big_slot].raw_bytes.capacity() > LAYOUT_ENTRY_KEEP_BYTES);
+        assert!(cache.slots[big_slot].entries.capacity() * std::mem::size_of::<u32>() > LAYOUT_ENTRY_KEEP_BYTES);
+
+        cache.clear();
+        assert_eq!(cache.filled, 0);
+        assert_eq!(cache.slots[big_slot].layout, 0);
+        assert_eq!(cache.slots[big_slot].raw_bytes.capacity(), 0);
+        assert_eq!(cache.slots[big_slot].entries.capacity(), 0);
+
+        // Positive control: small layout buffers stay retained across clear().
+        let small = FakeLayout {
+            prefix: [0; 8],
+            header: make_header(8, 0, 1, 0, 0, 0, 1, 0, 0),
+            words: [slot_word(1), slot_word(2)],
+        };
+        let small_ptr = std::ptr::from_ref(&small) as u64;
+        out.clear();
+        // SAFETY: valid local layout with 2 entry words.
+        let (_, hit_small) = unsafe { cache.entries_at(small_ptr, false, &mut out) };
+        assert!(!hit_small);
+
+        let small_slot = LayoutCache::slot_index(small_ptr, false);
+        let raw_cap = cache.slots[small_slot].raw_bytes.capacity();
+        let ent_cap = cache.slots[small_slot].entries.capacity();
+        assert!(raw_cap >= 8 && raw_cap <= LAYOUT_ENTRY_KEEP_BYTES);
+        assert!(ent_cap >= 2 && ent_cap * std::mem::size_of::<u32>() <= LAYOUT_ENTRY_KEEP_BYTES);
+
+        cache.clear();
+        assert_eq!(cache.slots[small_slot].layout, 0);
+        assert!(cache.slots[small_slot].raw_bytes.is_empty());
+        assert_eq!(cache.slots[small_slot].raw_bytes.capacity(), raw_cap);
+        assert!(cache.slots[small_slot].entries.is_empty());
+        assert_eq!(cache.slots[small_slot].entries.capacity(), ent_cap);
+    }
+
+    #[test]
+    fn report_text_includes_layout_cache_hits_and_fallbacks() {
+        let mut counts = [0.0; COUNTS];
+        counts[N::LayoutCacheHits as usize] = 123.0;
+        counts[N::LayoutCacheMisses as usize] = 7.0;
+        let line = text(&counts);
+        assert!(line.contains("layout cache: 123 hits, 7 fallbacks"), "{line}");
     }
 }
