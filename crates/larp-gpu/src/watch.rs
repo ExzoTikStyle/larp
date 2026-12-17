@@ -1517,6 +1517,9 @@ impl Drop for Writing {
 /// opened. It tells no consumer of the bytes: [`write_told`] does, once they are
 /// in.
 fn write_begins(at: usize, len: usize) {
+    // Recommit any placed-decommitted texture pages before a kernel-mode or
+    // runtime write into title memory that bypasses the user-mode VEH.
+    crate::pager::recommit_placed_range_for_write(at, len);
     // Not final any longer (`crate::finals`): the guards see this write.
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
@@ -1556,6 +1559,7 @@ fn write_told(at: usize, len: usize) {
 /// the copies that took the block before it keep the old bytes. Either
 /// way for good: the block stays clean.
 pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
+    crate::pager::recommit_placed_range_for_write(at, len);
     // What shaders wrote, put back: not final any longer
     // (`crate::finals`; a title copy done here was told so already).
     crate::finals::written(at, len, true);

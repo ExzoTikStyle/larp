@@ -224,20 +224,19 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 }
 
 /// The content of `pages` (title memory, committed; sorted, apart) goes back
-/// to the system, the range left committed: `DiscardVirtualMemory`, which
-/// on Windows takes the pages out of the process's working set at once;
-/// where it refuses, `VirtualAlloc` with `MEM_RESET` (under Wine both come
-/// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
-/// and a later read finds zeros). What each did is counted
-/// (`crate::mips::given_up`).
+/// to the system: eligible 4 KiB pages inside the streaming arena are
+/// decommitted (`crate::pager::decommit_placed_pages`) to release pagefile
+/// commit, and any remaining fallback ranges use `DiscardVirtualMemory` /
+/// `MEM_RESET`.
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
     if pages.is_empty() {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
+    let (_decommitted, fallback) = crate::pager::decommit_placed_pages(pages);
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
-    for &(a, b) in pages {
+    for &(a, b) in &fallback {
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
         // hold only loaded textures' bytes, which are on the card now and

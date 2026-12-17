@@ -131,7 +131,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Why a [`FreeSignal`] wait ended, from the condvar result: the wait ended
@@ -183,6 +183,623 @@ static DECOMMIT_CV: Condvar = Condvar::new();
 static WARM_CAP_CACHE: Mutex<Option<WarmCapCache>> = Mutex::new(None);
 static LAST_WARM_CAP: AtomicU64 = AtomicU64::new(WARM_CAP_NORMAL);
 const MAX_RECLAIM_RETRIES: usize = 2;
+
+const SMALL_PAGE: usize = 4096;
+
+const PAGE_COMMITTED: u8 = 0;
+const PAGE_DECOMMITTING: u8 = 1;
+const PAGE_DECOMMITTED: u8 = 2;
+const PAGE_RECOMMITTING: u8 = 3;
+const PAGE_FREEING: u8 = 4;
+
+/// Per-page atomic state word abstracted so `loom` can model the exact
+/// `decommit` / `recommit` / `VEH fault` protocol alongside `AtomicU8`.
+trait PageStateWord {
+    fn new(v: u8) -> Self;
+    fn load_acquire(&self) -> u8;
+    fn compare_exchange_acqrel(&self, current: u8, new: u8) -> Result<u8, u8>;
+    fn store_release(&self, v: u8);
+}
+
+impl PageStateWord for AtomicU8 {
+    fn new(v: u8) -> Self {
+        AtomicU8::new(v)
+    }
+
+    fn load_acquire(&self) -> u8 {
+        // Acquire: pairs with Release stores/CAS in decommit/recommit transitions.
+        self.load(Ordering::Acquire)
+    }
+
+    fn compare_exchange_acqrel(&self, current: u8, new: u8) -> Result<u8, u8> {
+        // AcqRel/Acquire: serializes state ownership transitions per 4 KiB page.
+        self.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+    }
+
+    fn store_release(&self, v: u8) {
+        // Release: publishes finished VirtualFree/VirtualAlloc transition to waiters.
+        self.store(v, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultAction {
+    NotOurs,
+    Handled,
+}
+
+struct FreeClaim {
+    first_page: usize,
+    last_page: usize,
+    prev_decommitted: Vec<bool>,
+    decommitted_bytes: u64,
+}
+
+/// Tracks 4 KiB pages inside the streaming arena whose loaded-texture content
+/// was decommitted via `VirtualFree(..., MEM_DECOMMIT)` after GPU upload.
+struct PlacedDecommitMap<W: PageStateWord = AtomicU8> {
+    base: usize,
+    len: usize,
+    states: Box<[W]>,
+}
+
+impl<W: PageStateWord> PlacedDecommitMap<W> {
+    fn new(base: usize, len: usize) -> Self {
+        let pages = len / SMALL_PAGE;
+        let states = (0..pages).map(|_| W::new(PAGE_COMMITTED)).collect::<Vec<_>>().into_boxed_slice();
+        Self { base, len, states }
+    }
+
+    #[inline]
+    fn page_idx(&self, addr: usize) -> Option<usize> {
+        let off = addr.checked_sub(self.base)?;
+        if off >= self.len {
+            return None;
+        }
+        Some(off / SMALL_PAGE)
+    }
+
+    fn covers(&self, start: usize, end: usize) -> bool {
+        start >= self.base
+            && end > start
+            && end.checked_sub(self.base).is_some_and(|off| off <= self.len)
+            && start % SMALL_PAGE == 0
+            && end % SMALL_PAGE == 0
+    }
+
+    fn finish_decommit_run(&self, first_page: usize, last_page: usize, committed: bool) {
+        let target = if committed { PAGE_COMMITTED } else { PAGE_DECOMMITTED };
+        for p in first_page..last_page {
+            self.states[p].store_release(target);
+        }
+    }
+
+    fn decommit_range_with(
+        &self,
+        start: usize,
+        end: usize,
+        decommitted_now: &AtomicU64,
+        decommitted_ever: &AtomicU64,
+        committed_counter: &AtomicU64,
+        mut free_fn: impl FnMut(usize, usize) -> bool,
+    ) -> (u64, Vec<(usize, usize)>) {
+        if !self.covers(start, end) {
+            return (0, vec![(start, end)]);
+        }
+        let first_page = (start - self.base) / SMALL_PAGE;
+        let last_page = (end - self.base) / SMALL_PAGE;
+        let mut decommitted = 0u64;
+        let mut fallback = Vec::new();
+        let mut run_start: Option<usize> = None;
+
+        let mut flush_run = |rs: usize, re: usize| {
+            let run_addr = self.base + rs * SMALL_PAGE;
+            let run_len = (re - rs) * SMALL_PAGE;
+            let run_u64 = run_len as u64;
+            // Release: publish pending decommit before VirtualFree so a concurrent VEH
+            // fault sees `PLACED_DECOMMITTED_NOW > 0` and waits on `PAGE_DECOMMITTING`.
+            decommitted_now.fetch_add(run_u64, Ordering::Release);
+            let ok = free_fn(run_addr, run_len);
+            if ok {
+                self.finish_decommit_run(rs, re, false);
+                // Release: pairs with Acquire loads in decommit_range_with before VirtualFree.
+                committed_counter.fetch_sub(run_u64, Relaxed);
+                // Release: pairs with Acquire load in placed_page_fault fast-path.
+                decommitted_ever.fetch_add(run_u64, Ordering::Release);
+                decommitted += run_u64;
+            } else {
+                // Release: pair with Acquire loads before rolling back page ownership.
+                decommitted_now.fetch_sub(run_u64, Ordering::Release);
+                self.finish_decommit_run(rs, re, true);
+                fallback.push((run_addr, run_addr + run_len));
+            }
+        };
+
+        for p in first_page..last_page {
+            if self.states[p].compare_exchange_acqrel(PAGE_COMMITTED, PAGE_DECOMMITTING).is_ok() {
+                if run_start.is_none() {
+                    run_start = Some(p);
+                }
+            } else if let Some(rs) = run_start.take() {
+                flush_run(rs, p);
+            }
+        }
+        if let Some(rs) = run_start.take() {
+            flush_run(rs, last_page);
+        }
+        (decommitted, fallback)
+    }
+
+    fn clear_range(&self, start: usize, end: usize) -> u64 {
+        let clamped_start = start.max(self.base);
+        let clamped_end = end.min(self.base.saturating_add(self.len));
+        if clamped_start >= clamped_end {
+            return 0;
+        }
+        let aligned_start = clamped_start & !(SMALL_PAGE - 1);
+        let aligned_end = clamped_end.next_multiple_of(SMALL_PAGE).min(self.base.saturating_add(self.len));
+        let first_page = (aligned_start - self.base) / SMALL_PAGE;
+        let last_page = (aligned_end - self.base) / SMALL_PAGE;
+        let mut cleared = 0u64;
+        for p in first_page..last_page {
+            loop {
+                match self.states[p].load_acquire() {
+                    PAGE_COMMITTED | PAGE_FREEING => break,
+                    PAGE_DECOMMITTING | PAGE_RECOMMITTING => std::hint::spin_loop(),
+                    PAGE_DECOMMITTED => {
+                        if self.states[p].compare_exchange_acqrel(PAGE_DECOMMITTED, PAGE_COMMITTED).is_ok() {
+                            cleared += SMALL_PAGE as u64;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        cleared
+    }
+
+    fn begin_free_range_with(&self, start: usize, end: usize, mut yield_fn: impl FnMut()) -> Option<FreeClaim> {
+        let clamped_start = start.max(self.base);
+        let clamped_end = end.min(self.base.saturating_add(self.len));
+        if clamped_start >= clamped_end {
+            return None;
+        }
+        let aligned_start = clamped_start & !(SMALL_PAGE - 1);
+        let aligned_end = clamped_end.next_multiple_of(SMALL_PAGE).min(self.base.saturating_add(self.len));
+        let first_page = (aligned_start - self.base) / SMALL_PAGE;
+        let last_page = (aligned_end - self.base) / SMALL_PAGE;
+        if first_page >= last_page {
+            return None;
+        }
+        let mut prev_decommitted = Vec::with_capacity(last_page - first_page);
+        let mut decommitted_bytes = 0u64;
+        for p in first_page..last_page {
+            loop {
+                match self.states[p].load_acquire() {
+                    PAGE_COMMITTED => {
+                        if self.states[p]
+                            .compare_exchange_acqrel(PAGE_COMMITTED, PAGE_FREEING)
+                            .is_ok()
+                        {
+                            prev_decommitted.push(false);
+                            break;
+                        }
+                    }
+                    PAGE_DECOMMITTED => {
+                        if self.states[p]
+                            .compare_exchange_acqrel(PAGE_DECOMMITTED, PAGE_FREEING)
+                            .is_ok()
+                        {
+                            prev_decommitted.push(true);
+                            decommitted_bytes += SMALL_PAGE as u64;
+                            break;
+                        }
+                    }
+                    PAGE_DECOMMITTING | PAGE_RECOMMITTING | PAGE_FREEING => {
+                        yield_fn();
+                    }
+                    _ => {
+                        prev_decommitted.push(false);
+                        break;
+                    }
+                }
+            }
+        }
+        Some(FreeClaim {
+            first_page,
+            last_page,
+            prev_decommitted,
+            decommitted_bytes,
+        })
+    }
+
+    fn finish_free_range(&self, claim: FreeClaim, freed_ok: bool, decommitted_now: &AtomicU64) -> u64 {
+        if freed_ok {
+            for p in claim.first_page..claim.last_page {
+                self.states[p].store_release(PAGE_COMMITTED);
+            }
+            if claim.decommitted_bytes > 0 {
+                // Release: pairs with Acquire loads of PLACED_DECOMMITTED_NOW.
+                decommitted_now.fetch_sub(claim.decommitted_bytes, Ordering::Release);
+            }
+            claim.decommitted_bytes
+        } else {
+            for (idx, p) in (claim.first_page..claim.last_page).enumerate() {
+                let restore = if claim.prev_decommitted[idx] {
+                    PAGE_DECOMMITTED
+                } else {
+                    PAGE_COMMITTED
+                };
+                self.states[p].store_release(restore);
+            }
+            0
+        }
+    }
+
+    /// Recommits any decommitted 4 KiB pages overlapping `[start, end)` by
+    /// coalescing contiguous `PAGE_DECOMMITTED` pages into single `VirtualAlloc` calls.
+    fn recommit_range(&self, start: usize, end: usize) -> Result<u64, std::io::Error> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let clamped_start = (start & !(SMALL_PAGE - 1)).max(self.base);
+        let clamped_end = end
+            .next_multiple_of(SMALL_PAGE)
+            .min(self.base.saturating_add(self.len));
+        if clamped_start >= clamped_end {
+            return Ok(0);
+        }
+        let first_page = (clamped_start - self.base) / SMALL_PAGE;
+        let last_page = (clamped_end - self.base) / SMALL_PAGE;
+        let mut total_cleared = 0u64;
+        let mut run_start: Option<usize> = None;
+
+        let flush_run = |rs: usize, re: usize, cleared_acc: &mut u64| -> Result<(), std::io::Error> {
+            let run_addr = self.base + rs * SMALL_PAGE;
+            let run_len = (re - rs) * SMALL_PAGE;
+            let run_u64 = run_len as u64;
+            let started = std::time::Instant::now();
+            // SAFETY: range lies inside the arena reservation owned by pager.
+            let ptr = unsafe { VirtualAlloc(run_addr as *const _, run_len, MEM_COMMIT, PAGE_READWRITE) };
+            let err = ptr.is_null().then(std::io::Error::last_os_error);
+            add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+            if let Some(e) = err {
+                self.finish_decommit_run(rs, re, false);
+                return Err(e);
+            }
+            // Release: publish `PAGE_COMMITTED` before decrementing `PLACED_DECOMMITTED_NOW`
+            // so a concurrent fault fast-path never observes `NOW == 0` while `PAGE_RECOMMITTING`.
+            self.finish_decommit_run(rs, re, true);
+            PLACED_DECOMMITTED_NOW.fetch_sub(run_u64, Ordering::Release);
+            PLACED_RECOMMITTED_ALLOC.fetch_add(run_u64, Relaxed);
+            COMMITTED.fetch_add(run_u64, Relaxed);
+            *cleared_acc += run_u64;
+            Ok(())
+        };
+
+        for p in first_page..last_page {
+            let mut claimed = false;
+            loop {
+                match self.states[p].load_acquire() {
+                    PAGE_COMMITTED | PAGE_FREEING => break,
+                    PAGE_DECOMMITTING | PAGE_RECOMMITTING => std::hint::spin_loop(),
+                    PAGE_DECOMMITTED => {
+                        if self.states[p].compare_exchange_acqrel(PAGE_DECOMMITTED, PAGE_RECOMMITTING).is_ok() {
+                            claimed = true;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if claimed {
+                if run_start.is_none() {
+                    run_start = Some(p);
+                }
+            } else if let Some(rs) = run_start.take() {
+                flush_run(rs, p, &mut total_cleared)?;
+            }
+        }
+        if let Some(rs) = run_start.take() {
+            flush_run(rs, last_page, &mut total_cleared)?;
+        }
+        Ok(total_cleared)
+    }
+
+    fn fault_recommit_page_with(
+        &self,
+        page_idx: usize,
+        mut commit_fn: impl FnMut(usize) -> bool,
+        mut is_resident_fn: impl FnMut(usize) -> bool,
+        mut yield_fn: impl FnMut(),
+        mut on_committed: impl FnMut(),
+    ) -> Result<FaultAction, ()> {
+        let page_addr = self.base + page_idx * SMALL_PAGE;
+        let mut waited = false;
+        loop {
+            match self.states[page_idx].load_acquire() {
+                PAGE_COMMITTED => {
+                    return Ok(if waited || is_resident_fn(page_addr) {
+                        FaultAction::Handled
+                    } else {
+                        FaultAction::NotOurs
+                    });
+                }
+                PAGE_DECOMMITTING | PAGE_RECOMMITTING => {
+                    waited = true;
+                    yield_fn();
+                }
+                PAGE_DECOMMITTED => {
+                    if self.states[page_idx]
+                        .compare_exchange_acqrel(PAGE_DECOMMITTED, PAGE_RECOMMITTING)
+                        .is_err()
+                    {
+                        waited = true;
+                        yield_fn();
+                        continue;
+                    }
+                    if !commit_fn(page_addr) {
+                        self.states[page_idx].store_release(PAGE_DECOMMITTED);
+                        return Err(());
+                    }
+                    // Release: publish `PAGE_COMMITTED` before `on_committed()` decrements
+                    // `PLACED_DECOMMITTED_NOW` so fast-path never skips active recommits.
+                    self.states[page_idx].store_release(PAGE_COMMITTED);
+                    on_committed();
+                    return Ok(FaultAction::Handled);
+                }
+                PAGE_FREEING => {
+                    // Allocator free owns this page; refuse to recommit into a freeing/reused block.
+                    return Ok(FaultAction::NotOurs);
+                }
+                _ => return Ok(FaultAction::NotOurs),
+            }
+        }
+    }
+}
+
+static PLACED_MAP: RwLock<Option<Arc<PlacedDecommitMap>>> = RwLock::new(None);
+static PLACED_DECOMMITTED_NOW: AtomicU64 = AtomicU64::new(0);
+static PLACED_DECOMMITTED_EVER: AtomicU64 = AtomicU64::new(0);
+static PLACED_RECOMMITTED_ALLOC: AtomicU64 = AtomicU64::new(0);
+static PLACED_DECOMMIT_FAULTS: AtomicU64 = AtomicU64::new(0);
+static PLACED_INFO_SAID: AtomicBool = AtomicBool::new(false);
+
+fn placed_map_snapshot() -> Option<Arc<PlacedDecommitMap>> {
+    PLACED_MAP.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn clear_placed_range(start: usize, end: usize) -> u64 {
+    // Acquire: pairs with Release updates in decommit/recommit before inspecting states.
+    if PLACED_DECOMMITTED_NOW.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let Some(map) = placed_map_snapshot() else {
+        return 0;
+    };
+    let cleared = map.clear_range(start, end);
+    if cleared > 0 {
+        // Release: pairs with Acquire loads of PLACED_DECOMMITTED_NOW.
+        PLACED_DECOMMITTED_NOW.fetch_sub(cleared, Ordering::Release);
+    }
+    cleared
+}
+
+fn recommit_placed_range(start: usize, end: usize) -> Result<u64, std::io::Error> {
+    // Acquire: pairs with Release updates in decommit/recommit before inspecting states.
+    if PLACED_DECOMMITTED_NOW.load(Ordering::Acquire) == 0 {
+        return Ok(0);
+    }
+    let Some(map) = placed_map_snapshot() else {
+        return Ok(0);
+    };
+    map.recommit_range(start, end)
+}
+
+fn begin_free_placed_range(start: usize, end: usize) -> Option<(Arc<PlacedDecommitMap>, FreeClaim)> {
+    // Acquire: pairs with Release updates before inspecting per-page states.
+    if PLACED_DECOMMITTED_NOW.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let map = placed_map_snapshot()?;
+    let claim = map.begin_free_range_with(start, end, std::hint::spin_loop)?;
+    Some((map, claim))
+}
+
+/// Ensures any placed-decommitted pages overlapping `[at, at + len)` are
+/// recommitted before a kernel-mode or runtime write bypasses the VEH.
+pub(crate) fn recommit_placed_range_for_write(at: usize, len: usize) {
+    if len == 0 || PLACED_DECOMMITTED_NOW.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    if let Err(error) = recommit_placed_range(at, end) {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            %error,
+            "placed-page recommit before runtime write failed"
+        );
+    }
+}
+
+fn install_placed_fault_handler() -> bool {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+
+    unsafe extern "system" fn placed_page_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows passes valid exception/context pointers during VEH dispatch.
+        unsafe {
+            let r = &*(*info).ExceptionRecord;
+            if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let (what, at) = (r.ExceptionInformation[0], r.ExceptionInformation[1]);
+            if what > 1 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let rip = (*(*info).ContextRecord).Rip as usize;
+            if crate::safecopy::is_fault_rip(rip) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            // Acquire: skip VEH lookup if no placed pages have ever been decommitted.
+            // If `PLACED_DECOMMITTED_NOW == 0` but `EVER > 0`, a peer thread may have just
+            // finished recommitting the page after we faulted, so check `VirtualQuery`.
+            if PLACED_DECOMMITTED_NOW.load(Ordering::Acquire) == 0
+                && PLACED_DECOMMITTED_EVER.load(Ordering::Acquire) == 0
+            {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let mut map_opt = None;
+            for _ in 0..64 {
+                match PLACED_MAP.try_read() {
+                    Ok(g) => {
+                        map_opt = g.clone();
+                        break;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        map_opt = e.into_inner().clone();
+                        break;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                }
+            }
+            let Some(map) = map_opt else {
+                return EXCEPTION_CONTINUE_SEARCH;
+            };
+            let Some(page_idx) = map.page_idx(at) else {
+                return EXCEPTION_CONTINUE_SEARCH;
+            };
+            let is_resident = |page_addr: usize| -> bool {
+                use windows_sys::Win32::System::Memory::{
+                    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+                    PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+                };
+                let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+                let sz = VirtualQuery(
+                    page_addr as *const _,
+                    mbi.as_mut_ptr(),
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                );
+                if sz < std::mem::size_of::<MEMORY_BASIC_INFORMATION>() {
+                    return false;
+                }
+                let mbi = mbi.assume_init();
+                if mbi.State != MEM_COMMIT {
+                    return false;
+                }
+                let prot = mbi.Protect & 0xFF;
+                if what == 1 {
+                    prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE
+                } else {
+                    prot == PAGE_READWRITE
+                        || prot == PAGE_READONLY
+                        || prot == PAGE_EXECUTE_READWRITE
+                        || prot == PAGE_EXECUTE_READ
+                }
+            };
+            match map.fault_recommit_page_with(
+                page_idx,
+                |page_addr| !VirtualAlloc(page_addr as *const _, SMALL_PAGE, MEM_COMMIT, PAGE_READWRITE).is_null(),
+                is_resident,
+                std::hint::spin_loop,
+                || {
+                    // Release: pairs with Acquire loads of PLACED_DECOMMITTED_NOW.
+                    PLACED_DECOMMITTED_NOW.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
+                    PLACED_DECOMMIT_FAULTS.fetch_add(1, Relaxed);
+                    COMMITTED.fetch_add(SMALL_PAGE as u64, Relaxed);
+                },
+            ) {
+                Ok(FaultAction::Handled) => EXCEPTION_CONTINUE_EXECUTION,
+                Ok(FaultAction::NotOurs) | Err(()) => EXCEPTION_CONTINUE_SEARCH,
+            }
+        }
+    }
+
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: The callback has process lifetime and the Windows VEH ABI.
+    *INSTALLED.get_or_init(|| unsafe {
+        !AddVectoredExceptionHandler(1, Some(placed_page_fault)).is_null()
+    })
+}
+
+/// Decommits 4 KiB pages inside the streaming arena that hold only loaded
+/// texture bytes already uploaded to the GPU, returning `(decommitted_bytes,
+/// fallback_ranges)` for ineligible ranges or when VEH registration fails.
+pub(crate) fn decommit_placed_pages(pages: &[(usize, usize)]) -> (u64, Vec<(usize, usize)>) {
+    decommit_with_handler(pages, install_placed_fault_handler)
+}
+
+fn decommit_with_handler(
+    pages: &[(usize, usize)],
+    install: impl FnOnce() -> bool,
+) -> (u64, Vec<(usize, usize)>) {
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+    if pages.is_empty() {
+        return (0, Vec::new());
+    }
+    if !install() {
+        return (0, pages.to_vec());
+    }
+    let guard = state();
+    let Some(st) = guard.as_ref() else {
+        return (0, pages.to_vec());
+    };
+    let Some(map) = placed_map_snapshot() else {
+        return (0, pages.to_vec());
+    };
+
+    let mut eligible: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
+    let mut fallback: Vec<(usize, usize)> = Vec::new();
+    for &(a, b) in pages {
+        if map.covers(a, b) && st.is_live_committed_range(a, b) && !st.written_bytes(a, b - a) {
+            if let Some(last) = eligible.last_mut()
+                && last.1 == a
+            {
+                last.1 = b;
+            } else {
+                eligible.push((a, b));
+            }
+        } else {
+            fallback.push((a, b));
+        }
+    }
+
+    let mut decommitted = 0u64;
+    for (a, b) in eligible {
+        let (dec, mut fb) = map.decommit_range_with(
+            a,
+            b,
+            &PLACED_DECOMMITTED_NOW,
+            &PLACED_DECOMMITTED_EVER,
+            &COMMITTED,
+            |run_addr, run_len| {
+                let started = std::time::Instant::now();
+                // SAFETY: `[run_addr, run_addr + run_len)` belongs to live committed allocations
+                // inside the arena with no in-flight storage writes; the VEH was installed above.
+                let ok = unsafe { VirtualFree(run_addr as *mut _, run_len, MEM_DECOMMIT) } != 0;
+                add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+                ok
+            },
+        );
+        decommitted += dec;
+        fallback.append(&mut fb);
+    }
+    (decommitted, fallback)
+}
+
+#[cfg(test)]
+fn placed_decommit_stats() -> (u64, u64, u64, u64) {
+    (
+        // Acquire: pairs with Release updates in decommit/recommit transitions.
+        PLACED_DECOMMITTED_NOW.load(Ordering::Acquire),
+        PLACED_DECOMMITTED_EVER.load(Relaxed),
+        PLACED_RECOMMITTED_ALLOC.load(Relaxed),
+        PLACED_DECOMMIT_FAULTS.load(Relaxed),
+    )
+}
 
 #[cfg(test)]
 const TEST_HEADROOM_LIVE: u64 = u64::MAX;
@@ -1008,6 +1625,9 @@ fn close_current_arena_locked(_lifecycle: &std::sync::MutexGuard<'_, ()>) {
     };
     drop(prev);
     wait_pending_decommits();
+    *PLACED_MAP.write().unwrap_or_else(|e| e.into_inner()) = None;
+    // Release: pairs with Acquire loads in placed_page_fault / recommit_placed_range.
+    PLACED_DECOMMITTED_NOW.store(0, Ordering::Release);
 }
 
 fn clear_arena() {
@@ -1028,8 +1648,12 @@ pub fn open(base: usize, len: usize) {
         return;
     };
     let arena_len = (pages as usize).saturating_mul(PAGE);
+    let placed_map = Arc::new(PlacedDecommitMap::new(base, arena_len));
     let lifecycle = ARENA_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     close_current_arena_locked(&lifecycle);
+    *PLACED_MAP.write().unwrap_or_else(|e| e.into_inner()) = Some(placed_map);
+    // Release: pairs with Acquire loads in placed_page_fault / recommit_placed_range.
+    PLACED_DECOMMITTED_NOW.store(0, Ordering::Release);
     // Publish `ARENA[0]` before the lengths so Acquire readers of `ARENA[1]` or
     // `RESERVED` see the matching base.
     ARENA[0].store(base, Relaxed);
@@ -1657,6 +2281,46 @@ impl State {
         written
     }
 
+    fn written_bytes(&self, start: usize, len: usize) -> bool {
+        let Some(f) = IN_FLIGHT.get() else { return false };
+        let started = std::time::Instant::now();
+        let written = f(start, len);
+        add(IN_FLIGHT_ASKS, 1);
+        add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
+        written
+    }
+
+    /// Returns `true` when every 64 KiB page spanned by `[start, end)` is
+    /// currently live and committed in `blocks` or `small` (never in `warm`,
+    /// `resting`, `pending_decommits`, or `buddy`).
+    fn is_live_committed_range(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let Some(first_page) = self.page_of(start) else {
+            return false;
+        };
+        let Some(last_page) = self.page_of(end - 1) else {
+            return false;
+        };
+        let mut p = first_page;
+        while p <= last_page {
+            if let Some((&b_page, b)) = self.blocks.range(..=p).next_back() {
+                let committed_end = b_page.saturating_add(b.committed);
+                if p < committed_end {
+                    p = committed_end;
+                    continue;
+                }
+            }
+            if self.small.contains_key(&p) {
+                p += 1;
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
     /// A block nothing holds any more, its first `committed` pages
     /// committed, enters the bounded warm pool (or deferred decommit list if
     /// over cap) unless a storage read still writes it: then it rests as it is.
@@ -1711,6 +2375,21 @@ impl State {
         self.warm.evict_over(warm_cap, &mut self.pending_decommits);
         if let Some((page, had_committed)) = popped {
             add(WARM_HITS, 1);
+            let reuse_pages = had_committed.min(needed_committed);
+            let reuse_addr = self.address(page);
+            let reuse_bytes = (reuse_pages as usize).saturating_mul(PAGE);
+            if let Err(error) = recommit_placed_range(reuse_addr, reuse_addr + reuse_bytes) {
+                self.pending_decommits.push(PendingDecommit {
+                    page,
+                    order: Some(order),
+                    committed: had_committed,
+                });
+                let why = commit_refused(reuse_addr, reuse_bytes, &error);
+                if why == Refusal::CommitLimit && allow_reclaim {
+                    return TakePage::NeedReclaim;
+                }
+                return TakePage::Refused(why);
+            }
             if had_committed < needed_committed {
                 if let Err(why) = self.commit(page + had_committed, needed_committed - had_committed) {
                     self.pending_decommits.push(PendingDecommit {
@@ -1787,6 +2466,7 @@ impl State {
         }
         add(COMMITS, 1);
         COMMITTED.fetch_add(len as u64, Relaxed);
+        clear_placed_range(at, at + len);
         Ok(())
     }
 
@@ -1804,11 +2484,16 @@ impl State {
         let Some(at) = (page as usize).checked_mul(PAGE).and_then(|off| base.checked_add(off)) else {
             return;
         };
+        let free_claim = begin_free_placed_range(at, at + len);
         // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
+        // out in and no storage read writes (`give`, `settle`). Any in-flight
+        // VEH recommit on these pages has been drained and blocked via PAGE_FREEING.
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
+            if let Some((map, claim)) = free_claim {
+                map.finish_free_range(claim, false, &PLACED_DECOMMITTED_NOW);
+            }
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
@@ -1818,7 +2503,12 @@ impl State {
             return;
         }
         add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
+        let cleared = if let Some((map, claim)) = free_claim {
+            map.finish_free_range(claim, true, &PLACED_DECOMMITTED_NOW)
+        } else {
+            clear_placed_range(at, at + len)
+        };
+        COMMITTED.fetch_sub((len as u64).saturating_sub(cleared), Relaxed);
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -1943,6 +2633,7 @@ impl State {
         allow_reclaim: bool,
         prior_warm_used: bool,
     ) -> AllocOutcome {
+        let asked = u64::from(n) * SLOT as u64;
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -1950,15 +2641,23 @@ impl State {
             if let Some(page) = found {
                 let mut s = self.small[&page];
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
+                let addr = self.address(page) + slot as usize * SLOT;
+                if let Err(error) = recommit_placed_range(addr, addr + asked as usize) {
+                    let why = commit_refused(addr, asked as usize, &error);
+                    if why == Refusal::CommitLimit && allow_reclaim {
+                        return AllocOutcome::NeedReclaim;
+                    }
+                    refuse(why, asked);
+                    return AllocOutcome::Refused(why);
+                }
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
                 return AllocOutcome::Addr {
-                    addr: self.address(page) + slot as usize * SLOT,
+                    addr,
                     from_warm: false,
                 };
             }
         }
-        let asked = u64::from(n) * SLOT as u64;
         // The estimate can share a page between CPU and GPU slots. The
         // actual pages cannot. Charge each new page alongside the map's
         // still uncounted blocks; only a lowered budget may be lent.
@@ -3323,6 +4022,24 @@ pub(crate) fn line(frames: f64) {
             tracing::info!("{}", given_up_line(bytes, since));
         } else {
             tracing::debug!("{}", given_up_line(bytes, since));
+        }
+    }
+    let placed_ever = PLACED_DECOMMITTED_EVER.load(Relaxed);
+    if placed_ever > 0 {
+        let placed_now = PLACED_DECOMMITTED_NOW.load(Relaxed);
+        let recommits = PLACED_RECOMMITTED_ALLOC.load(Relaxed);
+        let faults = PLACED_DECOMMIT_FAULTS.load(Relaxed);
+        let msg = format!(
+            "streamed memory: placed-texture pages decommitted {:.1} MB now ({:.1} MB ever, {:.1} MB recommitted by allocator, {} page faults)",
+            mb(placed_now),
+            mb(placed_ever),
+            mb(recommits),
+            faults,
+        );
+        if !PLACED_INFO_SAID.swap(true, Relaxed) {
+            tracing::info!("{msg}");
+        } else {
+            tracing::debug!("{msg}");
         }
     }
     // The registry walk and allocator lock below are only for the debug
@@ -6558,5 +7275,694 @@ mod tests {
             free_map(req.as_mut_ptr());
             free_map(p1.as_mut_ptr());
         }
+    }
+
+    #[test]
+    fn placed_decommit_drops_committed_and_tracks_now_and_ever() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+        let (_, ever0, _, _) = placed_decommit_stats();
+
+        let mut m = map_of(&[PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(m.as_mut_ptr()) });
+        let addr = u64::from_le_bytes(m[24..32].try_into().unwrap()) as usize;
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + PAGE as u64);
+
+        // A failed registration must preserve even eligible ranges in their
+        // original order for the caller's discard path.
+        let ranges = [(addr + SMALL_PAGE, addr + 3 * SMALL_PAGE), (addr, addr + SMALL_PAGE)];
+        let before = placed_decommit_stats();
+        let (released, fallback) = decommit_with_handler(&ranges, || false);
+        assert_eq!(released, 0);
+        assert_eq!(fallback, ranges);
+        assert_eq!(placed_decommit_stats(), before);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + PAGE as u64);
+
+        // Decommit middle 8 KiB of the 64 KiB block.
+        let (decommitted, fallback) = decommit_placed_pages(&[(addr + SMALL_PAGE, addr + 3 * SMALL_PAGE)]);
+        assert_eq!(decommitted, 2 * SMALL_PAGE as u64);
+        assert!(fallback.is_empty());
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + PAGE as u64 - 2 * SMALL_PAGE as u64);
+        let (now, ever, _, _) = placed_decommit_stats();
+        assert_eq!(now, 2 * SMALL_PAGE as u64);
+        assert_eq!(ever, ever0 + 2 * SMALL_PAGE as u64);
+
+        // Free under critical headroom so the block bypasses WarmPool and hits `decommit_at`.
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(m.as_mut_ptr()) };
+        let (now_after, _, _, _) = placed_decommit_stats();
+        assert_eq!(now_after, 0);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn placed_decommit_rejects_non_live_and_outside_ranges_to_fallback() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(8, 16 * PAGE as u64);
+
+        // Unallocated arena range + outside-arena pointer + unaligned range must all fall back.
+        let outside = (0x1000usize, 0x3000usize);
+        let unaligned = (arena.base + 512, arena.base + SMALL_PAGE);
+        let free_block = (arena.base, arena.base + 2 * SMALL_PAGE);
+        let (decommitted, fallback) = decommit_placed_pages(&[outside, unaligned, free_block]);
+        assert_eq!(decommitted, 0);
+        assert_eq!(fallback.len(), 3);
+        assert_eq!(placed_decommit_stats().0, 0);
+    }
+
+    #[test]
+    fn placed_decommit_warm_pool_reuse_recommits_without_veh_fault() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+        let (_, _, recommits0, faults0) = placed_decommit_stats();
+
+        let mut m1 = map_of(&[PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(m1.as_mut_ptr()) });
+        let addr1 = u64::from_le_bytes(m1[24..32].try_into().unwrap()) as usize;
+
+        let (decommitted, fallback) = decommit_placed_pages(&[(addr1, addr1 + 4 * SMALL_PAGE)]);
+        assert_eq!(decommitted, 4 * SMALL_PAGE as u64);
+        assert!(fallback.is_empty());
+
+        // Free under healthy headroom so block lands in WarmPool.
+        TEST_HEADROOM.store(8 << 30, Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(m1.as_mut_ptr()) };
+        assert_eq!(state().as_ref().unwrap().warm.bytes(), PAGE as u64);
+        assert_eq!(placed_decommit_stats().0, 4 * SMALL_PAGE as u64);
+
+        // Reallocate same size: pops from WarmPool and must recommit the 4 pages.
+        let mut m2 = map_of(&[PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(m2.as_mut_ptr()) });
+        let addr2 = u64::from_le_bytes(m2[24..32].try_into().unwrap()) as usize;
+        assert_eq!(addr2, addr1);
+        assert_eq!(placed_decommit_stats().0, 0);
+        assert_eq!(placed_decommit_stats().2, recommits0 + 4 * SMALL_PAGE as u64);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + PAGE as u64);
+
+        // Reading and writing all 4 pages must succeed without triggering VEH faults.
+        // SAFETY: `addr2` is freshly allocated and recommitted.
+        unsafe {
+            for p in 0..4 {
+                let ptr = (addr2 + p * SMALL_PAGE) as *mut u8;
+                ptr.write_volatile(0x5A);
+                assert_eq!(ptr.read_volatile(), 0x5A);
+            }
+        }
+        assert_eq!(placed_decommit_stats().3, faults0);
+
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(m2.as_mut_ptr()) };
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn placed_decommit_small_slot_reuse_recommits_without_veh_fault() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let (_, _, recommits0, faults0) = placed_decommit_stats();
+
+        let mut m1 = map_of(&[4096, 4096]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(m1.as_mut_ptr()) });
+        let a1 = u64::from_le_bytes(m1[24..32].try_into().unwrap()) as usize;
+        let a2 = u64::from_le_bytes(m1[48..56].try_into().unwrap()) as usize;
+        assert_eq!(a2, a1 + SMALL_PAGE);
+
+        // Decommit slot 1 (`a2`), then free `m1`? No: keep slot 0 (`a1`) alive, free only `a2`,
+        // or free both? If both freed, the small page returns to WarmPool/Buddy.
+        // So hold `a1` in `m_keep` and free `a2` in `m_tmp`!
+        unsafe { free_map(m1.as_mut_ptr()) };
+
+        let mut m_keep = map_of(&[4096]);
+        let mut m_tmp = map_of(&[4096]);
+        // SAFETY: valid test maps.
+        assert!(unsafe { alloc_map(m_keep.as_mut_ptr()) });
+        assert!(unsafe { alloc_map(m_tmp.as_mut_ptr()) });
+        let addr_tmp = u64::from_le_bytes(m_tmp[24..32].try_into().unwrap()) as usize;
+
+        let (decommitted, fallback) = decommit_placed_pages(&[(addr_tmp, addr_tmp + SMALL_PAGE)]);
+        assert_eq!(decommitted, SMALL_PAGE as u64);
+        assert!(fallback.is_empty());
+
+        // Free `m_tmp` while `m_keep` keeps the small 64 KiB page active in `state.small`.
+        // SAFETY: live map.
+        unsafe { free_map(m_tmp.as_mut_ptr()) };
+        assert_eq!(placed_decommit_stats().0, SMALL_PAGE as u64);
+
+        // Allocate a new 4 KiB slot -> reuses `addr_tmp` on the existing small page and must recommit it.
+        let mut m_next = map_of(&[4096]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(m_next.as_mut_ptr()) });
+        let addr_next = u64::from_le_bytes(m_next[24..32].try_into().unwrap()) as usize;
+        assert_eq!(addr_next, addr_tmp);
+        assert_eq!(placed_decommit_stats().0, 0);
+        assert_eq!(placed_decommit_stats().2, recommits0 + SMALL_PAGE as u64);
+
+        // SAFETY: `addr_next` is freshly allocated and recommitted.
+        unsafe {
+            let ptr = addr_next as *mut u8;
+            ptr.write_volatile(0xA5);
+            assert_eq!(ptr.read_volatile(), 0xA5);
+        }
+        assert_eq!(placed_decommit_stats().3, faults0);
+
+        // SAFETY: live maps.
+        unsafe {
+            free_map(m_next.as_mut_ptr());
+            free_map(m_keep.as_mut_ptr());
+        }
+    }
+
+    #[test]
+    fn placed_decommit_veh_fault_recommits_and_counts_fault() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+        let (_, _, _, faults0) = placed_decommit_stats();
+
+        let mut m = map_of(&[PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(m.as_mut_ptr()) });
+        let addr = u64::from_le_bytes(m[24..32].try_into().unwrap()) as usize;
+
+        let (decommitted, _) = decommit_placed_pages(&[(addr, addr + SMALL_PAGE)]);
+        assert_eq!(decommitted, SMALL_PAGE as u64);
+        assert_eq!(placed_decommit_stats().0, SMALL_PAGE as u64);
+
+        // Touching the decommitted page must trigger VEH, recommit it, and return zeroed bytes.
+        // SAFETY: `addr` is protected by `installed` VEH and tracked in `PLACED_MAP`.
+        let val = unsafe { (addr as *const u8).read_volatile() };
+        assert_eq!(val, 0);
+        assert_eq!(placed_decommit_stats().0, 0);
+        assert_eq!(placed_decommit_stats().3, faults0 + 1);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + PAGE as u64);
+
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(m.as_mut_ptr()) };
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn placed_handler_vs_decommit_race() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let map = Arc::new(PlacedDecommitMap::<AtomicU8>::new(0x10000, SMALL_PAGE));
+        let dec_now = Arc::new(AtomicU64::new(0));
+        let dec_ever = Arc::new(AtomicU64::new(0));
+        let committed = Arc::new(AtomicU64::new(SMALL_PAGE as u64));
+
+        // Initial decommit transitions page 0 -> 1 -> 2.
+        let (d0, fb0) = map.decommit_range_with(
+            0x10000,
+            0x11000,
+            &dec_now,
+            &dec_ever,
+            &committed,
+            |_, _| true,
+        );
+        assert_eq!(d0, SMALL_PAGE as u64);
+        assert!(fb0.is_empty());
+        assert_eq!(dec_now.load(Relaxed), SMALL_PAGE as u64);
+        assert_eq!(committed.load(Relaxed), 0);
+
+        // Deterministic interleaving: fault handler wins 2 -> 3, pauses inside commit_fn
+        // after VirtualAlloc while a concurrent decommit tries to reclaim the same page.
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let map_fault = Arc::clone(&map);
+        let dec_now_f = Arc::clone(&dec_now);
+        let committed_f = Arc::clone(&committed);
+        let gate_f = Arc::clone(&gate);
+
+        let fault_handle = std::thread::spawn(move || {
+            map_fault.fault_recommit_page_with(
+                0,
+                |_| {
+                    let (lock, cv) = &*gate_f;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                    true
+                },
+                |_| false,
+                std::hint::spin_loop,
+                || {
+                    // Release: pairs with Acquire/Relaxed post-join check.
+                    dec_now_f.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
+                    committed_f.fetch_add(SMALL_PAGE as u64, Relaxed);
+                },
+            )
+        });
+
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+            // While fault handler is paused inside commit_fn (state == PAGE_RECOMMITTING),
+            // concurrent decommit must NOT transition 0 -> 1 or call VirtualFree.
+            let mut free_called = false;
+            let (d1, _) = map.decommit_range_with(
+                0x10000,
+                0x11000,
+                &dec_now,
+                &dec_ever,
+                &committed,
+                |_, _| {
+                    free_called = true;
+                    true
+                },
+            );
+            assert_eq!(d1, 0);
+            assert!(!free_called);
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        assert_eq!(fault_handle.join().unwrap(), Ok(FaultAction::Handled));
+        assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
+        assert_eq!(dec_now.load(Relaxed), 0);
+        assert_eq!(committed.load(Relaxed), SMALL_PAGE as u64);
+    }
+
+    impl PageStateWord for loom::sync::atomic::AtomicU8 {
+        fn new(v: u8) -> Self {
+            loom::sync::atomic::AtomicU8::new(v)
+        }
+
+        fn load_acquire(&self) -> u8 {
+            self.load(loom::sync::atomic::Ordering::Acquire)
+        }
+
+        fn compare_exchange_acqrel(&self, current: u8, new: u8) -> Result<u8, u8> {
+            self.compare_exchange(
+                current,
+                new,
+                loom::sync::atomic::Ordering::AcqRel,
+                loom::sync::atomic::Ordering::Acquire,
+            )
+        }
+
+        fn store_release(&self, v: u8) {
+            self.store(v, loom::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn placed_page_state_loom_model() {
+        loom::model(|| {
+            use loom::sync::Arc as LoomArc;
+            use loom::sync::atomic::{AtomicBool as LoomBool, AtomicUsize as LoomUsize, Ordering as LoomOrd};
+            use loom::thread as loom_thread;
+
+            let map = LoomArc::new(PlacedDecommitMap::<loom::sync::atomic::AtomicU8>::new(0x10000, SMALL_PAGE));
+            let resident = LoomArc::new(LoomBool::new(true));
+            let committed_cnt = LoomArc::new(LoomUsize::new(1));
+            let decommitted_cnt = LoomArc::new(LoomUsize::new(0));
+
+            // Thread 1: decommit 0 -> 1 -> 2.
+            let m1 = LoomArc::clone(&map);
+            let r1 = LoomArc::clone(&resident);
+            let c1 = LoomArc::clone(&committed_cnt);
+            let d1 = LoomArc::clone(&decommitted_cnt);
+            let t1 = loom_thread::spawn(move || {
+                if m1.states[0].compare_exchange_acqrel(PAGE_COMMITTED, PAGE_DECOMMITTING).is_ok() {
+                    d1.fetch_add(1, LoomOrd::Release);
+                    let was_res = r1.swap(false, LoomOrd::AcqRel);
+                    assert!(was_res, "double decommit on non-resident page");
+                    c1.fetch_sub(1, LoomOrd::Relaxed);
+                    m1.states[0].store_release(PAGE_DECOMMITTED);
+                }
+            });
+
+            // Thread 2: fault handler racing with decommit.
+            let m2 = LoomArc::clone(&map);
+            let r2 = LoomArc::clone(&resident);
+            let c2 = LoomArc::clone(&committed_cnt);
+            let d2 = LoomArc::clone(&decommitted_cnt);
+            let t2 = loom_thread::spawn(move || {
+                let res = m2.fault_recommit_page_with(
+                    0,
+                    |_| {
+                        let was_res = r2.swap(true, LoomOrd::AcqRel);
+                        assert!(!was_res, "recommit on already-resident page");
+                        true
+                    },
+                    |_| r2.load(LoomOrd::Acquire),
+                    loom_thread::yield_now,
+                    || {
+                        d2.fetch_sub(1, LoomOrd::Release);
+                        c2.fetch_add(1, LoomOrd::Relaxed);
+                    },
+                );
+                assert!(res.is_ok());
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let final_state = map.states[0].load_acquire();
+            let c = committed_cnt.load(LoomOrd::Acquire);
+            let d = decommitted_cnt.load(LoomOrd::Acquire);
+            let is_res = resident.load(LoomOrd::Acquire);
+            assert_eq!(c + d, 1);
+            match final_state {
+                PAGE_COMMITTED => assert!(is_res && c == 1 && d == 0),
+                PAGE_DECOMMITTED => assert!(!is_res && c == 0 && d == 1),
+                other => panic!("unexpected final page state {other}"),
+            }
+        });
+    }
+
+    #[test]
+    fn placed_two_faults_loom_model() {
+        loom::model(|| {
+            use loom::sync::Arc as LoomArc;
+            use loom::sync::atomic::{AtomicBool as LoomBool, AtomicUsize as LoomUsize, Ordering as LoomOrd};
+            use loom::thread as loom_thread;
+
+            let map = LoomArc::new(PlacedDecommitMap::<loom::sync::atomic::AtomicU8>::new(0x10000, SMALL_PAGE));
+            assert!(map.states[0].compare_exchange_acqrel(PAGE_COMMITTED, PAGE_DECOMMITTING).is_ok());
+            map.states[0].store_release(PAGE_DECOMMITTED);
+
+            let resident = LoomArc::new(LoomBool::new(false));
+            let committed_cnt = LoomArc::new(LoomUsize::new(0));
+            let decommitted_cnt = LoomArc::new(LoomUsize::new(1));
+
+            let spawn_fault = |m: LoomArc<PlacedDecommitMap<loom::sync::atomic::AtomicU8>>,
+                               r: LoomArc<LoomBool>,
+                               c: LoomArc<LoomUsize>,
+                               d: LoomArc<LoomUsize>| {
+                loom_thread::spawn(move || {
+                    let res = m.fault_recommit_page_with(
+                        0,
+                        |_| {
+                            let was_res = r.swap(true, LoomOrd::AcqRel);
+                            assert!(!was_res, "recommit on already-resident page");
+                            true
+                        },
+                        |_| r.load(LoomOrd::Acquire),
+                        loom_thread::yield_now,
+                        || {
+                            d.fetch_sub(1, LoomOrd::Release);
+                            c.fetch_add(1, LoomOrd::Relaxed);
+                        },
+                    );
+                    assert_eq!(res, Ok(FaultAction::Handled));
+                })
+            };
+
+            let t1 = spawn_fault(LoomArc::clone(&map), LoomArc::clone(&resident), LoomArc::clone(&committed_cnt), LoomArc::clone(&decommitted_cnt));
+            let t2 = spawn_fault(LoomArc::clone(&map), LoomArc::clone(&resident), LoomArc::clone(&committed_cnt), LoomArc::clone(&decommitted_cnt));
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
+            assert!(resident.load(LoomOrd::Acquire));
+            assert_eq!(committed_cnt.load(LoomOrd::Acquire), 1);
+            assert_eq!(decommitted_cnt.load(LoomOrd::Acquire), 0);
+        });
+    }
+
+    #[test]
+    fn kernel_write_begins_recommits_placed_decommitted_pages() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        let mut m = map_of(&[PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(m.as_mut_ptr()) });
+        let addr = u64::from_le_bytes(m[24..32].try_into().unwrap()) as usize;
+        let ptr = addr as *mut u8;
+
+        // SAFETY: addr..addr+PAGE is a committed 64 KiB block owned by the test arena.
+        unsafe { std::ptr::write_bytes(ptr, 0xAA, PAGE) };
+        let (decommitted, fallback) = decommit_placed_pages(&[(addr, addr + PAGE)]);
+        assert!(fallback.is_empty());
+        assert_eq!(decommitted, PAGE as u64);
+        assert_eq!(placed_decommit_stats().0, PAGE as u64);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+
+        // Simulate kernel-mode / runtime write opening the range via watch::kernel_write_begins.
+        crate::watch::kernel_write_begins(addr, PAGE);
+
+        assert_eq!(placed_decommit_stats().0, 0);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + PAGE as u64);
+        assert!(crate::texture::committed(ptr, PAGE));
+        // SAFETY: range is recommitted and writable after kernel_write_begins.
+        unsafe { std::ptr::write_bytes(ptr, 0x55, PAGE) };
+        crate::watch::kernel_wrote(addr, PAGE);
+
+        // Free under critical headroom so the block bypasses WarmPool and hits `decommit_at`.
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(m.as_mut_ptr()) };
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn free_waits_for_inflight_veh_recommit_before_virtual_free() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let map = Arc::new(PlacedDecommitMap::<AtomicU8>::new(0x10000, SMALL_PAGE));
+        let dec_now = Arc::new(AtomicU64::new(0));
+        let dec_ever = Arc::new(AtomicU64::new(0));
+        let committed = Arc::new(AtomicU64::new(SMALL_PAGE as u64));
+
+        let (d0, fb0) = map.decommit_range_with(
+            0x10000,
+            0x11000,
+            &dec_now,
+            &dec_ever,
+            &committed,
+            |_, _| true,
+        );
+        assert_eq!(d0, SMALL_PAGE as u64);
+        assert!(fb0.is_empty());
+
+        // VEH claims PAGE_RECOMMITTING and pauses inside commit_fn before VirtualAlloc finishes.
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let map_fault = Arc::clone(&map);
+        let dec_now_f = Arc::clone(&dec_now);
+        let committed_f = Arc::clone(&committed);
+        let gate_f = Arc::clone(&gate);
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let events_f = Arc::clone(&events);
+
+        let fault_handle = std::thread::spawn(move || {
+            map_fault.fault_recommit_page_with(
+                0,
+                |_| {
+                    let (lock, cv) = &*gate_f;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                    events_f.lock().unwrap().push("veh_commit");
+                    true
+                },
+                |_| false,
+                std::hint::spin_loop,
+                || {
+                    dec_now_f.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
+                    committed_f.fetch_add(SMALL_PAGE as u64, Relaxed);
+                },
+            )
+        });
+
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+
+        let map_free = Arc::clone(&map);
+        let dec_now_free = Arc::clone(&dec_now);
+        let committed_free = Arc::clone(&committed);
+        let events_free = Arc::clone(&events);
+        let free_entered = Arc::new(AtomicBool::new(false));
+        let free_entered_t = Arc::clone(&free_entered);
+
+        let free_handle = std::thread::spawn(move || {
+            let claim = map_free
+                .begin_free_range_with(0x10000, 0x11000, || {
+                    free_entered_t.store(true, Relaxed);
+                    std::thread::yield_now();
+                })
+                .expect("free claim");
+            events_free.lock().unwrap().push("free_virtual_free");
+            let cleared = map_free.finish_free_range(claim, true, &dec_now_free);
+            committed_free.fetch_sub((SMALL_PAGE as u64).saturating_sub(cleared), Relaxed);
+        });
+
+        while !free_entered.load(Relaxed) {
+            std::thread::yield_now();
+        }
+        // Release VEH to complete commit; free must only proceed afterward.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        assert_eq!(fault_handle.join().unwrap(), Ok(FaultAction::Handled));
+        free_handle.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["veh_commit", "free_virtual_free"]);
+        assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
+        assert_eq!(dec_now.load(Relaxed), 0);
+        assert_eq!(committed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn veh_does_not_recommit_after_free_claims_page_freeing() {
+        let map = PlacedDecommitMap::<AtomicU8>::new(0x10000, SMALL_PAGE);
+        let dec_now = AtomicU64::new(0);
+        let dec_ever = AtomicU64::new(0);
+        let committed = AtomicU64::new(SMALL_PAGE as u64);
+
+        let (d0, fb0) = map.decommit_range_with(
+            0x10000,
+            0x11000,
+            &dec_now,
+            &dec_ever,
+            &committed,
+            |_, _| true,
+        );
+        assert_eq!(d0, SMALL_PAGE as u64);
+        assert!(fb0.is_empty());
+
+        let claim = map
+            .begin_free_range_with(0x10000, 0x11000, std::hint::spin_loop)
+            .expect("free claim");
+        assert_eq!(map.states[0].load_acquire(), PAGE_FREEING);
+
+        let mut commit_calls = 0usize;
+        let res = map.fault_recommit_page_with(
+            0,
+            |_| {
+                commit_calls += 1;
+                true
+            },
+            |_| false,
+            std::hint::spin_loop,
+            || {},
+        );
+        assert_eq!(res, Ok(FaultAction::NotOurs));
+        assert_eq!(commit_calls, 0);
+
+        let cleared = map.finish_free_range(claim, true, &dec_now);
+        committed.fetch_sub((SMALL_PAGE as u64).saturating_sub(cleared), Relaxed);
+        assert_eq!(cleared, SMALL_PAGE as u64);
+        assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
+        assert_eq!(dec_now.load(Relaxed), 0);
+        assert_eq!(committed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn loom_free_vs_fault_never_recommits_after_free() {
+        loom::model(|| {
+            use loom::sync::Arc as LoomArc;
+            use loom::sync::atomic::{AtomicBool as LoomBool, AtomicUsize as LoomUsize, Ordering as LoomOrd};
+            use loom::thread as loom_thread;
+
+            let map = LoomArc::new(PlacedDecommitMap::<loom::sync::atomic::AtomicU8>::new(0x10000, SMALL_PAGE));
+            assert!(map.states[0].compare_exchange_acqrel(PAGE_COMMITTED, PAGE_DECOMMITTING).is_ok());
+            map.states[0].store_release(PAGE_DECOMMITTED);
+
+            let resident = LoomArc::new(LoomBool::new(false));
+            let freed = LoomArc::new(LoomBool::new(false));
+            let committed_cnt = LoomArc::new(LoomUsize::new(0));
+            let decommitted_cnt = LoomArc::new(LoomUsize::new(1));
+
+            // Thread 1: allocator free claims PAGE_FREEING before VirtualFree.
+            let m1 = LoomArc::clone(&map);
+            let r1 = LoomArc::clone(&resident);
+            let f1 = LoomArc::clone(&freed);
+            let c1 = LoomArc::clone(&committed_cnt);
+            let d1 = LoomArc::clone(&decommitted_cnt);
+            let t1 = loom_thread::spawn(move || {
+                let was_decommitted = loop {
+                    match m1.states[0].load_acquire() {
+                        PAGE_COMMITTED => {
+                            if m1.states[0]
+                                .compare_exchange_acqrel(PAGE_COMMITTED, PAGE_FREEING)
+                                .is_ok()
+                            {
+                                break false;
+                            }
+                        }
+                        PAGE_DECOMMITTED => {
+                            if m1.states[0]
+                                .compare_exchange_acqrel(PAGE_DECOMMITTED, PAGE_FREEING)
+                                .is_ok()
+                            {
+                                break true;
+                            }
+                        }
+                        PAGE_DECOMMITTING | PAGE_RECOMMITTING | PAGE_FREEING => loom_thread::yield_now(),
+                        _ => break false,
+                    }
+                };
+                // VirtualFree(MEM_DECOMMIT) runs only after PAGE_FREEING settled any recommit.
+                f1.store(true, LoomOrd::Release);
+                r1.store(false, LoomOrd::Release);
+                if was_decommitted {
+                    d1.fetch_sub(1, LoomOrd::Release);
+                } else {
+                    c1.fetch_sub(1, LoomOrd::Release);
+                }
+                m1.states[0].store_release(PAGE_COMMITTED);
+            });
+
+            // Thread 2: VEH fault handler racing with allocator free.
+            let m2 = LoomArc::clone(&map);
+            let r2 = LoomArc::clone(&resident);
+            let f2 = LoomArc::clone(&freed);
+            let c2 = LoomArc::clone(&committed_cnt);
+            let d2 = LoomArc::clone(&decommitted_cnt);
+            let t2 = loom_thread::spawn(move || {
+                let res = m2.fault_recommit_page_with(
+                    0,
+                    |_| {
+                        assert!(!f2.load(LoomOrd::Acquire), "VEH recommitted after VirtualFree");
+                        let was_res = r2.swap(true, LoomOrd::AcqRel);
+                        assert!(!was_res, "recommit on already-resident page");
+                        true
+                    },
+                    |_| r2.load(LoomOrd::Acquire),
+                    loom_thread::yield_now,
+                    || {
+                        d2.fetch_sub(1, LoomOrd::Release);
+                        c2.fetch_add(1, LoomOrd::Relaxed);
+                    },
+                );
+                assert!(matches!(res, Ok(FaultAction::Handled | FaultAction::NotOurs)));
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert_eq!(map.states[0].load_acquire(), PAGE_COMMITTED);
+            assert!(!resident.load(LoomOrd::Acquire));
+            assert_eq!(committed_cnt.load(LoomOrd::Acquire), 0);
+            assert_eq!(decommitted_cnt.load(LoomOrd::Acquire), 0);
+        });
     }
 }

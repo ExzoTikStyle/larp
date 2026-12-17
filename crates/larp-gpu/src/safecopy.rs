@@ -231,6 +231,20 @@ fn install() {
     });
 }
 
+/// Returns `true` when `rip` lies inside the in-place copy routines whose
+/// page faults are intentionally caught and redirected by [`on_fault`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn is_fault_rip(rip: usize) -> bool {
+    let start = std::ptr::addr_of!(larp_read_in_place_small_start) as usize;
+    let end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
+    (start..end).contains(&rip) || rip == std::ptr::addr_of!(larp_read_in_place_at) as usize
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn is_fault_rip(_rip: usize) -> bool {
+    false
+}
+
 /// Since the last frame-rate line, reads of title memory that went through
 /// the kernel, by why, as (reads, bytes): 0 into title memory (a title
 /// buffer copy), 1 unused, 2 the runtime was changing the
