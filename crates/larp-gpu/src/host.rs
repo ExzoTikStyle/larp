@@ -6587,7 +6587,7 @@ fn enter_layout<T: Clone>(
     sub: [u32; 6],
     layout: u32,
 ) {
-    let whole = sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0;
+    let whole = is_all_subresources(sub);
     if whole && let Some(entry) = whole_at.and_then(|at| entries.get_mut(at)) {
         entry.2 = layout;
         return;
@@ -7840,6 +7840,14 @@ mod plane_pass_slot_pool_tests {
     }
 }
 
+/// Whether a barrier's `D3D12_BARRIER_SUBRESOURCE_RANGE` `sub` names every
+/// subresource (`IndexOrFirstMipLevel == u32::MAX` with `NumMipLevels == 0`).
+/// Per the D3D12 Enhanced Barriers specification, the remaining array and
+/// plane fields are ignored when `NumMipLevels == 0`.
+const fn is_all_subresources(sub: [u32; 6]) -> bool {
+    sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0
+}
+
 /// The subresources of a depth plane of `mips` by `slices` that a twin
 /// copy of `sub` (a barrier's range, as the title gave it) names: an
 /// index, every one for `u32::MAX`, or each mip and slice of a range. A
@@ -7875,7 +7883,7 @@ fn record_twin_copy(
     sub: [u32; 6],
     colour: bool,
 ) {
-    let whole = sub == crate::barriers::WHOLE;
+    let whole = is_all_subresources(sub);
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
     let (from, to) = if colour {
@@ -7957,7 +7965,8 @@ fn record_twin_copy(
 
 #[cfg(test)]
 mod twin_copy_indices_tests {
-    use super::twin_copy_indices;
+    use super::{is_all_subresources, twin_copy_indices};
+    use crate::barriers::WHOLE;
 
     /// What the copy named before the range was clamped, for a range whose
     /// sums do not overflow.
@@ -7999,6 +8008,47 @@ mod twin_copy_indices_tests {
         assert!(twin_copy_indices([0, 1, 3, 1, 0, 1], 4, 3).is_empty());
         assert!(twin_copy_indices([0, 1, 0, 0, 0, 1], 4, 3).is_empty());
         assert!(twin_copy_indices([0, 1, 0, 1, 0, 1], u32::MAX, u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn all_subresources_ignores_trailing_array_and_plane_fields() {
+        assert!(is_all_subresources(WHOLE));
+        assert!(is_all_subresources([u32::MAX, 0, 3, 1, 0, 1]));
+        assert!(is_all_subresources([u32::MAX, 0, u32::MAX, u32::MAX, 1, 1]));
+        assert_eq!(twin_copy_indices([u32::MAX, 0, 3, 1, 0, 1], 2, 2), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn explicit_single_subresource_and_plane_ranges_are_not_all_subresources() {
+        for sub in [
+            [0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0],
+            [1, 0, 3, 1, 0, 1],
+            [1, 0, 0, 0, 1, 1],
+            [0, 1, 0, 1, 0, 1],
+            [0, 1, 0, 1, 1, 1],
+            [0, 1, 0, 1, 0, 2],
+            [0, u32::MAX, 0, u32::MAX, 0, 1],
+            [0, u32::MAX, 0, u32::MAX, 1, 1],
+            [0, u32::MAX, 0, u32::MAX, 0, 2],
+        ] {
+            assert!(!is_all_subresources(sub), "{sub:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_or_out_of_bounds_ranges_are_not_all_subresources() {
+        for sub in [
+            [u32::MAX, 1, 0, 1, 0, 1],
+            [u32::MAX, u32::MAX, 0, 1, 0, 1],
+            [u32::MAX - 1, 0, 0, 0, 0, 0],
+            [4, 1, 0, 1, 0, 1],
+            [0, 1, 3, 1, 0, 0],
+        ] {
+            assert!(!is_all_subresources(sub), "{sub:?}");
+        }
+        assert!(twin_copy_indices([u32::MAX, 1, 0, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([u32::MAX - 1, 0, 0, 0, 0, 0], 4, 3).is_empty());
     }
 }
 
@@ -17704,7 +17754,7 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        if twin.through.is_some() && !is_all_subresources(sub) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
