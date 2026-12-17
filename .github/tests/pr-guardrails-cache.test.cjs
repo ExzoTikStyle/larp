@@ -1,13 +1,41 @@
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
 const { test } = require('node:test');
 
 const workflow = '.github/workflows/pr-guardrails.yml';
-const script = execFileSync('ruby', ['-ryaml', '-e', `
-  steps = YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("pr-guardrails").fetch("steps")
-  print steps.find { |step| step["uses"].to_s.start_with?("actions/github-script@") }.fetch("with").fetch("script")
-`, workflow], { encoding: 'utf8' });
+
+// Keep this test independent of optional runtimes on self-hosted CI workers.
+function githubScript(source) {
+  const lines = source.split(/\r?\n/);
+  const actionLine = lines.findIndex(line => /^\s*uses:\s*actions\/github-script@/.test(line));
+  assert.notEqual(actionLine, -1, 'PR guardrail github-script action is present');
+  const actionIndent = lines[actionLine].match(/^\s*/)[0].length;
+  const withLine = lines.findIndex((line, index) => index > actionLine && line.trim() === 'with:' && line.match(/^\s*/)[0].length === actionIndent);
+  assert.notEqual(withLine, -1, 'github-script action has a with block');
+  const scriptLine = lines.findIndex((line, index) => index > withLine && line.trim() === 'script: |' && line.match(/^\s*/)[0].length === actionIndent + 2);
+  assert.notEqual(scriptLine, -1, 'github-script action has a literal script block');
+  const bodyIndent = actionIndent + 4;
+  const body = [];
+  for (let index = scriptLine + 1; index < lines.length; index++) {
+    const line = lines[index];
+    if (line.trim() === '') {
+      body.push('');
+      continue;
+    }
+    const indent = line.match(/^\s*/)[0].length;
+    if (indent < bodyIndent) break;
+    body.push(line.slice(bodyIndent));
+  }
+  return body.join('\n');
+}
+
+const script = githubScript(fs.readFileSync(workflow, 'utf8'));
 const runGuardrails = new Function('context', 'github', 'core', 'return (async () => {\n' + script + '\n})();');
+
+test('extracts the guardrail script from YAML without an external Ruby runtime', () => {
+  const fixture = ['jobs:', '  test:', '    steps:', '      - name: guardrail', '        uses: actions/github-script@v7', '        with:', '          script: |', '            const value = 1;', '              if (value) {', '                return value;', '              }', '      - name: next', '        run: echo done'].join('\r\n');
+  assert.equal(githubScript(fixture), 'const value = 1;\n  if (value) {\n    return value;\n  }');
+});
 
 async function classify(files, changedFiles = files.length, baseRef = 'main', state = 'open') {
   const result = { added: [] };

@@ -3648,9 +3648,10 @@ mod lod_scale_tests {
 }
 
 /// Installs the title's native view-state update hooks in the image at `base`,
-/// if it is a build we have them for: the `first_person` option (the settings
-/// file, the menu's row, F7) and the title's native 1P/3P prompt then drive
-/// the title's own first-person view transitions. Call before the title runs.
+/// if it is a build we have them for: the `first_person` setting selects the
+/// initial view, the separate on-foot and vehicle settings gate availability,
+/// and F7 plus the title's native 1P/3P prompt switch the active view. Call
+/// before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
         tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");

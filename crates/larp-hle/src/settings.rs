@@ -389,7 +389,9 @@ fn env_with(
         Target::OutputSize { .. } => output_size_value(s, text.trim()),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail
+        | Target::FirstPersonOnFoot
+        | Target::FirstPersonVehicle => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -473,7 +475,7 @@ fn env_values(s: &Setting) -> String {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
-        Target::FirstPerson => format!("{}, or 0 or 1", names()),
+        Target::FirstPersonOnFoot | Target::FirstPersonVehicle => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv
         | Target::HdrOutput
         | Target::Vignette
@@ -500,8 +502,12 @@ fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
     ))
 }
 
+fn first_person_allowed(value: Option<f64>) -> bool {
+    value.unwrap_or(1.0) >= 0.5
+}
+
 /// Gives the layer the value of one of its own options that takes effect
-/// while the title runs (`None`: its default); nothing for the others.
+/// while the title runs (None means its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
@@ -527,7 +533,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
-        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPersonOnFoot => crate::firstperson::set_on_foot(first_person_allowed(value)),
+        Target::FirstPersonVehicle => crate::firstperson::set_vehicle(first_person_allowed(value)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
@@ -594,7 +601,7 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
         Target::Language
-        | Target::FirstPerson
+        | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
@@ -861,6 +868,30 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+fn legacy_first_person_value(file: &file::File) -> Option<String> {
+    file.entries()
+        .filter(|e| e.key == "first_person")
+        .last()
+        .map(|e| e.value.to_owned())
+}
+
+fn parse_legacy_first_person(value: &str) -> Option<bool> {
+    SETTINGS
+        .iter()
+        .find(|def| def.target == Target::FirstPersonOnFoot)
+        .and_then(|def| parse(def, value))
+        .map(|pick| pick == Some(1))
+}
+
+fn apply_legacy_first_person(value: &str, source: &str) {
+    match parse_legacy_first_person(value) {
+        Some(on) => crate::firstperson::set_initial_active(on),
+        None => tracing::warn!(
+            "settings: {source} has an invalid legacy first_person value, ignored"
+        ),
+    }
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -911,6 +942,12 @@ pub fn load(path: PathBuf) {
             env: env(def, &mut rejected),
         })
         .collect();
+    if let Some(value) = legacy_first_person_value(&file) {
+        apply_legacy_first_person(&value, &path.display().to_string());
+    }
+    if let Ok(value) = std::env::var("LARP_FIRST_PERSON") {
+        apply_legacy_first_person(&value, "LARP_FIRST_PERSON");
+    }
     if let Some(warning) = invalid_environment_warning(&rejected) {
         tracing::warn!("{}", warning);
     }
@@ -921,7 +958,10 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
-        // Read by `larp run` before the title starts.
+        if e.key == "first_person" {
+            // Read by `larp run` before the title starts.
+            continue;
+        }
         if LAYER_KEYS.contains(&e.key) {
             continue;
         }
@@ -1313,7 +1353,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
-            | Target::FirstPerson
+            | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
@@ -1369,7 +1409,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
-            | Target::FirstPerson
+            | Target::FirstPersonOnFoot | Target::FirstPersonVehicle
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
@@ -2734,6 +2774,63 @@ mod tests {
         // An invalid value in every set variable still gives nothing.
         assert_eq!(
             resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_person_legacy_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_first_person_remains_an_initial_view_setting() {
+        let file = file::File::parse(
+            "first_person = on\nfirst_person_on_foot = off\nfirst_person_vehicle = off\n",
+        );
+        assert_eq!(legacy_first_person_value(&file).as_deref(), Some("on"));
+        assert_eq!(parse_legacy_first_person("on"), Some(true));
+        assert_eq!(parse_legacy_first_person("off"), Some(false));
+        assert_eq!(parse_legacy_first_person("1"), Some(true));
+        assert_eq!(parse_legacy_first_person("0"), Some(false));
+        assert_eq!(parse_legacy_first_person("invalid"), None);
+        assert!(first_person_allowed(None));
+        assert!(first_person_allowed(Some(1.0)));
+        assert!(!first_person_allowed(Some(0.0)));
+    }
+
+    #[test]
+    fn split_first_person_settings_parse_independently() {
+        let foot = SETTINGS
+            .iter()
+            .find(|setting| setting.target == Target::FirstPersonOnFoot)
+            .unwrap();
+        let vehicle = SETTINGS
+            .iter()
+            .find(|setting| setting.target == Target::FirstPersonVehicle)
+            .unwrap();
+
+        assert_eq!(foot.key, "first_person_on_foot");
+        assert_eq!(vehicle.key, "first_person_vehicle");
+        assert_eq!(parse(foot, "off"), Some(Some(0)));
+        assert_eq!(parse(vehicle, "on"), Some(Some(1)));
+    }
+    #[test]
+    fn first_person_contexts_default_to_available() {
+        assert_eq!(Target::FirstPersonOnFoot.layer_default(), Some("on"));
+        assert_eq!(Target::FirstPersonVehicle.layer_default(), Some("on"));
+        assert_eq!(
+            SETTINGS
+                .iter()
+                .find(|setting| setting.target == Target::FirstPersonOnFoot)
+                .and_then(|setting| setting.env),
+            None
+        );
+        assert_eq!(
+            SETTINGS
+                .iter()
+                .find(|setting| setting.target == Target::FirstPersonVehicle)
+                .and_then(|setting| setting.env),
             None
         );
     }

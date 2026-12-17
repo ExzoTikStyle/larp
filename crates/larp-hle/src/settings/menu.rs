@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, Target, When};
+use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
@@ -25,7 +25,7 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+/// F7 switches the active first-person view when allowed for the current context.
 pub const FIRST_PERSON: u32 = 0x200;
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
@@ -384,6 +384,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    persist_first_person_start(s);
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
@@ -517,19 +518,6 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
-    if let Some(live_fp) = crate::firstperson::take_native_sync()
-        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
-    {
-        // Keep the live menu row and F7 toggle aligned with the title's native 1P/3P prompt
-        // without rewriting the startup preference in `settings.ini`.
-        let pick = Some(usize::from(live_fp));
-        s.opts[o].wanted = pick;
-        s.opts[o].running = pick;
-        if s.menu.open {
-            show(s);
-        }
-    }
-
     // The first start's question (`super::recommend::offer`): shown once the
     // title polls its input, what is held now not taken as a press.
     if s.menu.prompt_due && !s.menu.open {
@@ -546,14 +534,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
-    if pressed & FIRST_PERSON != 0
-        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
-    {
-        // Its choices are off, on.
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
-        if s.menu.open {
-            show(s);
-        }
+    if pressed & FIRST_PERSON != 0 {
+        // F7 switches the active first-person view when allowed for the current context.
+        let _ = crate::firstperson::toggle_current();
+        persist_first_person_start(s);
     }
     let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
     if open_requested || pressed & TOGGLE != 0 {
@@ -1023,6 +1007,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+}
+
+fn persist_first_person_start(s: &mut State) {
+    let Some(on) = crate::firstperson::take_start_view_dirty() else {
+        return;
+    };
+    s.file.set("first_person", if on { "on" } else { "off" }, Page::Picture);
+    if let Err(error) = save(&s.path, &s.file.text()) {
+        tracing::warn!(
+            "settings: first-person start view was not saved to {} ({error})",
+            s.path.display()
+        );
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

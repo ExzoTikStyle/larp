@@ -9,8 +9,9 @@
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::vehicle::{self, Seat};
 use larp_game::hooks::{FirstPerson as FirstPersonHooks, ViewStateLayout};
 use larp_loader::callhook::{self, Regs};
 
@@ -29,10 +30,6 @@ const GP_FP_ACTIVE_AT: usize = 0xBEC;
 const GP_SWITCHED_TO_TP_AT: usize = 0xBF1;
 const GP_SWITCHED_TO_FP_AT: usize = 0xBF2;
 
-const SYNC_NONE: u8 = 0;
-const SYNC_OFF: u8 = 1;
-const SYNC_ON: u8 = 2;
-
 struct ViewStateRuntime {
     layout: ViewStateLayout,
     after_stub: usize,
@@ -49,33 +46,80 @@ struct ViewStateRuntime {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static APPLIED: AtomicBool = AtomicBool::new(false);
-/// Pending native-prompt toggle for `settings::menu` (`SYNC_NONE`, `SYNC_OFF`, `SYNC_ON`).
-static NATIVE_SYNC: AtomicU8 = AtomicU8::new(SYNC_NONE);
+static START_VIEW_DIRTY: AtomicBool = AtomicBool::new(false);
+static START_VIEW_VALUE: AtomicBool = AtomicBool::new(false);
+static ON_FOOT_ALLOWED: AtomicBool = AtomicBool::new(true);
+static VEHICLE_ALLOWED: AtomicBool = AtomicBool::new(true);
 static VS_RT: OnceLock<ViewStateRuntime> = OnceLock::new();
 
 thread_local! {
     static VS_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Sets the first-person view switch (`crate::settings`).
-pub fn set(on: bool) {
-    NATIVE_SYNC.store(SYNC_NONE, Ordering::Release);
-    ON.store(on, Ordering::Release);
+/// Allows first-person view while controlling the character on foot.
+pub fn set_on_foot(allowed: bool) {
+    ON_FOOT_ALLOWED.store(allowed, Ordering::Release);
 }
 
+/// Allows first-person view while seated in a vehicle.
+pub fn set_vehicle(allowed: bool) {
+    VEHICLE_ALLOWED.store(allowed, Ordering::Release);
+}
+
+/// Sets the initial active view for legacy settings and environment variables.
+pub(crate) fn set_initial_active(on: bool) {
+    ON.store(on, Ordering::Release);
+    START_VIEW_VALUE.store(on, Ordering::Release);
+    APPLIED.store(false, Ordering::Relaxed);
+}
+
+/// Takes a user-selected start-view change for persistence by the settings thread.
+pub(crate) fn take_start_view_dirty() -> Option<bool> {
+    START_VIEW_DIRTY
+        .swap(false, Ordering::AcqRel)
+        .then(|| START_VIEW_VALUE.load(Ordering::Acquire))
+}
+
+fn allowed_for_context(on_foot: bool, vehicle: bool, seat: Seat) -> bool {
+    match seat {
+        Seat::None => on_foot,
+        _ => vehicle,
+    }
+}
+
+fn allowed_for_seat(seat: Seat) -> bool {
+    allowed_for_context(
+        ON_FOOT_ALLOWED.load(Ordering::Acquire),
+        VEHICLE_ALLOWED.load(Ordering::Acquire),
+        seat,
+    )
+}
+
+fn current_context_allowed() -> bool {
+    allowed_for_seat(vehicle::seat())
+}
+
+fn title_first_person_allowed() -> bool {
+    !vehicle::playing() || current_context_allowed()
+}
+
+/// Toggles the active view, respecting context availability during gameplay.
+pub fn toggle_current() -> bool {
+    if vehicle::playing() && !current_context_allowed() {
+        return false;
+    }
+    let on = !ON.fetch_xor(true, Ordering::AcqRel);
+    START_VIEW_VALUE.store(on, Ordering::Release);
+    if on {
+        APPLIED.store(false, Ordering::Relaxed);
+    }
+    START_VIEW_DIRTY.store(true, Ordering::Release);
+    true
+}
+
+/// Whether the active gameplay view is first-person.
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
-}
-
-/// Consumes a pending toggle triggered by the title's native 1P/3P prompt so
-/// `settings::menu` can keep its displayed row and F7 toggle aligned without
-/// rewriting `settings.ini`.
-pub(crate) fn take_native_sync() -> Option<bool> {
-    match NATIVE_SYNC.swap(SYNC_NONE, Ordering::AcqRel) {
-        SYNC_OFF => Some(false),
-        SYNC_ON => Some(true),
-        _ => None,
-    }
 }
 
 fn ptr_ok(addr: u64) -> bool {
@@ -88,6 +132,7 @@ struct ViewStateOps {
     apply_dist_mode: unsafe fn(*mut u8, u32, u32),
     update_presets: unsafe fn(*mut u8),
     is_gameplay_dominant: fn() -> bool,
+    first_person_allowed: fn() -> bool,
     native_fp_pressed: fn() -> bool,
 }
 
@@ -240,6 +285,7 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
         let mode = mode_ptr.read_unaligned();
         let suspended_fp = suspended_fp_ptr.read();
         let gameplay_dominant = (ops.is_gameplay_dominant)();
+        let first_person_allowed = !gameplay_dominant || (ops.first_person_allowed)();
 
         let blocked_for_entry = suppress_frame != 0
             || ped_forbids_fp != 0
@@ -251,18 +297,42 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
         if (ops.native_fp_pressed)() {
             if director_override == 0 {
                 if mode == THIRD_PERSON {
-                    if !blocked_for_entry {
+                    if !blocked_for_entry && first_person_allowed {
                         ON.store(true, Ordering::Release);
+                        START_VIEW_VALUE.store(true, Ordering::Release);
                         APPLIED.store(true, Ordering::Relaxed);
-                        NATIVE_SYNC.store(SYNC_ON, Ordering::Release);
+                        START_VIEW_DIRTY.store(true, Ordering::Release);
+                    } else if !first_person_allowed && !blocked_for_entry {
+                        ON.store(false, Ordering::Release);
+                        APPLIED.store(true, Ordering::Relaxed);
+                        // The title toggles immediately after this hook. Present the inverse
+                        // mode so its toggle lands on third person without a forbidden FP frame.
+                        mode_ptr.write_unaligned(FIRST_PERSON);
                     }
                 } else {
                     ON.store(false, Ordering::Release);
+                    START_VIEW_VALUE.store(false, Ordering::Release);
                     APPLIED.store(false, Ordering::Relaxed);
-                    NATIVE_SYNC.store(SYNC_OFF, Ordering::Release);
+                    START_VIEW_DIRTY.store(true, Ordering::Release);
                 }
             }
             return;
+        }
+
+        // A context change or a setting change can make the active view
+        // unavailable. Leave scripted cameras alone; exit on the next
+        // gameplay update through the title's normal distance restoration.
+        if !first_person_allowed {
+            ON.store(false, Ordering::Release);
+            if mode == FIRST_PERSON {
+                APPLIED.store(true, Ordering::Relaxed);
+            }
+        } else if gameplay_dominant
+            && START_VIEW_VALUE.load(Ordering::Acquire)
+            && !ON.swap(true, Ordering::AcqRel)
+        {
+            // Context fallback is temporary: restore the user's chosen view when it is allowed again.
+            APPLIED.store(false, Ordering::Relaxed);
         }
 
         if on() {
@@ -330,14 +400,20 @@ unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
         apply_dist_mode: title_apply_dist_mode,
         update_presets: title_update_presets,
         is_gameplay_dominant: title_is_gameplay_dominant,
+        first_person_allowed: title_first_person_allowed,
         native_fp_pressed: title_native_fp_pressed,
     };
     // SAFETY: `vs` is the live view-state object on the update thread.
     unsafe { step_view_state(vs as *mut u8, &rt.layout, &OPS) };
 }
 
-fn should_inject_native_fp_prompt(mgr: u64, existing_hash: u32, ctx: u64) -> bool {
-    ptr_ok(mgr) && ptr_ok(ctx) && existing_hash != NATIVE_FP_PROMPT_HASH
+fn should_inject_native_fp_prompt(
+    mgr: u64,
+    existing_hash: u32,
+    ctx: u64,
+    allowed: bool,
+) -> bool {
+    allowed && ptr_ok(mgr) && ptr_ok(ctx) && existing_hash != NATIVE_FP_PROMPT_HASH
 }
 
 /// Injects `NATIVE_FP_PROMPT_HASH` (`0x5596a781`) before `redirect_call` lets the
@@ -348,7 +424,12 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
     };
     // SAFETY: `callhook` saved volatile registers; `rcx` is prompt manager, `rdx` is hash, `r8` is context.
     let r = unsafe { &*regs };
-    if !should_inject_native_fp_prompt(r.rcx, r.rdx as u32, r.r8) {
+    if !should_inject_native_fp_prompt(
+        r.rcx,
+        r.rdx as u32,
+        r.r8,
+        vehicle::playing() && current_context_allowed(),
+    ) {
         return;
     }
     // SAFETY: same `RegisterPrompt(mgr, hash, ctx)` signature as the hooked call site (`title+0x417E80`).
@@ -472,6 +553,7 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU8;
 
     const TEST_LAYOUT: ViewStateLayout = ViewStateLayout {
         suppress_owner_at: 0x30,
@@ -505,6 +587,7 @@ mod tests {
 
     static MOCK_GAMEPLAY_DOM: AtomicBool = AtomicBool::new(true);
     static MOCK_NATIVE_FP_PRESSED: AtomicBool = AtomicBool::new(false);
+    static MOCK_FP_ALLOWED: AtomicBool = AtomicBool::new(true);
 
     unsafe fn mock_update_presets(_vs: *mut u8) {}
 
@@ -516,12 +599,17 @@ mod tests {
         MOCK_NATIVE_FP_PRESSED.load(Ordering::Relaxed)
     }
 
+    fn mock_first_person_allowed() -> bool {
+        MOCK_FP_ALLOWED.load(Ordering::Relaxed)
+    }
+
     const MOCK_OPS: ViewStateOps = ViewStateOps {
         set_view_mode: mock_set_view_mode,
         get_pref_dist: mock_get_pref_dist,
         apply_dist_mode: mock_apply_dist_mode,
         update_presets: mock_update_presets,
         is_gameplay_dominant: mock_is_gameplay_dominant,
+        first_person_allowed: mock_first_person_allowed,
         native_fp_pressed: mock_native_fp_pressed,
     };
 
@@ -547,54 +635,63 @@ mod tests {
     }
 
     #[test]
-    fn native_view_state_toggle_handles_suppressions_prompt_sync_and_exit() {
+    fn native_view_state_toggle_respects_context_allowance_and_restores_third_person() {
         let mut vs = make_vs();
         let ext_flag = AtomicU8::new(1);
-        set(false);
+        ON.store(false, Ordering::Release);
+        ON_FOOT_ALLOWED.store(false, Ordering::Release);
+        VEHICLE_ALLOWED.store(false, Ordering::Release);
         APPLIED.store(false, Ordering::Relaxed);
         MOCK_NATIVE_FP_PRESSED.store(false, Ordering::Relaxed);
         MOCK_GAMEPLAY_DOM.store(true, Ordering::Relaxed);
+        MOCK_FP_ALLOWED.store(true, Ordering::Relaxed);
 
         // Off at boot: view_state untouched.
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
         assert_eq!(vs[0xD8], 1);
-        assert_eq!(take_native_sync(), None);
 
         // Refused native 1P prompt (ped_forbids_fp, suppress_frame, override_to_3p, director_override)
-        // does not flip option state or emit a menu sync.
+        // does not change the active view or either availability setting.
         MOCK_NATIVE_FP_PRESSED.store(true, Ordering::Relaxed);
         for (off, val) in [(0xDE, 1u8), (0xD3, 1u8), (0xE9, 1u8)] {
             vs[off] = val;
             unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
             assert!(!on());
-            assert_eq!(take_native_sync(), None);
             vs[off] = 0;
         }
         vs[0xD6] = 1;
         wr32(&mut vs, 0xA8, THIRD_PERSON);
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert!(!on());
-        assert_eq!(take_native_sync(), None);
         vs[0xD6] = 0;
         wr32(&mut vs, 0xA8, (-1i32) as u32);
 
-        // Allowed native 1P prompt syncs ON/APPLIED and queues menu sync for both enter and exit.
+        // A prompt racing with disabled availability is neutralized before the title toggles.
+        MOCK_FP_ALLOWED.store(false, Ordering::Relaxed);
+        wr32(&mut vs, 0x98, THIRD_PERSON);
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+        // The title's immediately-following handler toggles this inverse mode back to 3P.
+        wr32(&mut vs, 0x98, THIRD_PERSON);
+        assert!(!on());
+        assert!(APPLIED.load(Ordering::Relaxed));
+        MOCK_FP_ALLOWED.store(true, Ordering::Relaxed);
+
+        // The title's native prompt changes only the active view, not either setting.
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert!(on());
         assert!(APPLIED.load(Ordering::Relaxed));
-        assert_eq!(take_native_sync(), Some(true));
         wr32(&mut vs, 0x98, FIRST_PERSON);
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert!(!on());
         assert!(!APPLIED.load(Ordering::Relaxed));
-        assert_eq!(take_native_sync(), Some(false));
         wr32(&mut vs, 0x98, THIRD_PERSON);
         MOCK_NATIVE_FP_PRESSED.store(false, Ordering::Relaxed);
 
         // Boot cinematic (non-gameplay director) and ext_suppress defer 1P entry.
         MOCK_GAMEPLAY_DOM.store(false, Ordering::Relaxed);
-        set(true);
+        ON.store(true, Ordering::Release);
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
         MOCK_GAMEPLAY_DOM.store(true, Ordering::Relaxed);
@@ -626,7 +723,7 @@ mod tests {
         assert_eq!(vs[0xD8], 0);
 
         // Turning off while non-gameplay director or director_override is active defers exit.
-        set(false);
+        ON.store(false, Ordering::Release);
         MOCK_GAMEPLAY_DOM.store(false, Ordering::Relaxed);
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
@@ -646,15 +743,43 @@ mod tests {
         assert!(!APPLIED.load(Ordering::Relaxed));
 
         // With `use_pref_dist == 0`, exiting skips `apply_dist_mode`.
-        set(true);
+        ON.store(true, Ordering::Release);
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
         wr32(&mut vs, 0xAC, 99);
         vs[0xE8] = 0;
-        set(false);
+        ON.store(false, Ordering::Release);
         unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
         assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
         assert_eq!(rd32(&vs, 0xAC), 99);
+
+        // Disabling first-person in the active context exits through the
+        // existing third-person distance restoration path.
+        START_VIEW_VALUE.store(true, Ordering::Release);
+        ON.store(true, Ordering::Release);
+        APPLIED.store(true, Ordering::Relaxed);
+        wr32(&mut vs, 0x98, FIRST_PERSON);
+        MOCK_FP_ALLOWED.store(false, Ordering::Relaxed);
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        assert!(!on());
+        assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
+        assert!(!APPLIED.load(Ordering::Relaxed));
+        MOCK_FP_ALLOWED.store(true, Ordering::Relaxed);
+        // Returning to an allowed context restores the saved first-person preference.
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        assert!(on());
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+
+        // An explicit third-person preference is not restored on a context transition.
+        ON.store(true, Ordering::Release);
+        START_VIEW_VALUE.store(false, Ordering::Release);
+        MOCK_FP_ALLOWED.store(false, Ordering::Relaxed);
+        wr32(&mut vs, 0x98, FIRST_PERSON);
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        MOCK_FP_ALLOWED.store(true, Ordering::Relaxed);
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        assert!(!on());
+        assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
     }
 
     #[test]
@@ -676,16 +801,28 @@ mod tests {
     }
 
     #[test]
+    fn first_person_availability_is_independent_between_contexts() {
+        assert!(allowed_for_context(true, false, Seat::None));
+        assert!(!allowed_for_context(true, false, Seat::Driver));
+        assert!(!allowed_for_context(true, false, Seat::Passenger));
+        assert!(!allowed_for_context(false, true, Seat::None));
+        assert!(allowed_for_context(false, true, Seat::Driver));
+        assert!(allowed_for_context(false, true, Seat::Passenger));
+    }
+
+    #[test]
     fn native_fp_prompt_injection_guards_pointers_and_avoids_duplicate_hash() {
         const VALID_PTR: u64 = 0x1000_0000;
         const CAM_CYCLE_HASH: u32 = 0xB363_75C2;
 
         // Hooked 3P camera-cycle call injects the native 1P prompt once before proceeding with 0xb36375c2.
-        assert!(should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, VALID_PTR));
+        assert!(should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, VALID_PTR, true));
         // Already registering the native 1P prompt hash skips injection to prevent duplication.
-        assert!(!should_inject_native_fp_prompt(VALID_PTR, NATIVE_FP_PROMPT_HASH, VALID_PTR));
+        assert!(!should_inject_native_fp_prompt(VALID_PTR, NATIVE_FP_PROMPT_HASH, VALID_PTR, true));
         // Invalid manager or context pointers skip injection.
-        assert!(!should_inject_native_fp_prompt(0, CAM_CYCLE_HASH, VALID_PTR));
-        assert!(!should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, 0));
+        assert!(!should_inject_native_fp_prompt(0, CAM_CYCLE_HASH, VALID_PTR, true));
+        assert!(!should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, 0, true));
+        // A context with first-person disabled never receives the prompt.
+        assert!(!should_inject_native_fp_prompt(VALID_PTR, CAM_CYCLE_HASH, VALID_PTR, false));
     }
 }
