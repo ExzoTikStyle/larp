@@ -72,7 +72,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last).
+    // all rows use stream zero. Within a register the validator orders
+    // rows by the serialized name offset, even for channels packed out
+    // of declaration order. Unallocated rows still sort last.
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -90,7 +92,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -449,6 +451,35 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_signature_rows_follow_name_offsets_within_a_register() {
+        let field = |index, row, col| SigElement {
+            name: "TEXCOORD".into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row,
+            col,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let fields = [
+            field(0, Some(5), 3),
+            field(1, Some(2), 0),
+            field(2, Some(5), 0),
+        ];
+        for input in [true, false] {
+            let data = signature(&fields, input);
+            let rows: Vec<_> = data[8..104]
+                .chunks_exact(32)
+                .map(|r| (r[4], r[8], r[20], r[24]))
+                .collect();
+            assert_eq!(rows, [(113, 1, 2, 1), (104, 0, 5, 8), (122, 2, 5, 1)]);
+        }
+    }
 
     /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
     fn hash_reference(data: &[u8]) -> [u8; 16] {
