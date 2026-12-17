@@ -768,7 +768,7 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
     format: u32,
@@ -1422,6 +1422,9 @@ pub(crate) struct HostTexture {
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
+    /// The host texture's DXGI format, as made (a description never changes):
+    /// read in place of asking the texture (`GetDesc`) on every texture copy.
+    format: u32,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2332,6 +2335,7 @@ impl HostTexture {
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
+            format: u32::try_from(desc.Format.0).unwrap_or(0),
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2426,6 +2430,11 @@ impl HostTexture {
         self.flags
     }
 
+    /// The host texture's DXGI format ([`HostTexture::format`]).
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
     /// Whether its contents come from title memory: the host GPU neither
     /// renders to it nor writes it (no target, depth or unordered access
     /// flag), as `crate::texture::title_written` asks the texture.
@@ -2510,19 +2519,27 @@ pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
-/// The host GPU's copy of a title resource, if it has one: made now if
-/// this is the texture's first use ([`Hosted`]). Asking is a use; what must
-/// not count as one asks `host_made`.
-pub(crate) fn host_resource<'a>(
+/// The host GPU's copy of a title texture and its cached DXGI format,
+/// avoiding per-copy `GetDesc()` calls on the common direct copy path.
+pub(crate) fn host_resource_and_format<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some((unsafe { &*std::ptr::from_ref(&host.texture) }, host.format()))
+}
+
+/// The host GPU's copy of a title resource, if it has one: made now if
+/// this is the texture's first use ([`Hosted`]). Asking is a use; what must
+/// not count as one asks `host_made`.
+pub(crate) fn host_resource<'a>(
+    this: This,
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_resource_and_format(this).map(|(texture, _)| texture)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -4211,6 +4228,7 @@ pub(crate) mod copyback_tests {
             shape: [1; 3],
             bytes: 0,
             flags: 0,
+            format: 0,
             filled: false,
             fed: false.into(),
             #[cfg(feature = "diagnostics")]

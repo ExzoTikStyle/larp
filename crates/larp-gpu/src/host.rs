@@ -21770,6 +21770,7 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::list::record_priority_line();
+            crate::list::staged_texture_copy_line();
             crate::cardzones::report();
             crate::mesh_rest::line(frames);
             crate::shadow::memory_line();
