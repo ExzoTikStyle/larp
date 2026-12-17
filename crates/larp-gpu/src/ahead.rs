@@ -1731,6 +1731,8 @@ mod tests {
         use std::sync::mpsc;
 
         const SENTINEL: &str = "forced generation regression check failure";
+        // Hang guards only: each wait returns as soon as the expected event happens.
+        const HANG_GUARD: Duration = Duration::from_secs(60);
 
         let (worker_err_tx, worker_err_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -1745,17 +1747,20 @@ mod tests {
                 assert!(worker.ask_keyed(1, move || {
                     let _ = entered_tx.send(());
                     let err = release_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv_timeout(HANG_GUARD)
                         .expect_err("release_tx must disconnect on unwind rather than send");
                     let _ = worker_err_tx.send(err);
                 }));
                 entered_rx
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(HANG_GUARD)
                     .expect("worker job must enter before forced panic");
-                // Keep `release_tx` alive across the forced panic so `release_tx` drops
+                // Keep `release_tx` alive across the forced unwind so `release_tx` drops
                 // immediately before `worker` drops and `AheadWorker::drop` joins cleanly.
+                // `resume_unwind` starts unwinding without running the panic hook, so no
+                // backtrace is captured and symbolised first, which with RUST_BACKTRACE set
+                // on a loaded Windows runner can take longer than the job's wait.
                 if std::hint::black_box(true) {
-                    std::panic::panic_any(SENTINEL);
+                    std::panic::resume_unwind(Box::new(SENTINEL));
                 }
                 drop(release_tx);
             }));
@@ -1763,7 +1768,7 @@ mod tests {
         });
 
         let outcome = done_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(HANG_GUARD)
             .expect("unwind + AheadWorker::drop join must complete without hanging");
         join.join().expect("helper unwind thread must exit cleanly");
 
@@ -1779,7 +1784,7 @@ mod tests {
         );
 
         let recv_err = worker_err_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG_GUARD)
             .expect("worker job must observe release_rx result on unwind");
         assert_eq!(
             recv_err,
