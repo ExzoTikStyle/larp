@@ -28,13 +28,33 @@ pub(crate) struct Tdr {
     pub(crate) ddi_delay: Option<u32>,
 }
 
+/// Whether Windows' WDDM TDR registry values apply in this process.
+///
+/// Under Wine/Proton, GPU timeouts are governed by the host kernel's DRM
+/// driver rather than Windows' `GraphicsDrivers` registry keys, so probing
+/// the registry or giving `larp tdr` advice does not apply.
+fn should_probe_registry(wine: bool) -> bool {
+    !wine
+}
+
 impl Tdr {
-    pub(crate) fn read() -> Self {
+    /// Reads the three TDR registry values through `read_dword` unconditionally.
+    fn read_raw_with(mut read_dword: impl FnMut(&str) -> Option<u32>) -> Self {
         Tdr {
-            level: dword("TdrLevel"),
-            delay: dword("TdrDelay"),
-            ddi_delay: dword("TdrDdiDelay"),
+            level: read_dword("TdrLevel"),
+            delay: read_dword("TdrDelay"),
+            ddi_delay: read_dword("TdrDdiDelay"),
         }
+    }
+
+    /// Reads the TDR values through `read_dword` on native Windows (`!wine`),
+    /// or returns `None` without probing under Wine.
+    fn read_with(wine: bool, read_dword: impl FnMut(&str) -> Option<u32>) -> Option<Self> {
+        should_probe_registry(wine).then(|| Self::read_raw_with(read_dword))
+    }
+
+    pub(crate) fn read() -> Option<Self> {
+        Self::read_with(crate::host::on_wine(), dword)
     }
 
     /// What a hung GPU would do to the PC with these values, when that is
@@ -115,7 +135,7 @@ fn may_be_timeout(reason: Option<u32>) -> bool {
 /// `TdrDelay` is not expected to help, so nobody raises it for nothing. Reads only;
 /// never changes anything.
 pub(crate) fn note_removal(reason: Option<u32>) {
-    let tdr = Tdr::read();
+    let Some(tdr) = Tdr::read() else { return };
     if !may_be_timeout(reason) {
         tracing::error!(
             reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
@@ -137,11 +157,18 @@ pub(crate) fn note_removal(reason: Option<u32>) {
     );
 }
 
+fn read_values_with(read_dword: impl FnMut(&str) -> Option<u32>) -> [Option<u32>; 3] {
+    let tdr = Tdr::read_raw_with(read_dword);
+    [tdr.level, tdr.delay, tdr.ddi_delay]
+}
+
 /// `TdrLevel`, `TdrDelay` and `TdrDdiDelay` as the registry has them (`None`:
 /// not set, Windows' default), for `larp tdr`.
+///
+/// Reads the registry directly without gating on `on_wine()`; callers that
+/// skip or refuse WDDM TDR settings on Wine check `on_wine()` themselves.
 pub fn read_values() -> [Option<u32>; 3] {
-    let tdr = Tdr::read();
-    [tdr.level, tdr.delay, tdr.ddi_delay]
+    read_values_with(dword)
 }
 
 /// Writes the DWORD `name` under [`KEY`]. `Err` is the Win32 error
@@ -176,7 +203,7 @@ pub fn delete_value(name: &str) -> Result<(), u32> {
 /// Logs the values, and warns when a GPU hang would freeze the PC or stop
 /// it with a blue screen.
 pub(crate) fn log() {
-    let tdr = Tdr::read();
+    let Some(tdr) = Tdr::read() else { return };
     tracing::info!(
         level = %shown(tdr.level),
         delay = %shown(tdr.delay),
@@ -246,5 +273,71 @@ mod tests {
     fn shown_names_the_default() {
         assert_eq!(shown(None), "default");
         assert_eq!(shown(Some(60)), "60");
+    }
+
+    #[test]
+    fn wine_skips_windows_tdr_registry_probes() {
+        assert!(should_probe_registry(false));
+        assert!(!should_probe_registry(true));
+
+        let mut native_probed = Vec::new();
+        let native_read = Tdr::read_with(false, |name| {
+            native_probed.push(name.to_owned());
+            match name {
+                "TdrLevel" => Some(3),
+                "TdrDelay" => Some(10),
+                "TdrDdiDelay" => Some(15),
+                _ => None,
+            }
+        });
+        assert_eq!(
+            native_read,
+            Some(Tdr {
+                level: Some(3),
+                delay: Some(10),
+                ddi_delay: Some(15),
+            })
+        );
+        assert_eq!(native_probed, ["TdrLevel", "TdrDelay", "TdrDdiDelay"]);
+
+        let mut unset_probed = Vec::new();
+        let unset_read = Tdr::read_with(false, |name| {
+            unset_probed.push(name.to_owned());
+            None
+        });
+        assert_eq!(unset_read, Some(Tdr::default()));
+        assert_eq!(unset_probed.len(), 3);
+
+        let mut wine_probed = Vec::new();
+        let wine_read = Tdr::read_with(true, |name| {
+            wine_probed.push(name.to_owned());
+            Some(0)
+        });
+        assert_eq!(wine_read, None);
+        assert!(wine_probed.is_empty(), "expected 0 probes on Wine, got {wine_probed:?}");
+    }
+
+    #[test]
+    fn read_values_reads_registry_without_wine_gate() {
+        let mut probed = Vec::new();
+        let values = read_values_with(|name| {
+            probed.push(name.to_owned());
+            match name {
+                "TdrLevel" => Some(3),
+                "TdrDelay" => Some(12),
+                "TdrDdiDelay" => Some(20),
+                _ => None,
+            }
+        });
+        assert_eq!(values, [Some(3), Some(12), Some(20)]);
+        assert_eq!(probed, ["TdrLevel", "TdrDelay", "TdrDdiDelay"]);
+
+        let mut unset_probed = Vec::new();
+        let unset = read_values_with(|name| {
+            unset_probed.push(name.to_owned());
+            None
+        });
+        assert_eq!(unset, [None, None, None]);
+        assert_eq!(unset_probed, ["TdrLevel", "TdrDelay", "TdrDdiDelay"]);
     }
 }

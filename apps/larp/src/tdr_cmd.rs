@@ -15,8 +15,24 @@
 //! - `larp tdr --reset` deletes both values, back to Windows' defaults.
 //!
 //! Windows reads them at boot: a change takes effect after a restart.
+//! Under Wine, Windows' WDDM `GraphicsDrivers` TDR registry settings do not
+//! govern GPU timeouts, so the command refuses without reading or modifying
+//! the registry.
 
 use larp_gpu::tdr::{self, DEFAULT_DDI_DELAY};
+
+const WINE_UNSUPPORTED: &str = "Windows WDDM GraphicsDrivers TDR registry settings \
+    (TdrLevel, TdrDelay, TdrDdiDelay) do not apply under Wine; GPU timeouts are \
+    governed by the host kernel's DRM driver instead";
+
+/// Refuses `larp tdr` under Wine, where Windows' WDDM `GraphicsDrivers` TDR
+/// registry values do not apply.
+pub fn check_host(wine: bool) -> anyhow::Result<()> {
+    if wine {
+        anyhow::bail!("{WINE_UNSUPPORTED}");
+    }
+    Ok(())
+}
 
 /// The values `--delay` accepts, seconds. Below 5 would leave driver calls
 /// less room than Windows' own `TdrDdiDelay` default.
@@ -72,52 +88,77 @@ fn partly(error: anyhow::Error, done: &[&str], what: &str) -> anyhow::Error {
     }
 }
 
-/// The `larp tdr` command.
-pub fn command(delay: Option<u32>, reset: bool) -> anyhow::Result<()> {
-    let [level, now_delay, now_ddi] = tdr::read_values();
+fn command_with(
+    wine: bool,
+    delay: Option<u32>,
+    reset: bool,
+    mut read_values: impl FnMut() -> [Option<u32>; 3],
+    mut set_value: impl FnMut(&str, u32) -> Result<(), u32>,
+    mut delete_value: impl FnMut(&str) -> Result<(), u32>,
+) -> anyhow::Result<Vec<String>> {
+    check_host(wine)?;
+    let [level, now_delay, now_ddi] = read_values();
     if reset {
         let mut done: Vec<&str> = Vec::new();
         for name in ["TdrDelay", "TdrDdiDelay"] {
-            tdr::delete_value(name).map_err(|s| partly(refused(name, s), &done, "removed"))?;
+            delete_value(name).map_err(|s| partly(refused(name, s), &done, "removed"))?;
             done.push(name);
         }
-        println!("TdrDelay and TdrDdiDelay removed (Windows' defaults: 2 s and 5 s).");
-        println!("Restart Windows for it to take effect.");
-        return Ok(());
+        return Ok(vec![
+            "TdrDelay and TdrDdiDelay removed (Windows' defaults: 2 s and 5 s).".to_owned(),
+            "Restart Windows for it to take effect.".to_owned(),
+        ]);
     }
     let Some(delay) = delay else {
-        println!("TdrLevel     {}", shown(level, "3, recover"));
-        println!("TdrDelay     {}", shown(now_delay, "2 s"));
-        println!("TdrDdiDelay  {}", shown(now_ddi, "5 s"));
-        println!("Raise them with `larp tdr --delay 10` (Administrator); undo with `larp tdr --reset`.");
-        return Ok(());
+        return Ok(vec![
+            format!("TdrLevel     {}", shown(level, "3, recover")),
+            format!("TdrDelay     {}", shown(now_delay, "2 s")),
+            format!("TdrDdiDelay  {}", shown(now_ddi, "5 s")),
+            "Raise them with `larp tdr --delay 10` (Administrator); undo with `larp tdr --reset`."
+                .to_owned(),
+        ]);
     };
     let delay = check_delay(delay)?;
     let [new_delay, new_ddi] = raises(delay, now_delay, now_ddi);
     if new_delay.is_none() && new_ddi.is_none() {
-        println!(
+        return Ok(vec![format!(
             "Nothing to change: TdrDelay {} and TdrDdiDelay {} already give at least {delay} s.",
             shown(now_delay, "2 s"),
             shown(now_ddi, "5 s")
-        );
-        return Ok(());
+        )]);
     }
     let mut done: Vec<&str> = Vec::new();
     for (name, value) in [("TdrDelay", new_delay), ("TdrDdiDelay", new_ddi)] {
         if let Some(value) = value {
-            tdr::set_value(name, value).map_err(|s| partly(refused(name, s), &done, "set"))?;
+            set_value(name, value).map_err(|s| partly(refused(name, s), &done, "set"))?;
             done.push(name);
         }
     }
-    let [_, after_delay, after_ddi] = tdr::read_values();
-    println!(
-        "TdrDelay {} -> {}, TdrDdiDelay {} -> {} (seconds; a value already high enough was kept).",
-        shown(now_delay, "2 s"),
-        shown(after_delay, "2 s"),
-        shown(now_ddi, "5 s"),
-        shown(after_ddi, "5 s")
-    );
-    println!("Restart Windows for it to take effect. Undo with `larp tdr --reset`.");
+    let [_, after_delay, after_ddi] = read_values();
+    Ok(vec![
+        format!(
+            "TdrDelay {} -> {}, TdrDdiDelay {} -> {} (seconds; a value already high enough was kept).",
+            shown(now_delay, "2 s"),
+            shown(after_delay, "2 s"),
+            shown(now_ddi, "5 s"),
+            shown(after_ddi, "5 s")
+        ),
+        "Restart Windows for it to take effect. Undo with `larp tdr --reset`.".to_owned(),
+    ])
+}
+
+/// The `larp tdr` command.
+pub fn command(delay: Option<u32>, reset: bool) -> anyhow::Result<()> {
+    for line in command_with(
+        larp_gpu::on_wine(),
+        delay,
+        reset,
+        tdr::read_values,
+        tdr::set_value,
+        tdr::delete_value,
+    )? {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -163,5 +204,135 @@ mod tests {
         let said = format!("{second:#}");
         assert!(said.contains("TdrDelay was already set"), "{said}");
         assert!(said.contains("TdrDdiDelay: refused"), "{said}");
+    }
+
+    #[test]
+    fn wine_refuses_query_delay_and_reset_without_touching_registry() {
+        assert!(check_host(false).is_ok());
+        let host_err = format!("{:#}", check_host(true).unwrap_err());
+        assert!(host_err.contains("Wine"), "{host_err}");
+        assert!(host_err.contains("GraphicsDrivers"), "{host_err}");
+        assert!(host_err.contains("do not apply"), "{host_err}");
+
+        for (delay, reset) in [(None, false), (Some(10), false), (Some(2), false), (None, true)] {
+            let mut reads = 0usize;
+            let mut writes = Vec::new();
+            let mut deletes = Vec::new();
+            let err = command_with(
+                true,
+                delay,
+                reset,
+                || {
+                    reads += 1;
+                    [Some(3), Some(10), Some(15)]
+                },
+                |name, value| {
+                    writes.push((name.to_owned(), value));
+                    Ok(())
+                },
+                |name| {
+                    deletes.push(name.to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("Wine"), "delay={delay:?} reset={reset}: {msg}");
+            assert!(msg.contains("do not apply"), "delay={delay:?} reset={reset}: {msg}");
+            assert!(!msg.contains("Restart Windows"), "{msg}");
+            assert!(!msg.contains("2 s -> 2 s"), "{msg}");
+            assert_eq!(reads, 0, "Wine must not read registry");
+            assert!(writes.is_empty(), "Wine must not write registry: {writes:?}");
+            assert!(deletes.is_empty(), "Wine must not delete registry: {deletes:?}");
+        }
+    }
+
+    #[test]
+    fn native_query_delay_and_reset_use_registry_and_report_updated_values() {
+        let mut reads = 0usize;
+        let query = command_with(
+            false,
+            None,
+            false,
+            || {
+                reads += 1;
+                [Some(3), Some(8), None]
+            },
+            |_, _| unreachable!("query must not write"),
+            |_| unreachable!("query must not delete"),
+        )
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert_eq!(query[0], "TdrLevel     3");
+        assert_eq!(query[1], "TdrDelay     8");
+        assert_eq!(query[2], "TdrDdiDelay  not set (Windows' default, 5 s)");
+
+        let state = std::cell::Cell::new([Some(3), None, None]);
+        let delay_reads = std::cell::Cell::new(0usize);
+        let mut writes = Vec::new();
+        let raised = command_with(
+            false,
+            Some(10),
+            false,
+            || {
+                delay_reads.set(delay_reads.get() + 1);
+                state.get()
+            },
+            |name, value| {
+                writes.push((name.to_owned(), value));
+                let mut next = state.get();
+                match name {
+                    "TdrDelay" => next[1] = Some(value),
+                    "TdrDdiDelay" => next[2] = Some(value),
+                    other => panic!("unexpected key {other}"),
+                }
+                state.set(next);
+                Ok(())
+            },
+            |_| unreachable!("--delay must not delete"),
+        )
+        .unwrap();
+        assert_eq!(delay_reads.get(), 2);
+        assert_eq!(writes, [("TdrDelay".to_owned(), 10), ("TdrDdiDelay".to_owned(), 10)]);
+        assert_eq!(
+            raised[0],
+            "TdrDelay not set (Windows' default, 2 s) -> 10, \
+             TdrDdiDelay not set (Windows' default, 5 s) -> 10 \
+             (seconds; a value already high enough was kept)."
+        );
+        assert!(raised[1].contains("Restart Windows"), "{}", raised[1]);
+
+        let mut noop_reads = 0usize;
+        let noop = command_with(
+            false,
+            Some(10),
+            false,
+            || {
+                noop_reads += 1;
+                [Some(3), Some(15), Some(20)]
+            },
+            |_, _| unreachable!("already high enough must not write"),
+            |_| unreachable!("--delay must not delete"),
+        )
+        .unwrap();
+        assert_eq!(noop_reads, 1);
+        assert!(noop[0].contains("Nothing to change"), "{}", noop[0]);
+
+        let mut deletes = Vec::new();
+        let reset = command_with(
+            false,
+            None,
+            true,
+            || [Some(3), Some(10), Some(10)],
+            |_, _| unreachable!("--reset must not write"),
+            |name| {
+                deletes.push(name.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(deletes, ["TdrDelay", "TdrDdiDelay"]);
+        assert!(reset[0].contains("removed"), "{}", reset[0]);
+        assert!(reset[1].contains("Restart Windows"), "{}", reset[1]);
     }
 }
