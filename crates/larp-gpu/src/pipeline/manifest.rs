@@ -215,6 +215,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // tiers on existing allocations; resource and PSO descriptions stay equal.
     "LARP_RESIDENCY_PRIORITY",
     "LARP_RESIDENCY_ALIAS_POOL",
+    // Whether the NVIDIA driver's mapped DXCache views are trimmed from our
+    // working set (`crate::drivercache`): memory only.
+    "LARP_DRIVER_CACHE_TRIM",
     // HLE working-set accounting (`xmem`) and movie-skip hooks (`bink`): never
     // reach GPU pipeline creation or shader translation.
     "LARP_TITLE_MEMORY",

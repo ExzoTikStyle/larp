@@ -54,6 +54,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod commit_pressure;
+mod drivercache;
 mod hostmem;
 mod vkqueue;
 mod poolheap;
@@ -186,6 +187,7 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use drivercache::shutdown as shutdown_driver_cache_trim;
 pub use titleviews::title_memory_view;
 
 #[doc(hidden)]

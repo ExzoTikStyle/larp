@@ -729,7 +729,7 @@ impl HostPipeline {
         // once per pipeline.
         static IS_AMD: OnceLock<bool> = OnceLock::new();
         let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
-        Self::make_on(
+        let made = Self::make_on(
             &host.device,
             is_amd,
             host.mesh_shaders(),
@@ -740,7 +740,12 @@ impl HostPipeline {
             shaders,
             g,
             quad,
-        )
+        );
+        if made.is_some() {
+            // The NVIDIA driver maps and reads its shader cache as pipelines are made.
+            crate::drivercache::pipeline_made();
+        }
+        made
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -4831,7 +4831,10 @@ pub(crate) fn host() -> Option<&'static Host> {
                 require_shader_caps(&host.device).and_then(|()| require_ray_queries(&host.device));
             match verdict {
                 Ok(()) => match note_native_16bit(&host) {
-                    Ok(()) => Some(host),
+                    Ok(()) => {
+                        crate::drivercache::start();
+                        Some(host)
+                    }
                     Err(text) => {
                         write_fatal(&text);
                         if !cfg!(test) {
