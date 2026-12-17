@@ -508,8 +508,6 @@ pub(crate) struct State {
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
     scratch: Scratch,
-    /// Per-list header-verified cache of parsed `rage_desc_table_layout` entries.
-    layout_cache: crate::tablefill::LayoutCache,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
     /// What the host list's vertex buffers and its index buffer were recorded
@@ -868,7 +866,6 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
-        self.layout_cache.clear();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -4156,7 +4153,6 @@ impl State {
             upload_blocks,
             part,
             scratch,
-            layout_cache,
             memo,
             input_vertex,
             input_index,
@@ -4228,7 +4224,6 @@ impl State {
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
-        layout_cache.clear();
         memo.clear();
         *input_vertex = None;
         *input_index = None;
@@ -7621,7 +7616,7 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            let count = self.layout_cache.entries(described, &mut built.entries)?;
+            let count = tablefill::entries(described, &mut built.entries)?;
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -11045,48 +11040,6 @@ mod tests {
         assert_eq!(state.scratch.viewed.capacity(), viewed_cap);
         assert_eq!(state.scratch.twins.capacity(), twins_cap);
         assert_eq!(state.scratch.kinds.capacity(), kinds_cap);
-    }
-
-    #[test]
-    fn state_clear_and_tables_done_invalidate_layout_cache() {
-        use super::State;
-
-        #[repr(C)]
-        struct FakeLayout {
-            prefix: [u8; 8],
-            header: [u32; 4],
-            words: [u32; 2],
-        }
-        let layout = FakeLayout {
-            prefix: [0; 8],
-            header: [4 | (1 << 24), 1 << 24, 0x10, 0x20],
-            words: [1 << 16, 2 << 16],
-        };
-        let ptr = std::ptr::from_ref(&layout) as u64;
-
-        let mut state = Box::<State>::default();
-        let mut out = Vec::new();
-        // SAFETY: `layout` is a valid local layout for this test.
-        let (c1, hit1) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit1);
-        assert_eq!(c1, 4);
-
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit2) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(hit2);
-
-        state.tables_done();
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit3) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit3, "tables_done() must invalidate cached layouts");
-
-        state.clear();
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit4) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit4, "State::clear() must invalidate cached layouts");
     }
 
     #[test]

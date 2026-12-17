@@ -46,13 +46,24 @@ pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
 
 #[test]
 fn contended_reader_retries_until_the_record_is_published() {
+    let first = [1; 8];
+    let last = [2; 8];
+    let got = read_across_writes(first, &[last], super::read_record::<8>);
+    assert_eq!(got, last);
+}
+
+/// Start with a partial record, then replace each copied snapshot before validation.
+pub(super) fn read_across_writes<T: Send>(
+    first: [u32; 8],
+    replacements: &[[u32; 8]],
+    read: impl FnOnce(u64) -> T + Send,
+) -> T {
     #[repr(align(32))]
     struct Slot([u32; 8]);
     let mut slot = Slot([0; 8]);
+    slot.0[..2].copy_from_slice(&first[..2]);
     let record = &raw mut slot.0;
     let handle = record as u64;
-    let first = [1; 8];
-    let last = [2; 8];
 
     std::thread::scope(|scope| {
         let (steps, events) = channel();
@@ -62,14 +73,12 @@ fn contended_reader_retries_until_the_record_is_published() {
                 .expect("reader did not reach checkpoint")
         };
         let writer = super::writing(handle);
-        // SAFETY: this aligned slot outlives the reader; it has not started yet.
-        unsafe { (*record)[0] = first[0] };
         let reader = scope.spawn(move || {
             STEPS.set(Some(steps));
-            super::read_record::<8>(handle)
+            read(handle)
         });
 
-        let (step, resume) = next();
+        let (step, mut resume) = next();
         assert_eq!(
             step,
             Step::Slept {
@@ -77,24 +86,25 @@ fn contended_reader_retries_until_the_record_is_published() {
                 duration: Duration::from_millis(1)
             }
         );
-        // SAFETY: the reader is paused after sleeping. Finish the partial record.
+        // SAFETY: the aligned slot outlives the scoped reader, paused until we resume it.
         unsafe { record.write(first) };
         drop(writer);
-        drop(resume);
 
-        // Other tests may briefly write a different slot in the same stripe.
-        let resume = loop {
-            let (step, resume) = next();
-            if step == Step::Copied {
-                break resume;
-            }
-        };
-        let writer = super::writing(handle);
-        // SAFETY: the reader copied the first record and is paused before validation.
-        unsafe { record.write(last) };
-        drop(writer);
+        for &replacement in replacements {
+            resume.send(()).expect("reader waiting at checkpoint");
+            // Other tests may briefly write a different slot in the same stripe.
+            resume = loop {
+                let (step, reply) = next();
+                if step == Step::Copied {
+                    break reply;
+                }
+            };
+            let _writer = super::writing(handle);
+            // SAFETY: the reader has copied the slot and is paused before validation.
+            unsafe { record.write(replacement) };
+        }
         drop(events);
-        drop(resume);
-        assert_eq!(reader.join().unwrap(), last);
-    });
+        resume.send(()).expect("reader waiting at final checkpoint");
+        reader.join().expect("reader completed")
+    })
 }
