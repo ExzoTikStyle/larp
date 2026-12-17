@@ -241,32 +241,72 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Which opt-out requests the API accepted. A Wine stub can report success
+/// without changing how the process is scheduled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PowerThrottlingOutcome {
+    ecoqos_accepted: bool,
+    timer_accepted: bool,
+}
+
+/// Try both opt-outs together, then retry each flag independently if the
+/// host rejects the combination. Try the original timer request first.
+fn apply_power_throttling_opt_out(mut apply: impl FnMut(u32) -> bool) -> PowerThrottlingOutcome {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    const _: () = assert!(SPEED == 0x1);
+    const _: () = assert!(TIMER == 0x4);
+
+    if apply(SPEED | TIMER) {
+        return PowerThrottlingOutcome {
+            ecoqos_accepted: true,
+            timer_accepted: true,
+        };
+    }
+    let timer_accepted = apply(TIMER);
+    let ecoqos_accepted = apply(SPEED);
+    PowerThrottlingOutcome {
+        ecoqos_accepted,
+        timer_accepted,
+    }
+}
+
+/// Requests millisecond timers and asks Windows to opt the process out of
+/// EcoQoS and timer-resolution throttling. Titles pace themselves with short waits
+/// (the audio mixer sleeps about 4 ms per 5.3 ms block). This runs once at
+/// launch, so it must leave display and system sleep under user control.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
-    };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    let outcome = apply_power_throttling_opt_out(|control_mask| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: control_mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain process settings; `state` outlives the call and its
+        // byte size matches `PROCESS_POWER_THROTTLING_STATE`.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of_val(&state) as u32,
+            ) != 0
+        }
+    });
+    tracing::debug!(
+        ecoqos_opt_out_accepted = outcome.ecoqos_accepted,
+        timer_resolution_opt_out_accepted = outcome.timer_accepted,
+        "process power throttling: opt-out request results"
+    );
+    // SAFETY: process-wide 1 ms timer resolution request for console pacing.
     unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
         timeBeginPeriod(1);
     }
 }
@@ -314,5 +354,89 @@ mod tests {
         let max_u64 =
             "<Game><PersistentLocalStorage><SizeMB>18446744073709551615</SizeMB></PersistentLocalStorage></Game>";
         assert_eq!(Title::from_manifest(max_u64).storage_bytes, MAX_ALIGNED);
+    }
+
+    #[test]
+    fn console_timers_leave_idle_sleep_enabled() {
+        use windows_sys::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+
+        // A stub cannot tell us which requests Windows kept on this thread.
+        if larp_core::wine::on_wine() {
+            eprintln!("Skipping the native thread execution state check under Wine");
+            return;
+        }
+        // Isolate the process-wide timer and throttling settings from other tests.
+        const CHILD: &str = "LARP_TEST_CONSOLE_TIMERS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let current = std::thread::current();
+            let name = current.name().expect("named libtest thread");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the timer test in isolation");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // SAFETY: ES_CONTINUOUS alone clears this test thread's requests and
+        // returns its previous flags. Zero would mean the query failed.
+        let clear = || unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        assert_ne!(clear(), 0);
+        use_console_timers();
+        assert_eq!(clear(), ES_CONTINUOUS, "timer setup left a sleep inhibitor active");
+    }
+
+    #[test]
+    fn power_throttling_accepts_both_opt_outs_in_one_call() {
+        let mut calls = Vec::new();
+        let outcome = apply_power_throttling_opt_out(|mask| {
+            calls.push(mask);
+            true
+        });
+        // EXECUTION_SPEED (0x1) and IGNORE_TIMER_RESOLUTION (0x4).
+        assert_eq!(calls, [0x5]);
+        assert_eq!(
+            outcome,
+            PowerThrottlingOutcome {
+                ecoqos_accepted: true,
+                timer_accepted: true,
+            }
+        );
+    }
+
+    #[test]
+    fn power_throttling_reports_each_fallback_request_independently() {
+        use windows_sys::Win32::System::Threading::{
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+        };
+
+        // Reject the combined request even when the host accepts both flags separately.
+        let cases = [(true, false), (false, true), (true, true), (false, false)];
+        for (timer_accepted, ecoqos_accepted) in cases {
+            let mut calls = Vec::new();
+            let outcome = apply_power_throttling_opt_out(|mask| {
+                calls.push(mask);
+                match mask {
+                    TIMER => timer_accepted,
+                    SPEED => ecoqos_accepted,
+                    _ => false,
+                }
+            });
+            assert_eq!(calls, [SPEED | TIMER, TIMER, SPEED]);
+            assert_eq!(
+                outcome,
+                PowerThrottlingOutcome {
+                    ecoqos_accepted,
+                    timer_accepted,
+                }
+            );
+        }
     }
 }

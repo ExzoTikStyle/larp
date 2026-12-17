@@ -1488,14 +1488,15 @@ const LATE_MAX_WORKERS: usize = 3;
 /// woken: none, an upload is long enough to be worth a worker of its own.
 const LATE_BACKLOG: usize = 0;
 
+fn late_pool_workers(logical_cpus: usize) -> usize {
+    crate::work_queue::pool_workers(logical_cpus, LATE_MAX_WORKERS)
+}
+
 /// Ensures the `larp-textures` detiling pool is initialized outside locks.
 fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> {
     static POOL: OnceLock<Option<Arc<crate::work_queue::WorkQueue<Arc<Late>>>>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let workers = crate::work_queue::pool_workers(
-            crate::work_queue::available_parallelism(),
-            LATE_MAX_WORKERS,
-        );
+        let workers = late_pool_workers(crate::work_queue::available_parallelism());
         crate::work_queue::spawn_pool(
             "larp-textures",
             workers,
@@ -6778,6 +6779,13 @@ mod make_ahead_tests {
         // Each gets the turn, one after the other.
         for (_, got) in &waiting {
             assert_eq!(got.recv_timeout(BOUND), Ok(None));
+        }
+    }
+
+    #[test]
+    fn late_detile_pool_workers_caps_at_two_on_sixteen_or_fewer_cpus() {
+        for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 2), (24, 3), (32, 3)] {
+            assert_eq!(super::late_pool_workers(cpus), want, "cpus={cpus}");
         }
     }
 }

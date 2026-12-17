@@ -607,6 +607,10 @@ fn ahead(hosted: &Arc<Hosted>) {
 
 type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<Weak<Hosted>>>;
 
+fn ahead_pool_workers(logical_cpus: usize) -> usize {
+    crate::work_queue::pool_workers(logical_cpus, AHEAD_MAX_WORKERS)
+}
+
 /// The hand-over to the `larp-mips-ahead` worker pool ([`ahead`]), which the
 /// first call starts: `None` when it could not be started. [`with_mips`]
 /// calls it ahead of the handles' lock, so the start (once a run) is paid
@@ -615,10 +619,7 @@ type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<Weak<Hosted>>>;
 fn ahead_thread() -> Option<&'static AheadQueue> {
     static POOL: OnceLock<Option<AheadQueue>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let workers = crate::work_queue::pool_workers(
-            crate::work_queue::available_parallelism(),
-            AHEAD_MAX_WORKERS,
-        );
+        let workers = ahead_pool_workers(crate::work_queue::available_parallelism());
         crate::work_queue::spawn_pool(
             "larp-mips-ahead",
             workers,
@@ -4430,5 +4431,12 @@ mod make_ahead_tests {
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
         assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+    }
+
+    #[test]
+    fn ahead_pool_workers_caps_at_two_on_sixteen_or_fewer_cpus() {
+        for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 2), (24, 4), (32, 4)] {
+            assert_eq!(super::ahead_pool_workers(cpus), want, "cpus={cpus}");
+        }
     }
 }

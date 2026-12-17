@@ -311,11 +311,24 @@ impl<T> Drop for Worker<'_, T> {
     }
 }
 
+/// Logical CPU threshold at or below which streaming worker pools are capped
+/// to avoid oversubscribing `<= 8C/16T` hosts.
+const LOW_CPU_THRESHOLD: usize = 16;
+/// Maximum workers per streaming pool on `<= LOW_CPU_THRESHOLD` logical CPUs.
+const LOW_CPU_MAX_WORKERS: usize = 2;
+
 /// Scales pool worker count conservatively by logical CPUs (`parallelism / 4`),
-/// clamped to `1..=max_workers.max(1)` (`1` for `< 8` CPUs, `2` for `8..11`,
-/// `3` for `12..15`, and `4` for `>= 16` when `max_workers >= 4`).
+/// capped at `2` on `<= 16` logical CPUs to avoid oversubscribing `<= 8C/16T`
+/// hosts and preserving `(parallelism / 4).clamp(1, max_workers.max(1))` on
+/// `> 16` logical CPUs (`1` for `< 8` CPUs, `2` for `8..=16`, and up to
+/// `max_workers` for `> 16`).
 pub(crate) fn pool_workers(parallelism: usize, max_workers: usize) -> usize {
-    (parallelism / 4).clamp(1, max_workers.max(1))
+    let cap = if parallelism <= LOW_CPU_THRESHOLD {
+        max_workers.min(LOW_CPU_MAX_WORKERS)
+    } else {
+        max_workers
+    };
+    (parallelism / 4).clamp(1, cap.max(1))
 }
 
 /// Logical CPU count reported by the runtime (falls back to 1).
@@ -406,20 +419,25 @@ mod tests {
     #[test]
     fn pool_workers_scales_conservatively_across_cpu_counts() {
         for (cpus, cap, want) in [
+            (0, 3, 1),
             (1, 4, 1),
             (4, 4, 1),
             (7, 4, 1),
             (8, 4, 2),
+            (8, 3, 2),
             (11, 4, 2),
-            (12, 4, 3),
-            (15, 4, 3),
-            (16, 4, 4),
+            (12, 4, 2),
+            (15, 4, 2),
+            (16, 4, 2),
+            (16, 3, 2),
+            (16, 1, 1),
+            (16, 0, 1),
+            (17, 4, 4),
+            (17, 3, 3),
+            (24, 4, 4),
+            (24, 3, 3),
             (32, 4, 4),
             (32, 3, 3),
-            (16, 3, 3),
-            (8, 3, 2),
-            (0, 3, 1),
-            (16, 0, 1),
         ] {
             assert_eq!(pool_workers(cpus, cap), want, "cpus={cpus} cap={cap}");
         }
