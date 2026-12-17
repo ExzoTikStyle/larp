@@ -2136,7 +2136,7 @@ mod tests {
     #[test]
     fn translation_keys_switch_and_host_matrix() {
         let path = std::env::temp_dir().join(format!("larp-key-matrix-{}", std::process::id()));
-        let probe = |switch: Option<(&str, &str)>, lanes: &str, native16: &str| {
+        let probe = |switches: &[(&str, &str)], lanes: &str, native16: &str| {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "pipeline::manifest::tests::translation_key_probe", "--ignored"])
                 .env(KEY_PROBE, &path)
@@ -2145,30 +2145,28 @@ mod tests {
             for name in larp_shader::SWITCHES {
                 cmd.env_remove(name);
             }
-            if let Some((name, value)) = switch {
-                cmd.env(name, value);
-            }
+            cmd.envs(switches.iter().copied());
             let output = cmd.output().unwrap();
-            assert!(output.status.success(), "{:?}: {}", switch, String::from_utf8_lossy(&output.stdout));
+            assert!(output.status.success(), "{switches:?}: {}", String::from_utf8_lossy(&output.stdout));
             let bytes = std::fs::read(&path).unwrap();
             std::fs::remove_file(&path).unwrap();
             let [manifest, shader]: [[u8; 32]; 2] = [bytes[..32].try_into().unwrap(), bytes[32..].try_into().unwrap()];
             (manifest, shader)
         };
-        let (manifest, shader) = probe(None, "64", "0");
+        let (manifest, shader) = probe(&[], "64", "0");
         let recorded = encode(&manifest, vec![(name(1), [4u8; SCOPE], name(2))]);
         let check = |label, (candidate_manifest, candidate_shader), reuse| {
             assert_eq!(decode(&recorded, &candidate_manifest).is_some(), reuse, "{label}");
             assert_eq!(candidate_shader == shader, reuse, "{label}");
             crate::shader_cache::tests::assert_key_reuse(&shader, &candidate_shader, reuse);
         };
-        check("host wave capability", probe(None, "32", "0"), false);
+        check("host wave capability", probe(&[], "32", "0"), false);
         // A host that could run native 16-bit code keeps its translations until it is asked for.
-        check("native16 host, not asked for", probe(None, "64", "1"), true);
-        let opt = |mask, native16| probe(Some(("LARP_SHADER_OPT", mask)), "64", native16);
+        check("native16 host, not asked for", probe(&[], "64", "1"), true);
+        let opt = |mask, native16| probe(&[("LARP_SHADER_OPT", mask)], "64", native16);
         check("native16 in use", opt("1151", "1"), false);
         assert_ne!(opt("1151", "1"), opt("1151", "0"), "native 16-bit code and its fallback");
-        check("native16 switch", probe(Some(("LARP_HOST_NATIVE16", "0")), "64", "0"), true);
+        check("native16 switch", probe(&[("LARP_HOST_NATIVE16", "0")], "64", "0"), true);
         for (key, value, changes) in [
             ("LARP_SHADER_OPT", "0", true),
             ("LARP_MESH_EDGE_FLAGS", "1", true),
@@ -2177,13 +2175,33 @@ mod tests {
             ("LARP_LOOP_REPORT", "1", larp_shader::emit::sites::counted()),
             ("LARP_LOOP_REPORT", "0", false),
         ] {
-            check(key, probe(Some((key, value)), "64", "0"), !changes);
+            check(key, probe(&[(key, value)], "64", "0"), !changes);
         }
         assert_eq!(
-            probe(Some(("LARP_MESH_EDGE_FLAGS", "1 ")), "64", "0"),
-            probe(Some(("LARP_MESH_EDGE_FLAGS", "1")), "64", "0"),
+            probe(&[("LARP_MESH_EDGE_FLAGS", "1 ")], "64", "0"),
+            probe(&[("LARP_MESH_EDGE_FLAGS", "1")], "64", "0"),
             "cmd padding must leave both identities unchanged",
         );
+
+        let d2 = "LARP_SHADER_D2";
+        check("default passes", opt("127", "0"), true);
+        for value in ["0", "off", "false", "no", "", "invalid"] {
+            check(d2, probe(&[(d2, value)], "64", "0"), true);
+        }
+        let on = probe(&[(d2, "1")], "64", "0");
+        check(d2, on, false);
+        for value in ["on", "true", "yes"] {
+            assert_eq!(probe(&[(d2, value)], "64", "0"), on, "{d2}={value}");
+        }
+        assert_eq!(probe(&[("LARP_SHADER_OPT", "127"), (d2, "1")], "64", "0"), on);
+
+        // Keep every default pass except LOADS.
+        let no_loads = ("LARP_SHADER_OPT", "111");
+        let without_loads = probe(&[no_loads], "64", "0");
+        check("LOADS disabled", without_loads, false);
+        for value in ["1", "on", "true", "0", "off", "false"] {
+            assert_eq!(probe(&[no_loads, (d2, value)], "64", "0"), without_loads, "{d2}={value}");
+        }
     }
 
     #[test]

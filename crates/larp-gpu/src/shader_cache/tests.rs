@@ -91,6 +91,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         host_float_bits: 0,
         host_nvidia: true,
         shader_opt: 0x7f,
+        shader_d2: false,
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
@@ -409,6 +410,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
     let typed_switches = [
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
+        "LARP_SHADER_D2",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
         "LARP_HOST_NATIVE16",
@@ -421,7 +423,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         );
     }
 
-    // All 5 typed-accessor switches are skipped by collect_extra_switches in
+    // All typed-accessor switches are skipped by collect_extra_switches in
     // favor of the canonical typed fields on SettingsKeyInputs/BuildKeyInputs,
     // and unrelated LARP_* env vars not in `names` are ignored completely.
     for raw_env in [
@@ -429,6 +431,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         HashMap::from([
             ("LARP_SHADER_LOOP_LIMIT", OsString::from("1048576")),
             ("LARP_SHADER_OPT", OsString::from("0x7f")),
+            ("LARP_SHADER_D2", OsString::from("on")),
             ("LARP_LOOP_REPORT", OsString::from("0")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
             ("LARP_HOST_NATIVE16", OsString::from("0")),
@@ -438,6 +441,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         HashMap::from([
             ("LARP_SHADER_LOOP_LIMIT", OsString::from("0x100000")),
             ("LARP_SHADER_OPT", OsString::from("  127  ")),
+            ("LARP_SHADER_D2", OsString::from("off")),
             ("LARP_LOOP_REPORT", OsString::from("1")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
             ("LARP_HOST_NATIVE16", OsString::from("1")),
@@ -446,6 +450,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         HashMap::from([
             ("LARP_SHADER_LOOP_LIMIT", OsString::new()),
             ("LARP_SHADER_OPT", OsString::new()),
+            ("LARP_SHADER_D2", OsString::new()),
             ("LARP_LOOP_REPORT", OsString::new()),
             ("LARP_MESH_EDGE_FLAGS", OsString::new()),
             ("LARP_HOST_NATIVE16", OsString::new()),
@@ -1653,6 +1658,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { join_edges: true, ..base.settings });
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
+    check(SettingsKeyInputs { shader_d2: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });

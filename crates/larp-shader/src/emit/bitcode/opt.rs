@@ -59,6 +59,8 @@
 
 use std::hash::{Hash, Hasher};
 
+#[path = "d2.rs"]
+mod d2;
 mod guarded_facts;
 
 use super::{
@@ -406,7 +408,7 @@ struct FixedFuncs {
     binding: Option<u32>,
 }
 
-/// Handle category for guarded same-BB `rawBufferLoad.i32(mask=1)` coalescing.
+/// Handle category for guarded same-block raw SRV load coalescing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CoalesceHandle {
     /// Host-managed fixed raw tables (`t252`, `t253`, `t255`): non-straddling.
@@ -1093,7 +1095,14 @@ impl Module {
     }
 
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
-    pub(crate) fn optimise(&mut self, passes: u32) {
+    #[cfg(test)]
+    fn optimise(&mut self, passes: u32) {
+        self.optimise_shader(passes, false, false);
+    }
+
+    /// Run the selected passes, then the optional D2 memory optimizations
+    /// before the final removal of dead instructions and declarations.
+    pub(crate) fn optimise_shader(&mut self, passes: u32, mesh: bool, d2: bool) {
         let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST | LICM | GUARDED) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -1182,6 +1191,17 @@ impl Module {
                 }
                 if !changed {
                     break;
+                }
+            }
+        }
+        if d2 && passes & LOADS != 0 {
+            // Segment at the original barriers, even redundant ones.
+            let widened = self.deschoist_merge_srv_loads();
+            let pruned = mesh && self.pass_barrier();
+            if widened || pruned {
+                dead_clean = false;
+                if pruned && passes & DEAD == 0 {
+                    self.drop_unused_functions();
                 }
             }
         }
@@ -4383,13 +4403,14 @@ impl Module {
         true
     }
 
-    /// Classifies handles provably safe from straddling for same-BB scalar
-    /// `rawBufferLoad.i32(mask=1)` coalescing.
+    /// Classifies raw SRV handles by the bounds within which a widened
+    /// read cannot straddle a table or view boundary.
     fn coalesce_handle_kind(
         &self,
         h: V,
         ff: &FixedFuncs,
         heap_fn: Option<u32>,
+        require_raw_binding: bool,
     ) -> Option<CoalesceHandle> {
         let call = |v: V, expected_fn: Option<u32>| -> Option<&[V]> {
             let target = expected_fn?;
@@ -4401,7 +4422,25 @@ impl Module {
         };
         let annotated = call(h, ff.annotate)?;
         let raw_h = *annotated.get(1)?;
-        if let Some(made) = call(raw_h, ff.binding) {
+        let binding = call(raw_h, ff.binding);
+        // The scalar pass trusts the fixed table binding. D2 also needs
+        // the raw SRV annotation there because it can move a read past stores.
+        if binding.is_none() || require_raw_binding {
+            let V::Const(props) = *annotated.get(2)? else {
+                return None;
+            };
+            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+                return None;
+            };
+            let props0 = match self.consts[*fields.first()? as usize].1 {
+                Const::Int(x) => x as u64 & 0xffff_ffff,
+                _ => return None,
+            };
+            if props0 != 11 {
+                return None;
+            }
+        }
+        if let Some(made) = binding {
             let V::Const(bind) = *made.get(1)? else {
                 return None;
             };
@@ -4428,21 +4467,8 @@ impl Module {
             return None;
         }
         if let Some(made) = call(raw_h, heap_fn) {
-            // Must be view heap (`sampler == false`) and raw SRV (`props0 == 11`, not UAV).
+            // Only the view heap, never a sampler.
             if self.int_k(*made.get(2)?) != Some((1, 0)) {
-                return None;
-            }
-            let V::Const(props) = *annotated.get(2)? else {
-                return None;
-            };
-            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
-                return None;
-            };
-            let props0 = match self.consts[*fields.first()? as usize].1 {
-                Const::Int(x) => x as u64 & 0xffff_ffff,
-                _ => return None,
-            };
-            if props0 != 11 {
                 return None;
             }
             let heap_slot = u64::from(heap_view_slot());
@@ -4670,7 +4696,7 @@ impl Module {
                 {
                     continue;
                 }
-                let Some(kind) = self.coalesce_handle_kind(args[1], &ff, heap_fn) else {
+                let Some(kind) = self.coalesce_handle_kind(args[1], &ff, heap_fn, false) else {
                     continue;
                 };
                 let orig_align = self.int_k(args[5]).map_or(4, |(_, a)| a as u32);

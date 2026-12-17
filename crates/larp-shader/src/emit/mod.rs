@@ -307,6 +307,15 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether same-block SRV widening and mesh fence pruning run. Both
+/// require LOADS and default to off unless `LARP_SHADER_D2` enables them.
+/// The shader cache and warm manifest use this effective value.
+pub fn shader_d2() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    shader_opt() & bitcode::opt::LOADS != 0
+        && *ENABLED.get_or_init(|| larp_core::switch::asked("LARP_SHADER_D2").unwrap_or(false))
+}
+
 /// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).
 pub fn native_f16_asked() -> bool {
     shader_opt() & bitcode::opt::NATIVE_F16 != 0
