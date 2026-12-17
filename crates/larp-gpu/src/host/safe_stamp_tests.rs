@@ -484,6 +484,7 @@ mod mock_host {
                 nvidia_driver: false,
                 uma: Some(false),
                 cache_coherent_uma: false,
+                ahead_owner: None,
             });
             let submitted_ptr = (&raw const host.submitted) as usize;
             graphics_state.lock().unwrap_or_else(|e| e.into_inner()).submitted_ptr = submitted_ptr;
@@ -1161,6 +1162,57 @@ fn late_compute_waits_for_fg_flight_while_execute_is_paused() {
     assert_eq!(land_ready(&host), 2);
     assert_window_idle();
     host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn dropping_foreign_mock_host_leaves_active_ahead_worker_running() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    assert!(
+        crate::ahead::ensure_global_worker_for_test(),
+        "global ahead worker must start before dropping foreign mock host"
+    );
+    assert!(!crate::ahead::is_shutdown());
+    assert!(crate::ahead::global_worker_is_running_for_test());
+
+    let (before_tx, before_rx) = mpsc::channel();
+    assert!(crate::ahead::run_on_global_worker_for_test(0x1001, move || {
+        let _ = before_tx.send(());
+    }));
+    before_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must execute job before mock host drop");
+
+    // Construct and drop a foreign mock Host: must NOT shut down the global
+    // ahead worker or disable coalescing for the rest of the process.
+    let mock = mock_host::MockHostGuard::new();
+    drop(mock);
+
+    assert!(
+        !crate::ahead::is_shutdown(),
+        "dropping a foreign MockHostGuard must not mark ahead worker shut down"
+    );
+    assert!(
+        crate::ahead::global_worker_is_running_for_test(),
+        "dropping a foreign MockHostGuard must leave the active ahead worker running"
+    );
+
+    let (after_tx, after_rx) = mpsc::channel();
+    assert!(crate::ahead::run_on_global_worker_for_test(0x1002, move || {
+        let _ = after_tx.send(());
+    }));
+    after_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("active ahead worker must continue running jobs after mock host drop");
+
+    if crate::ahead::on() {
+        let turn = crate::ahead::turn("mock-host-drop-coalescing-check");
+        assert!(
+            matches!(turn, crate::ahead::Turn::Make(Some(_))),
+            "coalescing gate must remain active after dropping foreign MockHostGuard"
+        );
+    }
 }
 
 #[test]

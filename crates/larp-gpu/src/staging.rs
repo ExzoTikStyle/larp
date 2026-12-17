@@ -401,6 +401,17 @@ impl<B: Clone> RingCore<B> {
     fn stats(&self) -> (u64, u64, u64) {
         (self.made_arenas, self.reused_arenas, self.made_own)
     }
+
+    fn current_used_bytes(&self) -> Option<u64> {
+        self.current
+            .and_then(|i| self.arenas[i].as_ref().map(|a| a.used))
+    }
+
+    fn has_reusable_spare(&self, finished: u64) -> bool {
+        self.arenas.iter().enumerate().any(|(i, slot)| {
+            Some(i) != self.current && slot.as_ref().is_some_and(|a| a.reusable(finished))
+        })
+    }
 }
 
 /// Lock-free cumulative upload ring counters (`made_arenas`, `reused_arenas`,
@@ -718,6 +729,16 @@ impl PinnedStaging {
     pub(crate) fn stats(&self) -> (u64, u64, u64) {
         self.core.stats()
     }
+
+    /// Bytes currently consumed in the active arena, if any.
+    pub(crate) fn current_used_bytes(&self) -> Option<u64> {
+        self.core.current_used_bytes()
+    }
+
+    /// Whether another arena slot besides the active one is unpinned and GPU-finished.
+    pub(crate) fn has_reusable_spare(&self, finished: u64) -> bool {
+        self.core.has_reusable_spare(finished)
+    }
 }
 
 /// Upload memory a [`PinnedStaging::cut`] wants made unlocked.
@@ -730,6 +751,11 @@ pub(crate) struct PinnedWant {
 }
 
 impl PinnedWant {
+    /// Whether this request asks for a fixed-size arena rather than a dedicated own buffer.
+    pub(crate) fn is_arena(&self) -> bool {
+        matches!(self.kind, WantKind::Arena(_))
+    }
+
     /// Allocates the requested upload memory without holding any ring lock.
     pub(crate) fn make(self) -> Option<PinnedMade> {
         make_d3d12_upload(
@@ -753,6 +779,23 @@ impl PinnedMade {
     pub(crate) fn test_arena(buffer: ID3D12Resource, data: *mut u8) -> Self {
         Self(MadeKind::Arena(buffer, data))
     }
+}
+
+impl PinnedMade {
+    /// Whether this allocation is a fixed-size arena (rather than an exact-sized own fallback).
+    pub(crate) fn is_arena(&self) -> bool {
+        matches!(self.0, MadeKind::Arena(..))
+    }
+}
+
+/// Allocates a fixed-size host `UPLOAD` arena off-lock for background ahead-of-time
+/// pre-creation (`crate::ahead`), returning `None` on failure without falling back
+/// to an exact-sized own buffer.
+pub(crate) fn make_ahead_pinned_arena(arena_bytes: u64, name: &'static str) -> Option<PinnedMade> {
+    let host = crate::host::host_if_initialized()?;
+    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_bytes)?;
+    crate::host::name(&buffer, || name.into());
+    Some(PinnedMade(MadeKind::Arena(buffer, data)))
 }
 
 /// Where a card-mapped-capable upload allocation was placed.

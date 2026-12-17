@@ -225,6 +225,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SKIP_BINK",
     "LARP_SOUND_THREADS",
     "LARP_FRAME_SPIN_US",
+    // Background upload heap/arena pre-creation and single-maker coalescing
+    // (`ahead`): changes when upload memory is created, never pipeline descriptions.
+    "LARP_UPLOAD_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

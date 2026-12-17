@@ -303,6 +303,10 @@ pub(crate) struct Host {
     /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
     /// the count is not known ([`Host::graphics_queues`]).
     graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
+    /// Exclusive shutdown token for the process-wide `crate::ahead` worker,
+    /// populated only for the real host stored in [`HOST`] (`None` for mock or
+    /// rejected `Host` instances).
+    ahead_owner: Option<crate::ahead::WorkerOwner>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -310,6 +314,18 @@ pub(crate) struct Host {
 unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Stop and join the ahead-of-time upload worker and drop unused ahead
+        // spares before the host D3D12 device is released — strictly when this
+        // `Host` is the registered worker owner, so dropping a foreign/mock
+        // test `Host` never permanently disables ahead creation or coalescing.
+        if let Some(owner) = self.ahead_owner.take() {
+            crate::ahead::shutdown_for_owner(owner);
+        }
+    }
+}
 
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
@@ -2384,6 +2400,8 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::ahead::refresh_headroom(now);
+    crate::heaps::reclaim_unused_ahead(now);
     crate::shadow::let_go_idle();
     let shed_target = crate::cardmem::copies_shed_target();
     if shed_target != 0 {
@@ -4824,7 +4842,7 @@ fn early_feed_skips_without_host() {
 
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => {
+        Ok(mut host) => {
             // Shader capabilities first: a card refused for them is not
             // told that `LARP_ALLOW_NO_RT` bypasses the ray-tracing check.
             let verdict =
@@ -4832,6 +4850,7 @@ pub(crate) fn host() -> Option<&'static Host> {
             match verdict {
                 Ok(()) => match note_native_16bit(&host) {
                     Ok(()) => {
+                        host.ahead_owner = crate::ahead::claim_host_owner();
                         crate::drivercache::start();
                         Some(host)
                     }
@@ -6120,6 +6139,7 @@ fn create() -> windows::core::Result<Host> {
             uma,
             cache_coherent_uma,
             graphics_queues,
+            ahead_owner: None,
         })
     }
 }

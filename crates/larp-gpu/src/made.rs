@@ -50,12 +50,17 @@ pub(crate) fn log(frames: f64) {
         })
         .collect();
     let [placed, given, lost, heaps, released] = crate::heaps::counts();
+    let ([heaps_ahead, heaps_there, arenas_ahead, arenas_there, waits, priority_failures], held) = crate::ahead::counts();
     tracing::debug!(
         "host objects made a frame: {:.1} ({:.2} MB) at {} places: {}; buffers placed in heaps of ours since the start: \
-         {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start)",
+         {placed} ({given} given back, {lost} whose piece is lost), in {heaps} heaps ({released} released since the start); \
+         upload memory since the start (LARP_UPLOAD_AHEAD): heaps made ahead {heaps_ahead}, where they ran out \
+         {heaps_there}, arenas made ahead {arenas_ahead}, where they ran out {arenas_there}, waits for another's \
+         making {waits}, worker priority failures {priority_failures}, {} MB held ahead",
         all as f64 / frames,
         bytes as f64 / frames / 1e6,
         sites.len(),
-        said.join(", ")
+        said.join(", "),
+        held >> 20
     );
 }
