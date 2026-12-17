@@ -6363,6 +6363,9 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// The last command was a full global barrier. Only the recording thread
+    /// changes this, and borrowing the list for other work invalidates it.
+    pub(crate) after_full_barrier: std::sync::atomic::AtomicBool,
     /// True when `Deferred::wrote`, `Deferred::readbacks` and
     /// `Deferred::open_uses` may be non-empty, so a submission asks most
     /// lists, which have none, without a lock. Set with `deferred` locked,
@@ -12467,6 +12470,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                after_full_barrier: std::sync::atomic::AtomicBool::new(false),
                 has_wrote_textures: std::sync::atomic::AtomicBool::new(false),
                 has_readback_writes: std::sync::atomic::AtomicBool::new(false),
                 has_open_uses: std::sync::atomic::AtomicBool::new(false),
@@ -17285,6 +17289,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.after_full_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -30029,6 +30034,7 @@ pub(crate) mod pix_test_support {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) enum MockListPixOp {
+        Barrier(u32),
         SetMarker(String),
         BeginEvent(String),
         EndEvent,
@@ -30191,8 +30197,21 @@ pub(crate) mod pix_test_support {
         0
     }
 
+    extern "system" fn mock_get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+
+    // A call with zero groups is still a call and must appear in the log.
+    extern "system" fn mock_barrier(this: *mut c_void, count: u32, _: *const D3D12_BARRIER_GROUP) {
+        // SAFETY: only mock_host_list installs this vtable, on a live MockD3D12List.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(count));
+    }
+
     const fn build_mock_vtbl() -> [*const (); VTBL_SLOTS] {
         let mut t = [mock_unexpected as *const (); VTBL_SLOTS];
+        t[offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<*const ()>()] = mock_get_type as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>()] = mock_barrier as *const ();
         t[SLOT_ADD_REF] = mock_add_ref as *const ();
         t[SLOT_RELEASE] = mock_release as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
@@ -30238,6 +30257,7 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            after_full_barrier: std::sync::atomic::AtomicBool::new(false),
             has_wrote_textures: std::sync::atomic::AtomicBool::new(false),
             has_readback_writes: std::sync::atomic::AtomicBool::new(false),
             has_open_uses: std::sync::atomic::AtomicBool::new(false),

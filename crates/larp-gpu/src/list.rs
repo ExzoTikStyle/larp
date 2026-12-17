@@ -249,6 +249,15 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let host = host_for_barriers(this)?;
+    // Even a hook can record commands. Forget adjacency before handing
+    // out the list, without inferring which stages the caller will run.
+    host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
+    Some(host)
+}
+
+/// Only BarrierX can consume the previous command's full synchronization.
+fn host_for_barriers<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -288,7 +297,7 @@ pub(crate) fn with_recording<R>(
     }
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
-    let host = list.host.as_ref()?;
+    let host = host_list(this)?;
     host.leave_mesh();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.mark_used();
@@ -3403,7 +3412,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         maybe_cut(this, 1);
     }
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = host_for_barriers(this)
     {
         list.leave_mesh();
         let _orders = crate::barriers::title_groups(list, count, groups);
@@ -3497,6 +3506,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 
 /// [`defer_write`] into host list `list`.
 fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, bytes: usize) {
+    list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
     // At a piece's address (`crate::pieces`): not memory; refused (counted).
     if crate::pieces::holds(address, bytes as u64) {
         crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);
@@ -3855,6 +3865,24 @@ mod pix_table_tests {
         assert_eq!(newer[142], state::quad_mask as *const ());
         assert_eq!(newer[146], barrier_groups as *const ());
         assert_eq!(newer[148], allocate_upload as *const ());
+    }
+
+    #[test]
+    fn only_barrier_groups_can_reuse_a_full_wait() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (host, log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let covered = || host_for_barriers(this).unwrap().after_full_barrier.load(Relaxed);
+        assert!(!covered());
+        sync_wait(this, 0, 0, 0, 0);
+        assert!(covered());
+        host_list(this).unwrap();
+        assert!(!covered());
+        sync_wait(this, 0, 0, 0, 0);
+        assert!(covered());
+        with_recording(this, |_, _| assert!(!covered())).unwrap();
+        log.assert_no_failures();
     }
 
     #[test]
