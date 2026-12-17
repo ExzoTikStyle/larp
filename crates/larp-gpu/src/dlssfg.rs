@@ -3300,6 +3300,8 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        // Sample once so `register_separate_ui` and `run_separate` agree for this frame.
+        let overlay_shown = crate::overlay::shown();
         struct LiveProxyShow<'a, 'frame> {
             presenting: &'a mut Presenting,
             reflex: &'a mut Presentation<'frame>,
@@ -3309,6 +3311,7 @@ impl Presenting {
             size: [u32; 2],
             format: DXGI_FORMAT,
             whole: bool,
+            overlay_shown: bool,
             ui_tex: Option<ID3D12Resource>,
         }
         impl ProxyShowOps for LiveProxyShow<'_, '_> {
@@ -3319,10 +3322,15 @@ impl Presenting {
             }
 
             fn register_separate_ui(&mut self) -> bool {
-                let ui_tex = (!self.pictures.over.is_empty() && crate::fsrfg::proxy_ui_enabled() && self.whole)
-                    .then(|| self.presenting.proxy_ui_for(self.size, self.format))
-                    .flatten()
-                    .filter(|t| self.proxy.register_ui(Some(t)));
+                let ui_tex = use_separate_proxy_ui(
+                    !self.pictures.over.is_empty(),
+                    self.overlay_shown,
+                    crate::fsrfg::proxy_ui_enabled(),
+                    self.whole,
+                )
+                .then(|| self.presenting.proxy_ui_for(self.size, self.format))
+                .flatten()
+                .filter(|t| self.proxy.register_ui(Some(t)));
                 self.ui_tex = ui_tex;
                 self.ui_tex.is_some()
             }
@@ -3346,6 +3354,7 @@ impl Presenting {
             fn run_separate(&mut self, back: ID3D12Resource) -> Option<bool> {
                 let ui_tex = self.ui_tex.as_ref()?.clone();
                 let (size, format) = (self.size, self.format);
+                let overlay_shown = self.overlay_shown;
                 let mut panel = None;
                 let mut drew_ui = false;
                 let reflex = &mut *self.reflex;
@@ -3363,16 +3372,27 @@ impl Presenting {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_PRESENT,
                     )]);
-                    let display = record_proxy_planes(reflex, &pictures.over, |i, (plane, viewed)| {
-                        crate::planes::record(host, list, &ui_tex, size, format, plane, *viewed, i > 0)
-                    });
-                    drew_ui = display.is_some();
                     let mut ui_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                    if drew_ui && crate::overlay::shown() {
-                        list.ResourceBarrier(&[transition(&ui_tex, ui_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                        ui_state = D3D12_RESOURCE_STATE_COPY_DEST;
-                        panel = crate::overlay::record(host, list, &ui_tex, format, size[0], size[1]);
-                    }
+                    let display = record_proxy_ui(
+                        reflex,
+                        &pictures.over,
+                        overlay_shown,
+                        || {
+                            let rtv = host.rtv(0, Some(&ui_tex), None);
+                            // SAFETY: open host list; `ui_tex` is in `RENDER_TARGET` with `ALLOW_RENDER_TARGET`.
+                            list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                        },
+                        |i, (plane, viewed)| {
+                            crate::planes::record(host, list, &ui_tex, size, format, plane, *viewed, i > 0)
+                        },
+                        || {
+                            // SAFETY: open host list; `ui_tex` is in `ui_state` (`RENDER_TARGET`).
+                            list.ResourceBarrier(&[transition(&ui_tex, ui_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                            ui_state = D3D12_RESOURCE_STATE_COPY_DEST;
+                            panel = crate::overlay::record(host, list, &ui_tex, format, size[0], size[1]);
+                        },
+                    );
+                    drew_ui = display.is_some();
                     list.ResourceBarrier(&[transition(&ui_tex, ui_state, PROXY_UI_REST)]);
                     display.map(crate::reflex::FrameWork::Finish)
                 });
@@ -3395,6 +3415,7 @@ impl Presenting {
             size,
             format,
             whole,
+            overlay_shown,
             ui_tex: None,
         })
     }
@@ -3553,6 +3574,45 @@ fn record_proxy_planes<'a, 'frame, T>(
     mut record: impl FnMut(usize, &T) -> bool,
 ) -> Option<&'a mut Presentation<'frame>> {
     planes.iter().enumerate().all(|(i, plane)| record(i, plane)).then_some(frame)
+}
+
+/// Whether AMD's separate proxy UI surface (`RegisterUiResource`) should be
+/// used for this frame: enabled whenever the scene copies directly to the
+/// swap chain (`whole`), `LARP_FSR_PROXY_UI` is on, and either the title
+/// supplied separate HUD planes (`has_over_planes`) or the layer's own
+/// overlay (`overlay_shown`) is active.
+fn use_separate_proxy_ui(
+    has_over_planes: bool,
+    overlay_shown: bool,
+    proxy_ui_enabled: bool,
+    whole: bool,
+) -> bool {
+    (has_over_planes || overlay_shown) && proxy_ui_enabled && whole
+}
+
+/// Populates the separate proxy UI target (`ui_tex`, in `RENDER_TARGET`):
+/// draws every title overlay plane (plane 0 overwrites the full target) or,
+/// when `planes` is empty, clears the reused target to transparent black so
+/// prior frames' HUD/overlay pixels do not linger; then records the layer's
+/// own overlay when `overlay_shown` is true.
+fn record_proxy_ui<'a, 'frame, T>(
+    frame: &'a mut Presentation<'frame>,
+    planes: &[T],
+    overlay_shown: bool,
+    clear_ui: impl FnOnce(),
+    record_plane: impl FnMut(usize, &T) -> bool,
+    record_overlay: impl FnOnce(),
+) -> Option<&'a mut Presentation<'frame>> {
+    let display = if planes.is_empty() {
+        clear_ui();
+        Some(frame)
+    } else {
+        record_proxy_planes(frame, planes, record_plane)
+    };
+    if display.is_some() && overlay_shown {
+        record_overlay();
+    }
+    display
 }
 
 fn drive_proxy_show<O: ProxyShowOps>(ops: &mut O) -> ProxyShow {
@@ -7031,5 +7091,107 @@ mod proxy_show_tests {
         assert_eq!(ui_sep, None);
         assert!(fell_back);
         assert_eq!((ops.ui_cleared, ops.presented, ops.blended_called), (1, 0, 0));
+    }
+
+    #[test]
+    fn separate_proxy_ui_matrix_preserves_overlay_when_hud_planes_empty() {
+        use crate::reflex::{before_fence, testing::with_frame};
+
+        // Full (has_over_planes x overlay_shown) matrix across predicate,
+        // drive_proxy_show, and record_proxy_ui.
+        let cases = [
+            // (has_over_planes, overlay_shown, want_separate, want_cleared, want_planes, want_overlay)
+            (false, false, false, 0, 0, 0),
+            (false, true, true, 1, 0, 1),
+            (true, false, true, 0, 1, 0),
+            (true, true, true, 0, 1, 1),
+        ];
+
+        for (has_over_planes, overlay_shown, want_separate, want_cleared, want_planes, want_overlay) in cases {
+            assert_eq!(
+                super::use_separate_proxy_ui(has_over_planes, overlay_shown, true, true),
+                want_separate,
+                "predicate mismatch for has_over_planes={has_over_planes}, overlay_shown={overlay_shown}"
+            );
+
+            // Negative controls: LARP_FSR_PROXY_UI=0 or !whole never uses separate proxy UI.
+            assert!(
+                !super::use_separate_proxy_ui(has_over_planes, overlay_shown, false, true),
+                "proxy_ui_enabled=false must disable separate UI for ({has_over_planes}, {overlay_shown})"
+            );
+            assert!(
+                !super::use_separate_proxy_ui(has_over_planes, overlay_shown, true, false),
+                "whole=false must disable separate UI for ({has_over_planes}, {overlay_shown})"
+            );
+
+            let mut ops = FakeOps::new();
+            ops.separate_ui_ok = want_separate;
+            let outcome = drive_proxy_show(&mut ops);
+            assert_eq!(
+                outcome,
+                ProxyShow::Presented { ui_separate: want_separate },
+                "outcome mismatch for ({has_over_planes}, {overlay_shown})"
+            );
+            if want_separate {
+                assert_eq!((ops.ui_cleared, ops.blended_called, ops.presented), (0, 0, 1));
+                let planes: &[bool] = if has_over_planes { &[true] } else { &[] };
+                let mut target_cleared = 0usize;
+                let mut planes_drawn = 0usize;
+                let mut overlay_recorded = 0usize;
+                let total = with_frame(|frame, ends| {
+                    let display = super::record_proxy_ui(
+                        frame,
+                        planes,
+                        overlay_shown,
+                        || target_cleared += 1,
+                        |_, &ok| {
+                            planes_drawn += 1;
+                            ok
+                        },
+                        || overlay_recorded += 1,
+                    );
+                    assert!(display.is_some(), "record_proxy_ui failed for ({has_over_planes}, {overlay_shown})");
+                    before_fence(Ok::<_, ()>(()), display, |()| {
+                        assert_eq!(ends.get(), 1, "Reflex end missing for ({has_over_planes}, {overlay_shown})");
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+                assert_eq!(total, 1);
+                assert_eq!(
+                    (target_cleared, planes_drawn, overlay_recorded),
+                    (want_cleared, want_planes, want_overlay),
+                    "record_proxy_ui counts mismatch for ({has_over_planes}, {overlay_shown})"
+                );
+            } else {
+                assert_eq!((ops.ui_cleared, ops.blended_called, ops.presented), (1, 1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn record_proxy_ui_skips_overlay_when_title_plane_fails() {
+        use crate::reflex::{before_fence, testing::with_frame};
+
+        let mut target_cleared = 0usize;
+        let mut overlay_recorded = 0usize;
+        let total = with_frame(|frame, ends| {
+            let display = super::record_proxy_ui(
+                frame,
+                &[true, false],
+                true,
+                || target_cleared += 1,
+                |_, &ok| ok,
+                || overlay_recorded += 1,
+            );
+            assert!(display.is_none());
+            before_fence(Ok::<_, ()>(()), display, |()| {
+                assert_eq!(ends.get(), 0, "failed plane must not finish Reflex frame");
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(total, 0);
+        assert_eq!((target_cleared, overlay_recorded), (0, 0));
     }
 }
