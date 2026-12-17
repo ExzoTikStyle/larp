@@ -569,6 +569,91 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
+
+/// Parses `LARP_TITLE_PRIORITY_MAX`: opt-in integer cap clamped to `-1..=2`.
+/// Unset, empty, `"off"` / `"none"`, or invalid/non-UTF-8 values keep `None`
+/// (invalid values warn via [`larp_core::switch::number_in`]).
+fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    if let Some(text) = value
+        .and_then(std::ffi::OsStr::to_str)
+        .map(larp_core::switch::unquoted)
+        && larp_core::switch::match_word(text, &["off", "none"]).is_some()
+    {
+        return None;
+    }
+    larp_core::switch::number_in::<i32>("LARP_TITLE_PRIORITY_MAX", value)
+        .map(|n| n.clamp(-1, 2))
+}
+
+fn title_priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        parse_title_priority_max(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref())
+    })
+}
+
+fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
+    if matches!(
+        asked,
+        THREAD_PRIORITY_TIME_CRITICAL | THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END
+    ) {
+        return asked;
+    }
+    match max {
+        Some(cap) => asked.min(cap),
+        None => asked,
+    }
+}
+
+fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
+    if keep_boost { 0 } else { asked_disable }
+}
+
+/// Optionally caps title-requested `SetThreadPriority` calls when opted into
+/// via `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `off`/`"none"`), while
+/// explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (`15`) and background
+/// mode flags.
+///
+/// Setting `LARP_TITLE_PRIORITY_MAX=1` caps `THREAD_PRIORITY_HIGHEST` (`2`) to
+/// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) so title threads requesting `HIGHEST`
+/// do not starve normal-priority host GPU submission/present, audio, and
+/// watchdog threads on Windows. Default `off` leaves title priorities unchanged.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let given = clamped_title_priority(priority, title_priority_max());
+    static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&(priority, given)) {
+            seen.push((priority, given));
+            tracing::info!(
+                asked = priority,
+                given,
+                max = ?title_priority_max(),
+                "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX)"
+            );
+        }
+    }
+    host::set_thread_priority(thread, given)
+}
+
+/// When `LARP_TITLE_PRIORITY_MAX` opts into a priority cap (`-1..=2`), keeps
+/// Windows dynamic priority boost enabled so capped title threads do not suffer
+/// compounded starvation alongside host I/O, audio, and GPU-wait threads.
+/// Default `off` forwards the title's argument unchanged.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    let keep_boost = title_priority_max().is_some();
+    let given = boost_disable_arg(disable, keep_boost);
+    if disable != 0 && given == 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!("SetProcessPriorityBoost: kept Windows dynamic priority boost enabled (LARP_TITLE_PRIORITY_MAX)");
+        });
+    }
+    host::set_process_priority_boost(process, given)
+}
 
 /// What the title has asked to commit over the calls below: every successful
 /// `MEM_COMMIT` adds its size, and nothing subtracts.
@@ -707,6 +792,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
@@ -729,7 +816,9 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{
+        SetProcessPriorityBoost, SetThreadPriority, TerminateProcess,
+    };
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -802,6 +891,16 @@ mod host {
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
+    }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        // SAFETY: see above.
+        unsafe { SetThreadPriority(thread, priority) }
+    }
+
+    pub(super) fn set_process_priority_boost(process: *mut c_void, disable: i32) -> i32 {
+        // SAFETY: see above.
+        unsafe { SetProcessPriorityBoost(process, disable) }
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
@@ -957,5 +1056,178 @@ mod tests {
         assert_eq!(*first, 2);
         assert!(std::ptr::eq(first, second));
         assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    struct WarnLines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnLines {
+        fn register_callsite(
+            &self,
+            metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if *metadata.level() <= tracing::Level::WARN {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if !self.0.is_empty() {
+                        self.0.push(' ');
+                    }
+                    self.0.push_str(&format!("{}={value:?}", field.name()));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(text.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got = tracing::subscriber::with_default(WarnLines(lines.clone()), f);
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (got, lines)
+    }
+
+    #[test]
+    fn title_priority_max_parses_default_clamp_and_escape_hatch() {
+        let parse = |raw: Option<&str>| {
+            capture_warns(|| parse_title_priority_max(raw.map(std::ffi::OsStr::new)))
+        };
+        for (raw, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), None),
+            (Some("-1"), Some(-1)),
+            (Some("-5"), Some(-1)),
+            (Some("0"), Some(0)),
+            (Some("1"), Some(1)),
+            (Some("2"), Some(2)),
+            (Some("9"), Some(2)),
+            (Some("off"), None),
+            (Some(" \"NONE\" "), None),
+        ] {
+            let (got, warns) = parse(raw);
+            assert_eq!(got, expected, "{raw:?}");
+            assert!(warns.is_empty(), "{raw:?} unexpectedly warned: {warns:?}");
+        }
+    }
+
+    #[test]
+    fn title_priority_max_warns_and_keeps_default_on_unknown_values() {
+        let (one, warns) =
+            capture_warns(|| parse_title_priority_max(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(one, Some(1));
+        assert!(warns.is_empty(), "{warns:?}");
+
+        let (off, warns) =
+            capture_warns(|| parse_title_priority_max(Some(std::ffi::OsStr::new("off"))));
+        assert_eq!(off, None);
+        assert!(warns.is_empty(), "{warns:?}");
+
+        for (bad, needle) in [
+            ("invalid", "invalid"),
+            ("on", "on"),
+            ("1.5", "1.5"),
+            ("\"\"1\"\"", "1"),
+        ] {
+            let (got, warns) =
+                capture_warns(|| parse_title_priority_max(Some(std::ffi::OsStr::new(bad))));
+            assert_eq!(got, None, "{bad:?}");
+            assert_eq!(warns.len(), 1, "{bad:?} warns: {warns:?}");
+            assert!(
+                warns[0].contains("LARP_TITLE_PRIORITY_MAX"),
+                "{bad:?}: {warns:?}"
+            );
+            assert!(warns[0].contains("not a valid number"), "{bad:?}: {warns:?}");
+            assert!(warns[0].contains(needle), "{bad:?}: {warns:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let value = std::ffi::OsStr::from_bytes(b"1\xff");
+            let (got, warns) = capture_warns(|| parse_title_priority_max(Some(value)));
+            assert_eq!(got, None);
+            assert_eq!(warns.len(), 1, "{warns:?}");
+            assert!(warns[0].contains("LARP_TITLE_PRIORITY_MAX"), "{warns:?}");
+            assert!(warns[0].contains("not Unicode text"), "{warns:?}");
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let value = std::ffi::OsString::from_wide(&[0x31, 0xD800]);
+            let (got, warns) = capture_warns(|| parse_title_priority_max(Some(&value)));
+            assert_eq!(got, None);
+            assert_eq!(warns.len(), 1, "{warns:?}");
+            assert!(warns[0].contains("LARP_TITLE_PRIORITY_MAX"), "{warns:?}");
+            assert!(warns[0].contains("not Unicode text"), "{warns:?}");
+        }
+    }
+
+    #[test]
+    fn clamped_title_priority_caps_high_values_and_keeps_boost() {
+        assert_eq!(clamped_title_priority(2, Some(1)), 1);
+        assert_eq!(clamped_title_priority(1, Some(1)), 1);
+        assert_eq!(clamped_title_priority(2, Some(0)), 0);
+        assert_eq!(clamped_title_priority(-1, Some(0)), -1);
+        assert_eq!(clamped_title_priority(2, Some(-1)), -1);
+        assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(-1)), 15);
+        assert_eq!(clamped_title_priority(THREAD_PRIORITY_TIME_CRITICAL, Some(1)), 15);
+        assert_eq!(
+            clamped_title_priority(THREAD_MODE_BACKGROUND_BEGIN, Some(1)),
+            THREAD_MODE_BACKGROUND_BEGIN
+        );
+        assert_eq!(
+            clamped_title_priority(THREAD_MODE_BACKGROUND_END, Some(-1)),
+            THREAD_MODE_BACKGROUND_END
+        );
+        assert_eq!(
+            clamped_title_priority(THREAD_MODE_BACKGROUND_BEGIN, None),
+            THREAD_MODE_BACKGROUND_BEGIN
+        );
+        assert_eq!(
+            clamped_title_priority(THREAD_MODE_BACKGROUND_END, None),
+            THREAD_MODE_BACKGROUND_END
+        );
+        assert_eq!(clamped_title_priority(2, None), 2);
+
+        assert_eq!(boost_disable_arg(1, true), 0);
+        assert_eq!(boost_disable_arg(0, true), 0);
+        assert_eq!(boost_disable_arg(1, false), 1);
+        assert_eq!(boost_disable_arg(0, false), 0);
     }
 }

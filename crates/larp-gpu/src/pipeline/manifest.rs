@@ -376,13 +376,17 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether the NVIDIA driver's mapped DXCache views are trimmed from our
     // working set (`crate::drivercache`): memory only.
     "LARP_DRIVER_CACHE_TRIM",
-    // HLE working-set accounting (`xmem`) and movie-skip hooks (`bink`): never
-    // reach GPU pipeline creation or shader translation.
+    // HLE working-set accounting (`xmem`), movie-skip hooks (`bink`), audio
+    // thread MMCSS (`audio`), frame-wait spinning (`frame`), and title
+    // scheduler/float hints (`placement`, `kernel`): never reach GPU pipeline
+    // creation or shader translation.
     "LARP_TITLE_MEMORY",
     "LARP_SKIP_INTRO",
     "LARP_SKIP_BINK",
     "LARP_SOUND_THREADS",
     "LARP_FRAME_SPIN_US",
+    "LARP_DENORMALS",
+    "LARP_TITLE_PRIORITY_MAX",
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
     "LARP_UPLOAD_AHEAD",
@@ -1875,6 +1879,26 @@ mod tests {
             let mut tuned = base.clone();
             tuned.env.extend(blob_env([(OsString::from("LARP_FRAME_SPIN_US"), OsString::from(val))].into_iter()));
             let entries = decode(&bytes, &tuned.identity()).expect("LARP_FRAME_SPIN_US invalidated the manifest");
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+    }
+
+    #[test]
+    fn title_scheduler_and_denormal_switches_preserve_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for (denormals, prio_max) in [("flush", "0"), ("keep", "off")] {
+            let mut tuned = base.clone();
+            tuned.env.extend(blob_env(
+                [
+                    ("LARP_DENORMALS", denormals),
+                    ("LARP_TITLE_PRIORITY_MAX", prio_max),
+                ]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            ));
+            let entries = decode(&bytes, &tuned.identity())
+                .expect("scheduler/denormal switch invalidated the manifest");
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
     }

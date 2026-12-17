@@ -10,10 +10,12 @@
 //! A switch whose unset value is its reader's default ([`asked`]) keeps that
 //! default for an empty value, and for any other value or one that is not
 //! text (those two with a warning). A word variable ([`word`]) takes one of
-//! the words its reader lists. All ignore case, and surrounding whitespace,
-//! which cmd keeps: `set LARP_X=0 && ...` stores `"0 "`. A switch also
-//! ignores one pair of surrounding double quotes (`set LARP_X="0"` stores
-//! `"0"`), as the config paths in [`crate::config`] do.
+//! the words its reader lists, and a numeric variable ([`number`]) parses as
+//! `T` or warns and keeps its caller's default. All ignore case, and
+//! surrounding whitespace, which cmd keeps: `set LARP_X=0 && ...` stores
+//! `"0 "`. Switches and numbers also ignore one pair of surrounding double
+//! quotes (`set LARP_X="0"` stores `"0"`), as the config paths in
+//! [`crate::config`] do.
 
 use std::ffi::OsStr;
 
@@ -131,6 +133,36 @@ fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
     word_in(name, value, &accepted).is_some_and(|found| found.eq_ignore_ascii_case(word))
 }
 
+/// Read the numeric variable `name` from the environment: `Some(n)` when it
+/// parses as `T`, `None` when unset or empty, and `None` with a warning for
+/// any other value or one that is not text (the caller supplies its default
+/// and any range clamp). Surrounding whitespace and one pair of surrounding
+/// double quotes are ignored, as in [`asked`]. Each call reads the variable
+/// again and warns again, so a caller that needs a fixed answer caches it.
+pub fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
+    number_in(name, std::env::var_os(name).as_deref())
+}
+
+/// [`number`] of a value already read; `name` is only for the warning.
+pub fn number_in<T: std::str::FromStr>(name: &str, value: Option<&OsStr>) -> Option<T> {
+    let raw = value?;
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("{name}: {raw:?} is not Unicode text, its default is kept");
+        return None;
+    };
+    let trimmed = unquoted_once(text);
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<T>() {
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!("{name}: {raw:?} is not a valid number, its default is kept");
+            None
+        }
+    }
+}
+
 /// What a switch's raw value says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said<'a> {
@@ -208,9 +240,73 @@ const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
 #[cfg(test)]
 mod tests {
     use super::{
-        Said, asked_in, exact_on_in, match_word, on_off, said, unquoted, value_on, word_in,
+        Said, asked_in, exact_on_in, match_word, number_in, on_off, said, unquoted, value_on,
+        word_in,
     };
     use std::ffi::OsStr;
+
+    struct WarnLines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnLines {
+        fn register_callsite(
+            &self,
+            metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if *metadata.level() <= tracing::Level::WARN {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if !self.0.is_empty() {
+                        self.0.push(' ');
+                    }
+                    self.0.push_str(&format!("{}={value:?}", field.name()));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(text.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got = tracing::subscriber::with_default(WarnLines(lines.clone()), f);
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (got, lines)
+    }
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))
@@ -519,5 +615,96 @@ mod tests {
     #[test]
     fn word_with_no_words_reads_everything_as_unset() {
         assert_eq!(word_in("LARP_TEST", Some(OsStr::new("fast")), &[]), None);
+    }
+
+    #[test]
+    fn word_warns_on_unknown_values_and_ignores_them() {
+        let (found, warns) = capture_warns(|| word_in("LARP_TEST", Some(OsStr::new("fast")), WORDS));
+        assert_eq!(found, Some("fast"));
+        assert!(warns.is_empty(), "valid word warned: {warns:?}");
+
+        let (empty, warns) = capture_warns(|| word_in("LARP_TEST", Some(OsStr::new("")), WORDS));
+        assert_eq!(empty, None);
+        assert!(warns.is_empty(), "empty value warned: {warns:?}");
+
+        let (bad, warns) = capture_warns(|| word_in("LARP_TEST", Some(OsStr::new("invalid")), WORDS));
+        assert_eq!(bad, None);
+        assert_eq!(warns.len(), 1, "expected 1 warning: {warns:?}");
+        assert!(warns[0].contains("LARP_TEST"), "{warns:?}");
+        assert!(warns[0].contains("invalid"), "{warns:?}");
+        assert!(warns[0].contains("fast, title, free"), "{warns:?}");
+    }
+
+    #[test]
+    fn number_reads_valid_values_unset_and_empty_without_warning() {
+        let (unset, warns) = capture_warns(|| number_in::<i32>("LARP_TEST", None));
+        assert_eq!(unset, None);
+        assert!(warns.is_empty(), "{warns:?}");
+
+        for blank in ["", "  ", "\"\"", "\" \""] {
+            let (got, warns) =
+                capture_warns(|| number_in::<i32>("LARP_TEST", Some(OsStr::new(blank))));
+            assert_eq!(got, None, "{blank:?}");
+            assert!(warns.is_empty(), "{blank:?} warned: {warns:?}");
+        }
+
+        for (raw, expected) in [
+            ("0", 0),
+            ("-1", -1),
+            (" 2 ", 2),
+            ("\"-5\"", -5),
+            (" \"42\" ", 42),
+            ("-1\r", -1),
+        ] {
+            let (got, warns) =
+                capture_warns(|| number_in::<i32>("LARP_TEST", Some(OsStr::new(raw))));
+            assert_eq!(got, Some(expected), "{raw:?}");
+            assert!(warns.is_empty(), "{raw:?} warned: {warns:?}");
+        }
+
+        let (unsigned, warns) =
+            capture_warns(|| number_in::<u32>("LARP_TEST", Some(OsStr::new("42"))));
+        assert_eq!(unsigned, Some(42));
+        assert!(warns.is_empty(), "{warns:?}");
+    }
+
+    #[test]
+    fn number_warns_on_invalid_values_and_returns_none() {
+        let (ok, warns) = capture_warns(|| number_in::<i32>("LARP_TEST", Some(OsStr::new("2"))));
+        assert_eq!(ok, Some(2));
+        assert!(warns.is_empty(), "{warns:?}");
+
+        for bad in ["invalid", "1.5", "off", "\"\"1\"\"", "\"1", "99999999999999999999"] {
+            let (got, warns) =
+                capture_warns(|| number_in::<i32>("LARP_TEST", Some(OsStr::new(bad))));
+            assert_eq!(got, None, "{bad:?}");
+            assert_eq!(warns.len(), 1, "{bad:?} warns: {warns:?}");
+            assert!(warns[0].contains("LARP_TEST"), "{bad:?}: {warns:?}");
+            assert!(warns[0].contains("not a valid number"), "{bad:?}: {warns:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn number_warns_on_non_utf8_and_returns_none() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = OsStr::from_bytes(b"1\xFF");
+        let (got, warns) = capture_warns(|| number_in::<i32>("LARP_TEST", Some(value)));
+        assert_eq!(got, None);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("LARP_TEST"), "{warns:?}");
+        assert!(warns[0].contains("not Unicode text"), "{warns:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn number_warns_on_non_utf16_text_and_returns_none() {
+        use std::os::windows::ffi::OsStringExt;
+        let value = std::ffi::OsString::from_wide(&[0x31, 0xD800]);
+        let (got, warns) = capture_warns(|| number_in::<i32>("LARP_TEST", Some(&value)));
+        assert_eq!(got, None);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("LARP_TEST"), "{warns:?}");
+        assert!(warns[0].contains("not Unicode text"), "{warns:?}");
     }
 }
