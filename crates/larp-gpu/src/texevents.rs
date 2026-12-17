@@ -1272,6 +1272,73 @@ impl Late {
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn begin_read<F: Fn(u64, u64)>(&self, by_drain: bool, unreserve: F) -> Option<Reading<'_, F>> {
+        let mut state = self.state();
+        while by_drain && matches!(*state, Bytes::Reading) {
+            state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if !matches!(*state, Bytes::Waiting) {
+            return None;
+        }
+        *state = Bytes::Reading;
+        Some(Reading { late: self, by_drain, active: true, reserved: 0, epoch: 0, unreserve })
+    }
+}
+
+/// Owns the turn until it publishes a result. A worker that unwinds leaves
+/// the read to the drain, unless a release already dropped it.
+struct Reading<'a, F: Fn(u64, u64)> {
+    late: &'a Late,
+    by_drain: bool,
+    active: bool,
+    reserved: u64,
+    epoch: u64,
+    unreserve: F,
+}
+
+impl<F: Fn(u64, u64)> Reading<'_, F> {
+    fn reserve(&mut self, q: &mut Queue, bytes: u64) {
+        if self.by_drain {
+            return;
+        }
+        q.bytes += bytes;
+        self.reserved = bytes;
+        self.epoch = q.epoch;
+    }
+
+    fn settle(mut self, to: Bytes) -> bool {
+        let kept = self.publish(to);
+        if kept {
+            // The queue now owns the reservation until release or drain.
+            self.reserved = 0;
+        }
+        kept
+    }
+
+    fn publish(&mut self, to: Bytes) -> bool {
+        let mut state = self.late.state();
+        let kept = matches!(*state, Bytes::Reading);
+        if kept {
+            *state = to;
+        }
+        self.active = false;
+        drop(state);
+        self.late.settled.notify_all();
+        kept
+    }
+}
+
+impl<F: Fn(u64, u64)> Drop for Reading<'_, F> {
+    fn drop(&mut self) {
+        if self.active {
+            self.publish(Bytes::Waiting);
+        }
+        // Release takes QUEUE before the state lock. Never hold the latter here.
+        if self.reserved != 0 {
+            (self.unreserve)(self.epoch, self.reserved);
+        }
+    }
 }
 
 fn drop_for_release<R>(
@@ -1290,35 +1357,15 @@ fn drop_for_release<R>(
     Some((freed, old))
 }
 
-fn settle_reading<R>(
-    state: &Mutex<Bytes<R>>,
-    settled: &std::sync::Condvar,
-    to: Bytes<R>,
-    reserved: u64,
-    by_drain: bool,
-    release_bytes: impl FnOnce(u64),
-) -> bool {
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let kept = matches!(*guard, Bytes::Reading);
-    if kept {
-        *guard = to;
-    }
-    drop(guard);
-    settled.notify_all();
-    if !kept && !by_drain {
-        release_bytes(reserved);
-    }
-    kept
-}
-
 /// Ends a read of `late` whose host texture was not made. One the host had no
 /// memory for has no copy, and its entry leaves: its views read null. One that
 /// could not be made yet (the allocator is not there) waits again and keeps its
 /// entry. Whether it waits again.
-fn settle_miss(late: &Late) -> bool {
+fn settle_miss(reading: Reading<'_, impl Fn(u64, u64)>) -> bool {
+    let late = reading.late;
     let unmade = late.hosted.unmade();
     let to = if unmade { Bytes::Read(None, 0) } else { Bytes::Waiting };
-    if !settle_reading(&late.state, &late.settled, to, 0, true, |_| {}) {
+    if !reading.settle(to) {
         return false;
     }
     if !unmade {
@@ -1345,21 +1392,13 @@ fn settle_miss(late: &Late) -> bool {
 /// Whether it waits again because its host texture could not be made yet
 /// ([`settle_miss`]): asking again at once would find no more.
 fn read_late(late: &Late, by_drain: bool) -> bool {
-    {
-        let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        if !matches!(*state, Bytes::Waiting) {
-            return false;
-        }
-        *state = Bytes::Reading;
-    }
+    let Some(mut reading) = late.begin_read(by_drain, |epoch, n| with_queue(|q| q.unreserve(epoch, n))) else {
+        return false;
+    };
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| settle_reading(&late.state, &late.settled, to, 0, true, |_| {});
     // The host texture, if no slot needed it yet: here, on a texture
     // worker, for nearly every one.
     // Its event's view is made with it, long before a slot shows it
@@ -1370,7 +1409,7 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
         crate::descriptor::host::preview(&late.hosted, words, if by_drain { Maker::Drain } else { Maker::Thread });
     }
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        return settle_miss(late);
+        return settle_miss(reading);
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
@@ -1380,16 +1419,14 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
             // (no lock held): no memory is cut and nothing reserved then.
             |q| q.may_reserve(matches!(*late.state(), Bytes::Reading), by_drain, f.total),
             |q, cut| {
-                if !by_drain {
-                    q.bytes += f.total;
-                }
-                (cut, q.epoch)
+                reading.reserve(q, f.total);
+                cut
             },
         )
     });
-    let (Some(f), Some((cut, epoch))) = (footprints, memory) else {
+    let (Some(f), Some(cut)) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        reading.settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return false;
     };
     let mut hash = None;
@@ -1400,21 +1437,14 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
         }
         crate::texture::detile_into(&late.shape.layout, tiled, cut.data, &f.parts)
     });
-    let counted = if by_drain { 0 } else { f.total };
+    let counted = reading.reserved;
     let ready = detiled.then_some(ReadUpload {
         buffer: cut.buffer,
         offset: cut.offset,
         arena: cut.arena,
         pin: cut.pin,
     });
-    if !settle_reading(
-        &late.state,
-        &late.settled,
-        Bytes::Read(ready, counted),
-        f.total,
-        by_drain,
-        |n| with_queue(|q| q.unreserve(epoch, n)),
-    ) {
+    if !reading.settle(Bytes::Read(ready, counted)) {
         // Released while it was read: the bytes may be anything; queue accounting was undone above.
         add(READ_RELEASED, 1);
         return false;
@@ -5960,13 +5990,15 @@ pub mod mips {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::Ordering::Relaxed;
     use std::sync::{Arc, Condvar, Mutex, mpsc};
 
     use super::{
         BOUND, Bytes, Entry, Flagged, HAS_OBJECTS, Hosted, Late, NEW, Pending, QUEUE, Queue, ReadUpload, Ready, Taken,
-        WaitingFlag, drop_for_release, settle_miss, settle_reading, shape, take_objects, take_written, with_registry,
+        WaitingFlag, drop_for_release, settle_miss, shape, take_objects, take_written, with_registry,
     };
 
     /// An upload at `address`, in `state`, of a texture that is not made:
@@ -5984,6 +6016,49 @@ mod tests {
         late
     }
 
+    fn panic_during_read(reading: super::Reading<'_, impl Fn(u64, u64)>) {
+        let panic = catch_unwind(AssertUnwindSafe(move || {
+            let _reading = reading;
+            panic!("simulated texture read failure");
+        }));
+        assert!(panic.is_err());
+    }
+
+    #[test]
+    fn a_worker_panic_wakes_the_drain_to_retry_the_read() {
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(10);
+        // A cached host miss lets the drain finish without a device.
+        let late = upload(0x7E57_0003_0000, true, Bytes::Waiting);
+        let q = RefCell::new(Queue { bytes: 4096, ..Queue::default() });
+        q.borrow_mut().pending.push(Pending { late: late.clone(), frame: 0 });
+        let mut reading = late.begin_read(false, |epoch, n| q.borrow_mut().unreserve(epoch, n)).unwrap();
+        reading.reserve(&mut q.borrow_mut(), 16384);
+        assert_eq!(q.borrow().bytes, 20480);
+        assert!(matches!(q.borrow_mut().take_read(1), Taken::Unread));
+        let (waiting_tx, waiting) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let drain = Arc::clone(&late);
+        let thread = std::thread::spawn(move || {
+            // Signal under the state lock so the worker cannot notify before the wait.
+            let state = drain.state();
+            assert!(matches!(*state, Bytes::Reading));
+            waiting_tx.send(()).unwrap();
+            let state = drain.settled.wait_while(state, |s| matches!(s, Bytes::Reading)).unwrap();
+            assert!(matches!(*state, Bytes::Waiting));
+            drop(state);
+            let _ = done_tx.send(super::read_late(&drain, true));
+        });
+        waiting.recv_timeout(LIMIT).expect("the drain waits for the worker");
+        panic_during_read(reading);
+        assert_eq!(done.recv_timeout(LIMIT), Ok(false), "the drain finishes the read");
+        thread.join().unwrap();
+        assert!(matches!(*late.state(), Bytes::Read(None, 0)));
+        assert_eq!(q.borrow().bytes, 4096);
+        assert!(matches!(q.borrow_mut().take_read(1), Taken::Drain(_)));
+    }
+
     /// A read that finds no host texture: one the host had no memory for goes
     /// without a copy and its entry leaves the registry; one that could not be
     /// made yet waits again and keeps its entry.
@@ -5991,7 +6066,8 @@ mod tests {
     fn a_read_with_no_host_texture_waits_again_unless_the_host_had_no_memory() {
         // Addresses no other test places a texture at.
         for (address, unmade) in [(0x7E57_0000_0000, false), (0x7E57_0001_0000, true)] {
-            let late = upload(address, unmade, Bytes::Reading);
+            let late = upload(address, unmade, Bytes::Waiting);
+            let reading = late.begin_read(false, |_, _| unreachable!()).unwrap();
             late.hosted.enter();
             let entry = Entry {
                 key: late.shape.desc,
@@ -6008,7 +6084,7 @@ mod tests {
             let before = with_registry(|r| r.entries.insert(address, entry));
             assert!(before.is_none());
 
-            let again = settle_miss(&late);
+            let again = settle_miss(reading);
             let state = std::mem::replace(&mut *late.state(), Bytes::Dropped);
             let placed = with_registry(|r| {
                 let placed = r.entries.contains_key(&address);
@@ -6028,8 +6104,10 @@ mod tests {
     /// A release during the read wins over a miss: the upload stays dropped.
     #[test]
     fn a_miss_does_not_bring_back_a_released_upload() {
-        let late = upload(0x7E57_0002_0000, false, Bytes::Dropped);
-        assert!(!settle_miss(&late));
+        let late = upload(0x7E57_0002_0000, false, Bytes::Waiting);
+        let reading = late.begin_read(false, |_, _| unreachable!()).unwrap();
+        drop_for_release(&late.state, &late.settled);
+        assert!(!settle_miss(reading));
         assert!(matches!(*late.state(), Bytes::Dropped));
     }
 
@@ -6151,32 +6229,29 @@ mod tests {
         });
     }
 
-    /// A read released after it reserved, across a drain and a new
-    /// reservation (`release -> drain -> reserve -> settle_reading`): its
-    /// undo belongs to the taken epoch and leaves the new bytes alone.
+    /// A release during a read wins even if the worker unwinds. A drain
+    /// between the release and the unwinding owns the old reservation.
     #[test]
     fn a_release_across_a_drain_does_not_take_a_newer_reservation() {
-        let (f_total, newer) = (16384u64, 4096u64);
-        let mut q = Queue::default();
-        q.bytes += f_total;
-        let reserved_in = q.epoch;
-        let state = Mutex::<Bytes>::new(Bytes::Reading);
-        let settled = Condvar::new();
-        assert_eq!(drop_for_release(&state, &settled).map(|(b, _)| b), Some(0));
-        q.taken();
-        assert_eq!(q.bytes, 0);
-        q.bytes += newer;
-        let kept = settle_reading(&state, &settled, Bytes::Read(None, f_total), f_total, false, |n| {
-            q.unreserve(reserved_in, n)
-        });
-        assert!(!kept);
-        assert_eq!(q.bytes, newer);
-
-        // In the same epoch the undo takes back exactly the read's bytes.
-        q.bytes += f_total;
-        let now = q.epoch;
-        q.unreserve(now, f_total);
-        assert_eq!(q.bytes, newer);
+        for (taken, panics) in [(false, true), (true, false), (true, true)] {
+            let late = upload(0x1000, false, Bytes::Waiting);
+            let q = RefCell::new(Queue { bytes: 4096, epoch: 7, ..Queue::default() });
+            let mut reading = late.begin_read(false, |epoch, n| q.borrow_mut().unreserve(epoch, n)).unwrap();
+            reading.reserve(&mut q.borrow_mut(), 16384);
+            assert_eq!(drop_for_release(&late.state, &late.settled).map(|(b, _)| b), Some(0));
+            if taken {
+                q.borrow_mut().taken();
+                assert_eq!(q.borrow().bytes, 0);
+                q.borrow_mut().bytes = 8192;
+            }
+            if panics {
+                panic_during_read(reading);
+            } else {
+                assert!(!reading.settle(Bytes::Read(None, 16384)));
+            }
+            assert!(matches!(*late.state(), Bytes::Dropped));
+            assert_eq!(q.borrow().bytes, if taken { 8192 } else { 4096 });
+        }
     }
 
     /// A read released while its host texture was made
@@ -6196,54 +6271,26 @@ mod tests {
 
     #[test]
     fn read_late_release_during_read_restores_queue_bytes_without_affecting_unrelated_uploads() {
-        let unrelated = 4096u64;
-        let f_total = 16384u64;
-
-        // Non-drain thread reserves f.total in q.bytes, is released while Bytes::Reading,
-        // and settle_reading undoes only f.total while preserving unrelated upload bytes.
-        let mut q_bytes = unrelated + f_total;
-        let state = Mutex::<Bytes>::new(Bytes::Reading);
-        let settled = Condvar::new();
-
-        // Release during Reading keeps reservation untouched until settle_reading observes it.
-        assert_eq!(drop_for_release(&state, &settled).map(|(b, _)| b), Some(0));
-        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
-        assert_eq!(q_bytes, unrelated + f_total);
-
-        let kept = settle_reading(&state, &settled, Bytes::Read(None, f_total), f_total, false, |n| {
-            q_bytes = q_bytes.saturating_sub(n);
-        });
-        assert!(!kept);
-        assert_eq!(q_bytes, unrelated);
-
-        // Drain path does not reserve q.bytes and must not subtract f.total on release.
-        let drain_state = Mutex::<Bytes>::new(Bytes::Reading);
-        let drain_settled = Condvar::new();
-        assert_eq!(
-            drop_for_release(&drain_state, &drain_settled).map(|(b, _)| b),
-            Some(0)
-        );
-        let mut drain_q_bytes = unrelated;
-        let kept_drain = settle_reading(&drain_state, &drain_settled, Bytes::Read(None, 0), f_total, true, |n| {
-            drain_q_bytes = drain_q_bytes.saturating_sub(n);
-        });
-        assert!(!kept_drain);
-        assert_eq!(drain_q_bytes, unrelated);
-
-        // Normal completion without release keeps the reservation until a later release.
-        let mut normal_q_bytes = unrelated + f_total;
-        let normal_state = Mutex::<Bytes>::new(Bytes::Reading);
-        let normal_settled = Condvar::new();
-        let kept_normal =
-            settle_reading(&normal_state, &normal_settled, Bytes::Read(None, f_total), f_total, false, |n| {
-                normal_q_bytes = normal_q_bytes.saturating_sub(n);
-            });
-        assert!(kept_normal);
-        assert_eq!(normal_q_bytes, unrelated + f_total);
-        let (freed, _) =
-            drop_for_release(&normal_state, &normal_settled).expect("Read transitions to Dropped");
-        normal_q_bytes = normal_q_bytes.saturating_sub(freed);
-        assert_eq!(normal_q_bytes, unrelated);
+        for (by_drain, released) in [(false, true), (true, true), (false, false)] {
+            let late = upload(0x1000, false, Bytes::Waiting);
+            let q = RefCell::new(Queue { bytes: 4096, ..Queue::default() });
+            let mut reading = late.begin_read(by_drain, |epoch, n| q.borrow_mut().unreserve(epoch, n)).unwrap();
+            reading.reserve(&mut q.borrow_mut(), 16384);
+            if released {
+                assert_eq!(drop_for_release(&late.state, &late.settled).map(|(b, _)| b), Some(0));
+            }
+            assert_eq!(q.borrow().bytes, if by_drain { 4096 } else { 20480 });
+            let counted = reading.reserved;
+            assert_eq!(reading.settle(Bytes::Read(None, counted)), !released);
+            if !released {
+                assert_eq!(q.borrow().bytes, 20480, "the published read keeps its bytes");
+                let (freed, _) = drop_for_release(&late.state, &late.settled).unwrap();
+                assert_eq!(freed, 16384);
+                q.borrow_mut().bytes -= freed;
+            }
+            assert!(matches!(*late.state(), Bytes::Dropped));
+            assert_eq!(q.borrow().bytes, 4096);
+        }
     }
 
     #[test]
