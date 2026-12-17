@@ -470,15 +470,15 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         }
     }
 
-    // When every switch in `larp_shader::SWITCHES` is set, the 5 typed switches
-    // are still skipped while any additional untyped switch in `SWITCHES` is
-    // collected cleanly.
+    // The per-program rule must not invalidate unrelated translations.
+    let scoped = "LARP_WIDE_JOINS_ANY_GROUP";
+    assert!(larp_shader::SWITCHES.contains(&scoped));
     let all_set = collect_extra_switches(larp_shader::SWITCHES, |_| Some(OsString::from("1")));
     for &sw in larp_shader::SWITCHES {
-        if typed_switches.contains(&sw) {
+        if typed_switches.contains(&sw) || sw == scoped {
             assert!(
                 !all_set.contains_key(sw),
-                "typed switch `{sw}` must not be collected into extra_switches"
+                "typed or scoped switch `{sw}` must not be collected into extra_switches"
             );
         } else {
             assert_eq!(

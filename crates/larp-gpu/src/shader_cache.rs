@@ -133,6 +133,8 @@ fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 3
 /// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_LOOP_REPORT`,
 ///   `LARP_MESH_EDGE_FLAGS` and `LARP_HOST_NATIVE16` are represented by typed
 ///   [`SettingsKeyInputs`] fields rather than raw strings.
+/// - `LARP_WIDE_JOINS_ANY_GROUP` is keyed by [`emit::static_rules_for`] and
+///   [`emit::rules_for_with_code`] only for the programs it affects.
 /// - Any other switch is omitted when unset (`None`), and otherwise included
 ///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
 ///   switches treat an empty value as enabled).
@@ -148,6 +150,7 @@ fn collect_extra_switches<'a>(
             | "LARP_LOOP_REPORT"
             | "LARP_MESH_EDGE_FLAGS"
             | "LARP_HOST_NATIVE16" => {}
+            "LARP_WIDE_JOINS_ANY_GROUP" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());

@@ -195,6 +195,19 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+/// Multi-wave descriptor joins and their cache tag must apply to the same programs.
+/// Adapted from cuddlyblanket/larp-frontier (61211a18, 9140499a), GPL-3.0-or-later.
+pub(super) fn wide_joins_any_group(hash: u64) -> bool {
+    const PROGRAMS: [u64; 3] = [
+        0x5451_38fd_b1d9_4e1b,
+        0x8cb2_7ccf_2d50_c606,
+        0xc309_eb1b_2234_e63c,
+    ];
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    PROGRAMS.contains(&hash)
+        && *ON.get_or_init(|| larp_core::switch::exact_on("LARP_WIDE_JOINS_ANY_GROUP", "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: treat the program being emitted as having [`Rule::NoLdsFence`].
@@ -556,7 +569,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
+/// as one digest (tags 1–7 for rules/tables, 40 for wide descriptor joins, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
@@ -700,8 +713,8 @@ impl ProgramFacts {
     }
 }
 
-/// The digest of the rules of tags 2–7 alone (the tables, [`WHOLE`], the lowering lists and
-/// the [`super::sites`] entry): what the program's hash picks, known without its code. The
+/// The digest of the rules of tags 2–7 and 40 (the tables, [`WHOLE`], the lowering lists,
+/// [`super::sites`] and wide joins): what the program's hash picks, known without its code. The
 /// shader cache keys on it; [`rules_for_with_code`] gives the full digest.
 pub(crate) fn static_rules_for(c: &Container, h: u64) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
@@ -744,7 +757,7 @@ fn rules_digest(
     )
 }
 
-/// Tags 2–7 into `f`, each tag also to `log`: whether any applies, and whether the
+/// Tags 2–7 and 40 into `f`, each tag also to `log`: whether any applies, and whether the
 /// [`super::sites`] entry does.
 fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (bool, bool) {
     let mut any = false;
@@ -821,6 +834,10 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
     }
     if stripped_gone_of(h) {
         tag(f, 6);
+        any = true;
+    }
+    if wide_joins_any_group(h) {
+        tag(f, 40);
         any = true;
     }
     // (tag 7)

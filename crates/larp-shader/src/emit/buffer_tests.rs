@@ -2222,6 +2222,100 @@ pub(super) mod gpu {
         }
     }
 
+    /// Exercise the real process-wide switch and the same program hash at emission and cache lookup.
+    #[test]
+    fn wide_joins_any_group() {
+        use super::super::{WIDENED, WIDEN_PASSES, by_hash, shader::HEAP_HANDLES, translate_structured};
+        const EXPECT: &str = "TEST_WIDE_JOINS_EXPECT";
+        const SWITCH: &str = "LARP_WIDE_JOINS_ANY_GROUP";
+        let Ok(expected) = std::env::var(EXPECT) else {
+            for value in [None, Some("0"), Some("all"), Some("1")] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+                cmd.args(["--exact", "emit::buffer_tests::gpu::wide_joins_any_group"])
+                    .env(EXPECT, if value == Some("1") { "on" } else { "off" })
+                    .env_remove(SWITCH);
+                if let Some(value) = value {
+                    cmd.env(SWITCH, value);
+                }
+                let out = cmd.output().expect("run the isolated switch test");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                    "{SWITCH}={value:?}: {stdout}{}", String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+
+        let enabled = expected == "on";
+        let check = |hash, body: &[u32], wave64, host_wave32, wide: bool| {
+            let native = cs_native(body, false, test_cs_io([128, 1, 1]), wave64, None, 0);
+            let p = ir::build(&native.code, wave64, native.vgprs).expect("build join");
+            lower::TEST_HOST_WAVE32.set(Some(host_wave32));
+            WIDENED.set(0);
+            WIDEN_PASSES.set(0);
+            let shader = translate_structured(&no_container(), hash, &native, &p).expect("translate join");
+            let handles = HEAP_HANDLES.take();
+            let case = format!("{hash:016x}, wave64 {wave64}, host_wave32 {host_wave32}");
+            assert_eq!(WIDENED.get(), usize::from(wide), "{case}: {handles:?}");
+            assert!(!handles.is_empty(), "{case}: no handle");
+            assert!(if wide { all_uniform(&handles) } else { all_non_uniform(&handles) }, "{case}: {handles:?}");
+            validate_dxil(&shader.dxil, &case);
+        };
+        const SKY: u64 = 0x5451_38fd_b1d9_4e1b;
+        for hash in [SKY, 0x8cb2_7ccf_2d50_c606, 0xc309_eb1b_2234_e63c, SKY ^ 1] {
+            let wide = enabled && hash != (SKY ^ 1);
+            check(hash, &per_lane_skip(), false, true, wide);
+            check(hash, &per_lane_skip(), false, false, wide);
+            check(hash, &per_lane_skip64(), true, false, wide);
+            let key = if wide { *blake3::hash(&40u64.to_le_bytes()).as_bytes() } else { by_hash::NO_RULES };
+            assert_eq!(by_hash::static_rules_for(&no_container(), hash), key, "{hash:016x}");
+            let facts = by_hash::ProgramFacts::from_bits(0).expect("no scoped subsystems");
+            assert_eq!(by_hash::rules_for_with_code(&no_container(), hash, None, facts), key);
+        }
+        check(SKY, &per_lane_skip64(), true, true, false);
+        assert_eq!(WIDEN_PASSES.get(), 0, "split wave64 must not request widening");
+        // Keep the skip out of the entry block: reconverge_entry_barrier would move
+        // the barrier out of the skipped region before the widening check.
+        for barrier in [false, true] {
+            let mut guarded = vec![
+                sopc(6, 0, 128), sopp(4, 1), vop1(1, 2, 128),
+                v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2 + u32::from(barrier)),
+            ];
+            guarded.extend(s_load_dwordx4(8, 4));
+            if barrier {
+                guarded.push(S_BARRIER);
+            }
+            guarded.push(s_or_exec(20));
+            check(SKY, &guarded, false, true, enabled && !barrier);
+            assert_eq!(WIDEN_PASSES.get() > 0, enabled, "barrier {barrier}: retry attempted");
+        }
+        lower::with_split_joins(|| check(SKY, &per_lane_skip(), false, true, false));
+
+        // An indirect exit itself cannot be emitted. Check the join's request before the
+        // terminator fails, with the same direct exit as a positive control.
+        let _hash = by_hash::enter_hash(SKY);
+        let native = cs_native(&per_lane_skip(), false, test_cs_io([128, 1, 1]), false, None, 0);
+        let p = ir::build(&native.code, false, native.vgprs).expect("build join");
+        let mut st = structure::structure(&p).expect("structure join");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track descriptor");
+        let io = io::raise(&p, &native).expect("raise IO");
+        for indirect in [false, true] {
+            if indirect {
+                *st.exits.last_mut().expect("exit after store") = structure::LaneExit::Indirect;
+            }
+            lower::take_needs();
+            let result = lower::lower(&lower::Parts {
+                native: &native, p: &p, st: &st, io: &io, res: &res,
+                inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0,
+            });
+            assert_eq!(!lower::take_needs().is_empty(), !indirect && enabled);
+            if indirect {
+                assert!(matches!(result, Err(ShaderError::Unsupported { what: "an indirect jump", .. })));
+            }
+        }
+    }
+
     /// A panic inside [`lower::with_split_joins`] (caught, as a compile worker does) leaves the
     /// setting it found: the next program on the thread is widened again, and inside an outer
     /// `with_split_joins` it stays per-lane.

@@ -179,4 +179,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PS_KEEP_WATERFALL",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_WIDE_JOINS_ANY_GROUP",
 ];

@@ -14793,9 +14793,9 @@ impl<'a> Lower<'a> {
     /// the whole wave there. In a compute program [`super::widen_seeded`] can make them so: the
     /// lowering names every such join's predecessors across the program and stops with
     /// [`LANE_MASK`] after lowering all blocks cleanly, the retry takes those branches wave-wide,
-    /// and the joins are then alike. That is done only in a thread group of one console wave,
-    /// where that wave is one host wave and the program is lowered in its plain form. Elsewhere
-    /// (another stage; a group of several console waves; a wave64 program on a host of 32-lane
+    /// and the joins are then alike. By default this requires a group of one console wave.
+    /// [`super::by_hash::wide_joins_any_group`] also admits larger groups in plain wave form.
+    /// Elsewhere (another stage; a wave64 program on a host of 32-lane
     /// waves, whose retries are the forms of [`super::emit_forms`] for such programs; lane pairs
     /// or each host wave on its own; a program with an indirect exit, whose per-lane regions are
     /// not known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
@@ -14804,11 +14804,12 @@ impl<'a> Lower<'a> {
         if self.joined_alike_at(src, self.cur_ir) {
             return false;
         }
-        // (a group of one console wave: in a group of several the waves would decide the
-        // branch each on its own, and a group barrier in its region would wait for waves that
-        // never enter it, as [`super::widen`] says)
+        // Waves decide independently in a larger group. The retry still rejects a group
+        // barrier inside a widened region, where other waves might never reach it.
         let wave = if self.x.native.wave64 { 64 } else { 32 };
-        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
+        let widenable = matches!(self.x.native.io, StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>() <= wave
+                || super::by_hash::wide_joins_any_group(super::by_hash::current_hash()))
             && plain_wave_form(self.x)
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
