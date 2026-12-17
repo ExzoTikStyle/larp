@@ -349,6 +349,14 @@ impl QueuedCopy {
     pub(crate) fn own_upload(&self) -> bool {
         self.arena.is_none()
     }
+
+    /// Unpacks the destination buffer, upload source buffer, copy length, and
+    /// whether the upload source is an unpooled buffer dedicated to this copy
+    /// (`arena.is_none()`).
+    pub(crate) fn into_resources(self) -> (ID3D12Resource, ID3D12Resource, u64, bool) {
+        debug_assert!(self.pin.is_none(), "QueuedCopy::into_resources called before unpin");
+        (self.copy.to, self.copy.from, self.copy.len, self.arena.is_none())
+    }
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped

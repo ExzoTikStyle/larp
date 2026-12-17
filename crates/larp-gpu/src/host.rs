@@ -2776,7 +2776,7 @@ trait ReleasePayload: Send {
 
     /// What dropping it gives back, asked once its submission has finished
     /// ([`bury_within`]).
-    fn gives_back(&self) -> GivesBack {
+    fn gives_back(&mut self) -> GivesBack {
         GivesBack::AsRetired
     }
 }
@@ -2789,6 +2789,8 @@ enum GivesBack {
     Nothing,
     /// So many bytes (0: not known).
     Bytes(usize),
+    /// Batched payload shrunk in-place after dropping shared references.
+    Remaining { entries: usize, bytes: usize },
 }
 
 impl<T: Send> ReleasePayload for [T; 1] {}
@@ -2797,8 +2799,78 @@ impl<T: Send> ReleasePayload for [T; 1] {}
 struct Reference(ID3D12Resource);
 
 impl ReleasePayload for Reference {
-    fn gives_back(&self) -> GivesBack {
+    fn gives_back(&mut self) -> GivesBack {
         gives_back(&self.0)
+    }
+}
+
+/// Drops elements of `items` in order whose `check` reports [`GivesBack::Nothing`],
+/// keeping only sole-owner elements and summing their byte charge so the last
+/// duplicate reference in a batch observes itself as the sole owner.
+fn filter_shared_batch<T>(items: &mut Vec<T>, mut check: impl FnMut(&T) -> GivesBack) -> GivesBack {
+    let mut kept = Vec::new();
+    let mut bytes = 0usize;
+    for item in std::mem::take(items) {
+        let charge = match check(&item) {
+            GivesBack::Nothing => {
+                drop(item);
+                continue;
+            }
+            GivesBack::Bytes(0) => UNKNOWN_ENTRY_BYTES,
+            // Clamp each surviving item individually so small items never erase an
+            // unknown/large item's charge when `reaper_entry_charge` sums the batch.
+            GivesBack::Bytes(b) => b.max(MIN_ENTRY_BYTES),
+            GivesBack::AsRetired => UNKNOWN_ENTRY_BYTES,
+            GivesBack::Remaining { entries, bytes } => reaper_entry_charge(entries, bytes).1,
+        };
+        bytes = bytes.saturating_add(charge);
+        kept.push(item);
+    }
+    if kept.is_empty() {
+        return GivesBack::Nothing;
+    }
+    *items = kept;
+    GivesBack::Remaining {
+        entries: items.len(),
+        bytes,
+    }
+}
+
+/// Batched references to host resources ([`retire_references`]).
+struct SharedResources(Vec<ID3D12Resource>);
+
+impl ReleasePayload for SharedResources {
+    fn take_prefix(&mut self, count: usize) -> Option<Box<dyn ReleasePayload>> {
+        // Post-filter order no longer matters for shared refs; split from the back
+        // to avoid O(N) tail shifting under `REAPER_PENDING_TIMESTAMPS`.
+        let keep = self.0.len().saturating_sub(count);
+        Some(Box::new(Self(self.0.split_off(keep))))
+    }
+
+    fn gives_back(&mut self) -> GivesBack {
+        filter_shared_batch(&mut self.0, gives_back)
+    }
+}
+
+/// Batched `Arc<Shadow>` retirements ([`retire_shadow_refs`]).
+struct SharedShadows(Vec<std::sync::Arc<crate::shadow::Shadow>>);
+
+impl ReleasePayload for SharedShadows {
+    fn take_prefix(&mut self, count: usize) -> Option<Box<dyn ReleasePayload>> {
+        // Post-filter order no longer matters for shared refs; split from the back
+        // to avoid O(N) tail shifting under `REAPER_PENDING_TIMESTAMPS`.
+        let keep = self.0.len().saturating_sub(count);
+        Some(Box::new(Self(self.0.split_off(keep))))
+    }
+
+    fn gives_back(&mut self) -> GivesBack {
+        filter_shared_batch(&mut self.0, |shadow| {
+            if std::sync::Arc::strong_count(shadow) > 1 {
+                GivesBack::Nothing
+            } else {
+                gives_back(&shadow.buffer)
+            }
+        })
     }
 }
 
@@ -2931,6 +3003,29 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
 /// resource's size, the others are dropped where they are found.
 pub(crate) fn retire_reference(resource: ID3D12Resource) {
     retire_release_payload(1, 0, Reference(resource));
+}
+
+/// Batched variant of [`retire_reference`]: drops shared references in order at
+/// landing and forwards only remaining sole-owner resources with their real
+/// allocation bytes to the reaper.
+pub(crate) fn retire_references(resources: Vec<ID3D12Resource>) {
+    if resources.is_empty() {
+        return;
+    }
+    retire_release_payload(resources.len(), 0, SharedResources(resources));
+}
+
+/// Batched shadow retirement: drops shared `Arc<Shadow>` holders at landing
+/// and forwards only sole-owner shadows with their buffer's byte size.
+///
+/// Precondition: [`SharedShadows::gives_back`] inspects only `&shadow.buffer`,
+/// so callers must only pass shadows without independent `Shadow::card` or
+/// `Shadow::lines` ownership (such as `owned_sends`).
+fn retire_shadow_refs(shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+    if shadows.is_empty() {
+        return;
+    }
+    retire_release_payload(shadows.len(), 0, SharedShadows(shadows));
 }
 
 /// Retire a release-only batch after in-flight submissions, charging each item to the reaper.
@@ -3173,6 +3268,11 @@ fn bury_within(finished: u64, byte_limit: usize) {
                 GivesBack::AsRetired => true,
                 GivesBack::Nothing => false,
                 GivesBack::Bytes(bytes) => {
+                    entry.bytes = bytes;
+                    true
+                }
+                GivesBack::Remaining { entries, bytes } => {
+                    entry.entries = entries;
                     entry.bytes = bytes;
                     true
                 }
@@ -14996,13 +15096,25 @@ impl Host {
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
-            // The pieces are retired as they are, each with the buffer it
-            // wrote and its upload buffer: an arena's reference does not
-            // hold up its reuse (`crate::pieces::take`).
+            // The pieces' shared destination/ring buffers are retired via reference
+            // checks so only sole-owner resources charge reaper budget, while
+            // per-copy upload buffers and shadows keep their own byte accounting.
             let mut retired_bytes: usize = 0;
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            let mut piece_refs: Vec<ID3D12Resource> =
+                Vec::with_capacity(pieces.len().saturating_mul(2));
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
                 Vec::with_capacity(up.len());
+            for piece in pieces {
+                let (to, from, len, own_upload) = piece.into_resources();
+                piece_refs.push(to);
+                if own_upload {
+                    retired_bytes = retired_bytes.saturating_add(len as usize);
+                    retired_up.push(from);
+                } else {
+                    piece_refs.push(from);
+                }
+            }
             for send in up {
                 if send.own_buffer() {
                     retired_bytes = retired_bytes.saturating_add(send.len as usize);
@@ -15018,19 +15130,11 @@ impl Host {
                     }
                 }
             }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                // A copy length does not bound the destination or shadow backing.
-                let bytes = if pieces.is_empty() && retired_shadows.is_empty() {
-                    retired_bytes
-                } else {
-                    0
-                };
-                retire_release_payload(
-                    pieces.len() + retired_up.len() + retired_shadows.len(),
-                    bytes,
-                    (pieces.into_iter(), retired_up.into_iter(), retired_shadows.into_iter()),
-                );
+            if !retired_up.is_empty() {
+                retire_release_many(retired_up.len(), retired_bytes, retired_up);
             }
+            retire_references(piece_refs);
+            retire_shadow_refs(retired_shadows);
         }
         if owned.is_empty() {
             return;
@@ -27260,7 +27364,7 @@ mod execute_own_retirement_tests {
         const SIZE: usize = 8 * 1024 * 1024;
         struct Shared(Arc<CountDrop>);
         impl ReleasePayload for Shared {
-            fn gives_back(&self) -> GivesBack {
+            fn gives_back(&mut self) -> GivesBack {
                 if Arc::strong_count(&self.0) > 1 { GivesBack::Nothing } else { GivesBack::Bytes(SIZE) }
             }
         }
@@ -27296,6 +27400,341 @@ mod execute_own_retirement_tests {
         assert_eq!(stats.queued_entries, 2);
         assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + SIZE);
         assert_eq!((ended.load(Ordering::SeqCst), held.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    struct FilteredTestBatch {
+        items: Vec<(Arc<CountDrop>, usize)>,
+    }
+
+    impl ReleasePayload for FilteredTestBatch {
+        fn take_prefix(&mut self, count: usize) -> Option<Box<dyn ReleasePayload>> {
+            let keep = self.items.len().saturating_sub(count);
+            Some(Box::new(Self {
+                items: self.items.split_off(keep),
+            }))
+        }
+
+        fn gives_back(&mut self) -> GivesBack {
+            filter_shared_batch(&mut self.items, |(arc, size)| {
+                if Arc::strong_count(arc) > 1 {
+                    GivesBack::Nothing
+                } else {
+                    GivesBack::Bytes(*size)
+                }
+            })
+        }
+    }
+
+    /// A batched shared-ref release containing more than
+    /// `REAPER_RELAY_BYTE_LIMIT / UNKNOWN_ENTRY_BYTES` shared references plus a
+    /// few sole-owner buffers drops all shared references at landing, charges
+    /// only the surviving sole-owner byte total, and triggers zero inline drops.
+    #[test]
+    fn a_filtered_shared_batch_avoids_reaper_overflow_and_charges_remaining_bytes() {
+        const SHARED: usize = REAPER_RELAY_BYTE_LIMIT / UNKNOWN_ENTRY_BYTES + 44;
+        const SOLE_SIZE: usize = 4 * 1024 * 1024;
+
+        let _state = StateGuard::enter(562, 562);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let no_room_before = REAPER_NO_ROOM.load(Ordering::Relaxed);
+        let kept_drops = Arc::new(AtomicUsize::new(0));
+        let sole_drops = Arc::new(AtomicUsize::new(0));
+        let kept = Arc::new(CountDrop(kept_drops.clone()));
+        let mut batch = Vec::with_capacity(SHARED + 2);
+        for _ in 0..SHARED {
+            batch.push((kept.clone(), SOLE_SIZE));
+        }
+        batch.push((Arc::new(CountDrop(sole_drops.clone())), SOLE_SIZE));
+        batch.push((Arc::new(CountDrop(sole_drops.clone())), SOLE_SIZE));
+
+        STARTED.store(563, Ordering::SeqCst);
+        retire_release_payload(batch.len(), 0, FilteredTestBatch { items: batch });
+        FINISHED.store(563, Ordering::SeqCst);
+        bury_within(563, REAPER_RELAY_BYTE_LIMIT);
+        let stats = reaper_stats();
+        let no_room_delta = REAPER_NO_ROOM.load(Ordering::Relaxed) - no_room_before;
+        let landed = (
+            kept_drops.load(Ordering::SeqCst),
+            sole_drops.load(Ordering::SeqCst),
+            Arc::strong_count(&kept),
+        );
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(no_room_delta, 0);
+        assert_eq!(landed, (0, 0, 1));
+        assert_eq!(stats.queued_entries, 3);
+        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + 2 * SOLE_SIZE);
+        assert_eq!(sole_drops.load(Ordering::SeqCst), 2);
+    }
+
+    /// Duplicate references to the same object inside a single filtered batch
+    /// are dropped in order so the last duplicate observes sole ownership and
+    /// is handed to the reaper with the object's byte size.
+    #[test]
+    fn duplicate_shared_refs_in_one_batch_drop_earlier_and_forward_final_owner() {
+        const SIZE: usize = 4 * 1024 * 1024;
+
+        let _state = StateGuard::enter(564, 564);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let ended = Arc::new(AtomicUsize::new(0));
+        let held_drops = Arc::new(AtomicUsize::new(0));
+        let three = Arc::new(CountDrop(ended.clone()));
+        let kept = Arc::new(CountDrop(held_drops.clone()));
+        let items = vec![
+            (three.clone(), SIZE),
+            (three.clone(), SIZE),
+            (kept.clone(), SIZE),
+            (three, SIZE),
+        ];
+
+        STARTED.store(565, Ordering::SeqCst);
+        retire_release_payload(items.len(), 0, FilteredTestBatch { items });
+        FINISHED.store(565, Ordering::SeqCst);
+        bury_within(565, REAPER_RELAY_BYTE_LIMIT);
+        let stats = reaper_stats();
+        let landed = (
+            ended.load(Ordering::SeqCst),
+            held_drops.load(Ordering::SeqCst),
+            Arc::strong_count(&kept),
+        );
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(landed, (0, 0, 1));
+        assert_eq!(stats.queued_entries, 2);
+        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + SIZE);
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+    }
+
+    /// Mixed sized and unknown (`Bytes(0)`) sole-owner entries in one filtered
+    /// batch preserve both the sized total and `UNKNOWN_ENTRY_BYTES` charges.
+    #[test]
+    fn filtered_batch_mixed_sized_and_unknown_items_charges_combined_bytes() {
+        const SIZE: usize = 4 * 1024 * 1024;
+
+        let _state = StateGuard::enter(566, 566);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let kept = Arc::new(CountDrop(drops.clone()));
+        let items = vec![
+            (kept.clone(), SIZE),
+            (Arc::new(CountDrop(drops.clone())), SIZE),
+            (Arc::new(CountDrop(drops.clone())), 0),
+        ];
+
+        STARTED.store(567, Ordering::SeqCst);
+        retire_release_payload(items.len(), 0, FilteredTestBatch { items });
+        FINISHED.store(567, Ordering::SeqCst);
+        bury_within(567, REAPER_RELAY_BYTE_LIMIT);
+        let stats = reaper_stats();
+        let landed = (drops.load(Ordering::SeqCst), Arc::strong_count(&kept));
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(landed, (0, 1));
+        assert_eq!(stats.queued_entries, 3);
+        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + SIZE + UNKNOWN_ENTRY_BYTES);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    /// Partial admission on a filtered batch splits surviving sole-owner items
+    /// via `take_prefix`, offloading only the fitting prefix and dropping the
+    /// excess tail inline.
+    #[test]
+    fn filtered_batch_take_prefix_splits_surviving_items_for_partial_admission() {
+        const PREFIX_CAP: usize = REAPER_ENTRY_BUDGET - 4;
+        const SURVIVING: usize = 6;
+        const ITEM_SIZE: usize = 64 * 1024;
+
+        let _state = StateGuard::enter(568, 568);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let prefill_drops = Arc::new(AtomicUsize::new(0));
+        let prefill: Vec<CountDrop> = (0..(PREFIX_CAP - 1))
+            .map(|_| CountDrop(prefill_drops.clone()))
+            .collect();
+        reap_now(MIN_ENTRY_BYTES * prefill.len(), prefill);
+        let pre_stats = reaper_stats();
+
+        let no_room_before = REAPER_NO_ROOM.load(Ordering::Relaxed);
+        let sole_drops = Arc::new(AtomicUsize::new(0));
+        let kept_drops = Arc::new(AtomicUsize::new(0));
+        let kept = Arc::new(CountDrop(kept_drops.clone()));
+        let mut items = vec![(kept.clone(), ITEM_SIZE); 4];
+        for _ in 0..SURVIVING {
+            items.push((Arc::new(CountDrop(sole_drops.clone())), ITEM_SIZE));
+        }
+
+        STARTED.store(569, Ordering::SeqCst);
+        retire_release_payload(items.len(), 0, FilteredTestBatch { items });
+        FINISHED.store(569, Ordering::SeqCst);
+        bury_within(569, REAPER_RELAY_BYTE_LIMIT);
+        let stats = reaper_stats();
+        let no_room_delta = REAPER_NO_ROOM.load(Ordering::Relaxed) - no_room_before;
+        let inline_after_bury = sole_drops.load(Ordering::SeqCst);
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(pre_stats.queued_entries, PREFIX_CAP);
+        assert_eq!(stats.queued_entries, REAPER_ENTRY_BUDGET);
+        assert_eq!(stats.accounted_bytes, pre_stats.accounted_bytes + SURVIVING * ITEM_SIZE);
+        assert_eq!(no_room_delta, (SURVIVING - 4) as u64);
+        assert_eq!(inline_after_bury, SURVIVING - 4);
+        assert_eq!(sole_drops.load(Ordering::SeqCst), SURVIVING);
+        assert_eq!(kept_drops.load(Ordering::SeqCst), 0);
+        drop(kept);
+        assert_eq!(kept_drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// Mixing an unknown (`Bytes(0)`) sole-owner item with many tiny
+    /// `< MIN_ENTRY_BYTES` items preserves both the `UNKNOWN_ENTRY_BYTES` charge
+    /// and per-item `MIN_ENTRY_BYTES` floors.
+    #[test]
+    fn filtered_batch_preserves_unknown_charge_with_many_tiny_items() {
+        const TINY: usize = 300;
+
+        let _state = StateGuard::enter(570, 570);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut items = Vec::with_capacity(TINY + 1);
+        items.push((Arc::new(CountDrop(drops.clone())), 0));
+        for _ in 0..TINY {
+            items.push((Arc::new(CountDrop(drops.clone())), 1));
+        }
+
+        STARTED.store(571, Ordering::SeqCst);
+        retire_release_payload(items.len(), 0, FilteredTestBatch { items });
+        FINISHED.store(571, Ordering::SeqCst);
+        bury_within(571, REAPER_RELAY_BYTE_LIMIT);
+        let stats = reaper_stats();
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(stats.queued_entries, 1 + 1 + TINY);
+        assert_eq!(
+            stats.accounted_bytes,
+            MIN_ENTRY_BYTES + UNKNOWN_ENTRY_BYTES + TINY * MIN_ENTRY_BYTES
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), TINY + 1);
+    }
+
+    /// Mixing a large sole-owner resource with many tiny `< MIN_ENTRY_BYTES`
+    /// items preserves both the large resource charge and per-item floors.
+    #[test]
+    fn filtered_batch_preserves_large_charge_with_many_tiny_items() {
+        const LARGE: usize = 4 * 1024 * 1024;
+        const TINY: usize = 1200;
+
+        let _state = StateGuard::enter(572, 572);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut items = Vec::with_capacity(TINY + 1);
+        items.push((Arc::new(CountDrop(drops.clone())), LARGE));
+        for _ in 0..TINY {
+            items.push((Arc::new(CountDrop(drops.clone())), 1));
+        }
+
+        STARTED.store(573, Ordering::SeqCst);
+        retire_release_payload(items.len(), 0, FilteredTestBatch { items });
+        FINISHED.store(573, Ordering::SeqCst);
+        bury_within(573, REAPER_RELAY_BYTE_LIMIT);
+        let stats = reaper_stats();
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(stats.queued_entries, 1 + 1 + TINY);
+        assert_eq!(
+            stats.accounted_bytes,
+            MIN_ENTRY_BYTES + LARGE + TINY * MIN_ENTRY_BYTES
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), TINY + 1);
+    }
+
+    /// An all-shared filtered batch returns `GivesBack::Nothing`, drops every
+    /// reference at landing, and charges nothing to the reaper.
+    #[test]
+    fn all_shared_filtered_batch_drops_inline_without_charging_reaper() {
+        const SHARED: usize = 32;
+
+        let _state = StateGuard::enter(574, 574);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let no_room_before = REAPER_NO_ROOM.load(Ordering::Relaxed);
+        let kept_drops = Arc::new(AtomicUsize::new(0));
+        let kept = Arc::new(CountDrop(kept_drops.clone()));
+        let items = vec![(kept.clone(), 4 * 1024 * 1024); SHARED];
+
+        STARTED.store(575, Ordering::SeqCst);
+        retire_release_payload(items.len(), 0, FilteredTestBatch { items });
+        FINISHED.store(575, Ordering::SeqCst);
+        bury_within(575, REAPER_RELAY_BYTE_LIMIT);
+        let stats = reaper_stats();
+        let no_room_delta = REAPER_NO_ROOM.load(Ordering::Relaxed) - no_room_before;
+        let landed = (kept_drops.load(Ordering::SeqCst), Arc::strong_count(&kept));
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(no_room_delta, 0);
+        assert_eq!(stats.queued_entries, 1);
+        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES);
+        assert_eq!(landed, (0, 1));
+        drop(kept);
+        assert_eq!(kept_drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]

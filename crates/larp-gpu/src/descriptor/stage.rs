@@ -276,7 +276,7 @@ impl Drop for Staged {
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
-            crate::host::retire_release(0, resource);
+            crate::host::retire_reference(resource);
         }
     }
 }
@@ -480,9 +480,7 @@ impl Drop for Ended {
         }
         drop(framed);
         // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire_release(0, resource);
-        }
+        crate::host::retire_references(resources);
     }
 }
 
