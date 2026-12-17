@@ -1,0 +1,12 @@
+# Mutable release asset SHA-256 digests, tab-separated: tag, asset name, sha256:<hex>
+# Only releases in this repository are recorded; do not copy historical larpcity/larp checksums.
+# Checked by .github/workflows/release-integrity.yml; CODEOWNERS tier 1.
+v1.4-rc.2	larp-v1.4-amd-rc.2-windows-amd-FULL.zip	sha256:3d5e12e815942e8edc0cfa50e3d06659b2183716614f5dcc9f4027f0a7a693e3
+v1.4-rc.2	larp-v1.4-amd-rc.2-windows-amd-UPDATE.zip	sha256:14bed0f1daae70a658be54e6a25a593f374957e06e08dd31131cb6fdb1706903
+v1.4-rc.2	larp-v1.4-arc-rc.2-windows-arc-FULL.zip	sha256:ffaec706610240b86dc30b062075db09a5fbdd2e3352b44339708c25ee971c2f
+v1.4-rc.2	larp-v1.4-arc-rc.2-windows-arc-UPDATE.zip	sha256:3f77c55d91ba0d3698f73a400459707dd8fb2efb065a8d35ae8b1996c1554cfb
+v1.4-rc.2	larp-v1.4-linux-rc.2-linux-FULL.zip	sha256:d3df5058ca8df0387f4a7461ef7d4fcc7b65b81dbc4b48c875b58eebc16f69ca
+v1.4-rc.2	larp-v1.4-linux-rc.2-linux-UPDATE.zip	sha256:6d46ed3fc9b9442381ceeac0c6898155c5e032130016a0a7411cc163eaac9496
+v1.4-rc.2	larp-v1.4-rc.2-windows-FULL.zip	sha256:b266771fcb105b33cb9ba7991fe73557fb79d28e9d4ce97e528fdff8c3800e37
+v1.4-rc.2	larp-v1.4-rc.2-windows-UPDATE.zip	sha256:66fab477abaa90ba683d9ea4a7382b35713ee6374a85c7f6484d4029890df8b7
+v1.4-rc.2	SHA256SUMS.txt	sha256:397fd804e9e681dc1ed0951e1b3086ffb3751706d9949304fdff177fef202b5c

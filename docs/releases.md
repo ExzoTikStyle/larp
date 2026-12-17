@@ -1,6 +1,6 @@
 # Releases — which one do I download?
 
-**LarpCity** releases are on [GitHub](https://github.com/larpcitybackup/larp/releases). Current LarpCity builds show `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`). Builds of CNF's original `larp` and of other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...) are published by their own projects, not here.
+**LarpCity** releases are on [GitHub](https://github.com/larpcity/larp/releases) and mirrored (same files) on the [LarpCity mirror on Codeberg](https://codeberg.org/gamingwithhomie/larp/releases). Current LarpCity builds show `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`). Builds of CNF's original `larp` and of other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...) are published by their own projects, not here.
 
 ## Channels
 
@@ -23,28 +23,13 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 | `larp-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
 | `larp-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`; from v1.4.0 the Windows NVIDIA package also has `bin\streamline\`, NVIDIA's signed Streamline DLLs with their licence texts, in the FULL and the UPDATE zip). **It is LarpCity's own complete package: no CNF base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
-
-## Linux ZIP executable permissions
-
-When preparing Linux release assets on Windows, inspect both the **FULL** and **UPDATE** ZIPs: an UPDATE archive can also contain `linux/**/*.sh` entries. For each archive that contains at least one Linux shell script, repair and verify its ZIP metadata before uploading. The helper deliberately rejects archives with no Linux shell scripts, so skip it for archives that contain none:
-
-```sh
-python tools/release/fix_linux_zip_permissions.py path/to/linux-FULL.zip --fix
-python tools/release/fix_linux_zip_permissions.py path/to/linux-FULL.zip --check
-python tools/release/fix_linux_zip_permissions.py path/to/linux-UPDATE.zip --fix
-python tools/release/fix_linux_zip_permissions.py path/to/linux-UPDATE.zip --check
-```
-
-The repair is atomic and changes only the ZIP metadata for Linux shell scripts. The check command should pass before the asset is published. It refuses Unix symlink or special-file `.sh` entries and unsafe absolute, drive-qualified, or parent-traversal ZIP member paths without modifying the archive, and ignores directory entries ending in `.sh/`.
+The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **It is LarpCity's own complete package: no CNF base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
 
 ## Updating without recompiling shaders
 
-To use a FULL zip, extract it to a new folder and copy `data\` and `game-dir.txt` from the old folder (also copy `cache\` if you point `LARP_CACHE_DIR` at it). On Windows, when launchers leave `LARP_CACHE_DIR` unset, the default cache lives beside the configured game folder in `<game-dir-name>.larp-cache` (falling back to `%LOCALAPPDATA%\larp\cache` when unavailable or read-only), not inside the Larp package. An earlier package-local `cache\` folder is left untouched and is not migrated automatically; run `larp.exe config` to inspect the active cache path actually in use. To reuse an older cache, either set `LARP_CACHE_DIR` to its existing location or copy its contents into that effective cache directory; otherwise the first launch after updating to this default starts from an empty cache and recompiles every shader and pipeline once, matching a **FULL** cache rebuild.
+Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
 
-To update an existing installation, close Larp and open the UPDATE zip. If the zip includes the complete `Larp\bin\shader-replace\` folder, move the installed `bin\shader-replace\` folder to a backup outside `bin\` first. Then extract the entire UPDATE zip over the existing installation, including its new `shader-replace` folder. Overlaying the shader files alone can leave replacements retired by the new release. On Blackwell, keep the packaged `nvidia-od\` variants. If you use custom replacements, keep them in the backup until you verify compatibility with the new release.
-
-Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`<cache-dir>\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate the `pipelines` folder to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
+Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 
 **Release policy (from v1.3.0):** shader changes are no longer held back for "Cache: NONE" / "Cache: FULL" windows. Since v1.3.0 the shader cache key is scoped: each translated program is keyed only by the translator code it actually runs, so an update re-translates only what it changed. Shader PRs merge to `main` as they are ready, and every release's notes say roughly how many programs re-translate and how many pipelines rebuild on the first start. A minor version (`v1.X.0`) is used for changes that touch every pipeline (the root signature, static samplers) or the cache format. Every release still goes out as a pre-release first, is checked with the `larp translate --jobs 8` benchmark (no slowdown), and gets about a day of testing before it is marked Latest.
 
@@ -68,18 +53,12 @@ Re-translating is not the same as rebuilding pipelines: a pipeline is only rebui
 
 ## Verifying a download
 
-Release notes may list a SHA-256 for the archive, and GitHub shows a digest for each uploaded asset. Hash the downloaded archive before extracting it: the ZIP hash is not the hash of `bin\larp.exe` inside it.
+Every release lists the SHA-256 of its zips and of `bin\larp.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
 
-PowerShell:
+### Release integrity check (maintainers)
 
-```powershell
-Get-FileHash .\the-file.zip -Algorithm SHA256
-```
+Anyone with write access can edit a published mutable release, including replacing its assets. GitHub immutable releases cannot be changed and are skipped. The manifest records every asset SHA-256 for each mutable release in this repository. A changed, added or removed asset on a recorded release fails the check and opens or updates an issue. Assets the API returns no digest for are warning-only.
 
-Linux:
+Keep immutable releases enabled for new releases. If a release is published mutable, a release manager adds its lines to .github/release-checksums.txt in a PR to main. Generate tab-separated rows from this repository with: gh api "repos/larpcitybackup/larp/releases/tags/$TAG" --jq '.tag_name as $t | .assets[] | [$t, .name, .digest] | @tsv'
 
-```bash
-sha256sum the-file.zip
-```
-
-A matching hash proves the file is byte-identical to the published asset; it does not prove the build is free of bugs or malware.
+The manifest is repository-specific: do not copy historical checksums from larpcity/larp into this mirror. A mutable release without recorded lines is reported as unrecorded but does not fail the check. For an intended re-upload, update the corresponding manifest line after verification.

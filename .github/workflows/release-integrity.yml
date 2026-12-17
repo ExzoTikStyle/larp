@@ -1,0 +1,99 @@
+name: Release integrity
+
+# Anyone with write access can edit a published MUTABLE release, including replacing its zips.
+# GitHub immutable releases cannot be changed. Mutable releases are compared with the
+# repository-specific SHA-256 manifest; mismatches open or update an issue.
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  release:
+    types: [published, edited, deleted, prereleased, released]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: release-integrity
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: |
+            .github/release-checksums.txt
+            .github/scripts/compare-release-assets.sh
+            .github/scripts/test-release-integrity.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Test release integrity comparison
+        run: bash .github/scripts/test-release-integrity.sh
+
+      - name: Compare release assets with the recorded digests
+        id: cmp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # TAB-separated throughout, so an asset name with spaces stays one field.
+          grep -v '^#' .github/release-checksums.txt | grep -v '^[[:space:]]*$' | LC_ALL=C sort > expected.tsv
+          # Immutable releases (GitHub enforces that their assets never change) are skipped.
+          gh api --paginate "repos/$REPO/releases" \
+            --jq '.[] | select(.immutable != true) | . as $r | .assets[] | [$r.tag_name, .name, (.digest // ""), .uploader.login] | @tsv' \
+            | LC_ALL=C sort > live-all.tsv
+          bash .github/scripts/compare-release-assets.sh
+          {
+            echo "## Release integrity (mutable releases only)"
+            echo
+            if [ -s missing-or-changed.tsv ] || [ -s new-or-changed.tsv ]; then
+              echo "**Mismatch.** Recorded lines with no matching asset (removed or replaced):"
+              echo '```'; cat missing-or-changed.tsv; echo '```'
+              echo "Live assets with no matching recorded line (added or replaced), with uploader:"
+              echo '```'
+              awk -F'\t' 'FILENAME==ARGV[1]{k[$1 FS $2 FS $3]=1;next} (($1 FS $2 FS $3) in k)' new-or-changed.tsv live-all.tsv
+              echo '```'
+            else
+              echo "All recorded release assets match."
+            fi
+            if [ -s no-digest.tsv ]; then
+              echo
+              echo "Assets the API returned no digest for (not compared):"
+              echo '```'; cat no-digest.tsv; echo '```'
+            fi
+            if [ -s unrecorded-tags.txt ]; then
+              echo
+              echo "Mutable releases with no recorded digests (add their lines to \`.github/release-checksums.txt\`):"
+              sed 's/^/- /' unrecorded-tags.txt
+            fi
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -s missing-or-changed.tsv ] || [ -s new-or-changed.tsv ]; then
+            echo "mismatch=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "mismatch=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update an issue on mismatch
+        if: steps.cmp.outputs.mismatch == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Release integrity: a release asset changed"
+          { cat report.md; echo; echo "Run: $RUN_URL"; echo; echo "If this was an intended re-upload by a release manager, update \`.github/release-checksums.txt\` on main and close this issue. Otherwise, restore the original files and review who uploaded the new ones."; } > body.md
+          existing=$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "$REPO" --body-file body.md
+          else
+            gh issue create -R "$REPO" --title "$title" --body-file body.md
+          fi
+          exit 1
