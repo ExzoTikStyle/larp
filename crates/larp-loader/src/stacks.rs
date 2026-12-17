@@ -131,16 +131,19 @@ pub fn dump_stacks() {
             continue;
         }
         let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
+        // Format after resume so a slow pipe takes the stderr lock once per thread.
+        use std::fmt::Write;
+        let mut report = format!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
             name_of(thread),
             locate(start_of(thread))
         );
         for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+            let _ = write!(report, "\n    #{i:<2} {}", locate(pc as usize));
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
+        eprintln!("{report}");
     }
 }
 
