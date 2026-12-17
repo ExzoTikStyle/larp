@@ -566,6 +566,10 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     let from = queued.len();
     queued.extend(ops);
+    if from == queued.len() {
+        return;
+    }
+    let pressure = crate::commit_pressure::current();
     let mut last: Option<&Arc<Hosted>> = None;
     for op in &queued[from..] {
         let hosted = match op {
@@ -574,7 +578,7 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
         };
         // (A change's upload or copies and its showing name one texture.)
         if last.is_none_or(|l| !Arc::ptr_eq(l, hosted)) {
-            ahead(hosted);
+            ahead(hosted, pressure);
         }
         last = Some(hosted);
     }
@@ -589,32 +593,153 @@ const AHEAD_PLACES: usize = 16384;
 /// sooner than several woken for one each.
 const AHEAD_BACKLOG: usize = 16;
 
+/// Outcome of handing one texture to the `larp-mips-ahead` worker pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadEnqueue {
+    /// Queued for a worker (or no worker pool is running).
+    Queued,
+    /// Already settled before hand-over; no worker needed.
+    Settled,
+    /// Skipped before queuing because commit pressure is critical.
+    CriticalPressure,
+    /// Worker queue had no free slot; left to the drain (`AHEAD_NO_PLACE`).
+    NoPlace,
+}
+
+/// Reason a speculative mip-ahead job was skipped by a worker instead of
+/// making its texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadSkip {
+    CriticalPressure,
+    Dropped,
+    Settled,
+}
+
+/// Counts of speculative mip-ahead jobs skipped instead of making a texture,
+/// since the last periodic [`line`].
+struct AheadSkipCounters {
+    critical_enqueue: AtomicU64,
+    critical_worker: AtomicU64,
+    dropped: AtomicU64,
+    settled: AtomicU64,
+}
+
+/// Snapshot of [`AheadSkipCounters`] taken for one periodic report window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AheadSkips {
+    critical_enqueue: u64,
+    critical_worker: u64,
+    dropped: u64,
+    settled: u64,
+}
+
+impl AheadSkips {
+    fn critical_total(self) -> u64 {
+        self.critical_enqueue.saturating_add(self.critical_worker)
+    }
+
+    fn any(self) -> bool {
+        self.critical_enqueue > 0
+            || self.critical_worker > 0
+            || self.dropped > 0
+            || self.settled > 0
+    }
+}
+
+impl AheadSkipCounters {
+    const fn new() -> Self {
+        Self {
+            critical_enqueue: AtomicU64::new(0),
+            critical_worker: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            settled: AtomicU64::new(0),
+        }
+    }
+
+    fn record_enqueue_critical(&self) {
+        self.critical_enqueue.fetch_add(1, Relaxed);
+    }
+
+    fn record_worker_skip(&self, skip: AheadSkip) {
+        match skip {
+            AheadSkip::CriticalPressure => self.critical_worker.fetch_add(1, Relaxed),
+            AheadSkip::Dropped => self.dropped.fetch_add(1, Relaxed),
+            AheadSkip::Settled => self.settled.fetch_add(1, Relaxed),
+        };
+    }
+
+    fn take(&self) -> AheadSkips {
+        AheadSkips {
+            critical_enqueue: self.critical_enqueue.swap(0, Relaxed),
+            critical_worker: self.critical_worker.swap(0, Relaxed),
+            dropped: self.dropped.swap(0, Relaxed),
+            settled: self.settled.swap(0, Relaxed),
+        }
+    }
+}
+
+static AHEAD_SKIPS: AheadSkipCounters = AheadSkipCounters::new();
+
+fn ahead_allowed_under(pressure: crate::commit_pressure::CommitPressure) -> bool {
+    pressure != crate::commit_pressure::CommitPressure::Critical
+}
+
+fn enqueue_ahead<T>(
+    item: &Arc<T>,
+    settled: bool,
+    pressure: crate::commit_pressure::CommitPressure,
+    push: impl FnOnce(Weak<T>) -> bool,
+) -> AheadEnqueue {
+    if settled {
+        return AheadEnqueue::Settled;
+    }
+    if !ahead_allowed_under(pressure) {
+        return AheadEnqueue::CriticalPressure;
+    }
+    if push(Arc::downgrade(item)) {
+        AheadEnqueue::Queued
+    } else {
+        AheadEnqueue::NoPlace
+    }
+}
+
+fn record_ahead_enqueue(outcome: AheadEnqueue, skips: &AheadSkipCounters, no_place: Option<&AtomicU64>) {
+    match outcome {
+        AheadEnqueue::Queued | AheadEnqueue::Settled => {}
+        AheadEnqueue::CriticalPressure => skips.record_enqueue_critical(),
+        AheadEnqueue::NoPlace => {
+            if let Some(counter) = no_place {
+                counter.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
 /// Has the `larp-mips-ahead` worker pool make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
 /// made (`Host::mips_send`). Does not wait for a place in the workers'
 /// queue, nor for a worker to make anything: with no place left
-/// (diagnostics builds count the missed queue slot), or no pool, the drain
-/// makes it as
-/// before. The hand-over itself pushes onto a shared queue: it shares the
-/// queue mutex with workers' pops and wakes the pool's lead worker if that
-/// sleeps, or another past [`AHEAD_BACKLOG`], so it is short, not free. It is
-/// sent as a `Weak`, so a texture let go before a worker reaches it is not
-/// made and lives no longer.
+/// (diagnostics builds count the missed queue slot), under critical commit
+/// pressure (counted without bumping `AHEAD_NO_PLACE`), or with no pool, the
+/// drain makes it as before. The hand-over itself pushes onto a shared queue:
+/// it shares the queue mutex with workers' pops and wakes the pool's lead
+/// worker if that sleeps, or another past [`AHEAD_BACKLOG`], so it is short,
+/// not free. It is sent as a `Weak`, so a texture let go before a worker
+/// reaches it is not made and lives no longer.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
 /// the work queue mutex is leaf-only and used only for the hand-over. The
 /// workers take neither the handles' lock nor `OPS`: they hold no lock of
 /// this module while making a texture.
-fn ahead(hosted: &Arc<Hosted>) {
-    if hosted.settled() {
-        return;
-    }
-    if let Some(queue) = ahead_thread()
-        && !queue.push(Arc::downgrade(hosted))
-    {
-        #[cfg(feature = "diagnostics")]
-        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
-    }
+fn ahead(hosted: &Arc<Hosted>, pressure: crate::commit_pressure::CommitPressure) {
+    #[cfg(feature = "diagnostics")]
+    let no_place = Some(&AHEAD_NO_PLACE);
+    #[cfg(not(feature = "diagnostics"))]
+    let no_place = None;
+    let outcome = enqueue_ahead(hosted, hosted.settled(), pressure, |weak| {
+        ahead_thread().is_none_or(|queue| queue.push(weak))
+    });
+    record_ahead_enqueue(outcome, &AHEAD_SKIPS, no_place);
 }
 
 type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<Weak<Hosted>>>;
@@ -639,7 +764,14 @@ fn ahead_thread() -> Option<&'static AheadQueue> {
             AHEAD_BACKLOG,
             crate::host::frame_thread,
             |hosted: Weak<Hosted>| {
-                make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
+                if let Err(skip) = make_ahead_of(
+                    hosted,
+                    crate::commit_pressure::current(),
+                    Hosted::settled,
+                    Hosted::make_ahead,
+                ) {
+                    AHEAD_SKIPS.record_worker_skip(skip);
+                }
             },
         )
     })
@@ -660,15 +792,23 @@ pub(crate) fn ahead_no_place() -> u64 {
 }
 
 /// One texture for the worker pool that makes textures ahead: made with `make`
-/// if it still lives and `settled` says none made it yet. Whether `make`
-/// ran.
-fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
-    let Some(item) = item.upgrade() else { return false };
+/// if commit pressure is not critical, it still lives, and `settled` says none
+/// made it yet.
+fn make_ahead_of<T>(
+    item: Weak<T>,
+    pressure: crate::commit_pressure::CommitPressure,
+    settled: impl FnOnce(&T) -> bool,
+    make: impl FnOnce(&T),
+) -> Result<(), AheadSkip> {
+    if !ahead_allowed_under(pressure) {
+        return Err(AheadSkip::CriticalPressure);
+    }
+    let Some(item) = item.upgrade() else { return Err(AheadSkip::Dropped) };
     if settled(&item) {
-        return false;
+        return Err(AheadSkip::Settled);
     }
     make(&item);
-    true
+    Ok(())
 }
 
 /// What waits for the submission about to start, in order.
@@ -4411,11 +4551,30 @@ pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
 
+/// Formats the periodic mip-ahead skip line for [`line`] (`None` when nothing
+/// was skipped since the last report).
+fn ahead_skips_line(skips: AheadSkips) -> Option<String> {
+    if !skips.any() {
+        return None;
+    }
+    Some(format!(
+        "mip handles: mip-ahead skipped since the last line: {} jobs for critical commit pressure \
+         ({} before enqueue, {} on worker), {} dropped, {} already settled",
+        skips.critical_total(),
+        skips.critical_enqueue,
+        skips.critical_worker,
+        skips.dropped,
+        skips.settled,
+    ))
+}
+
 /// The periodic line, beside the allocator's (`crate::host`): in a
-/// diagnostics build the handles' counts per frame; in every build the
-/// premises found wrong since the start, when one of the counts moved since
-/// the line last said them.
+/// diagnostics build the handles' counts per frame and any worker mip-ahead
+/// skips; in every build mip-ahead skips caused by critical commit pressure
+/// and the premises found wrong since the start, when one of the counts moved
+/// since the line last said them.
 pub(crate) fn line(frames: f64) {
+    let ahead_skips = AHEAD_SKIPS.take();
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
@@ -4509,9 +4668,19 @@ pub(crate) fn line(frames: f64) {
                 stored - kept,
             );
         }
+        if ahead_skips.critical_total() == 0
+            && let Some(skip_line) = ahead_skips_line(ahead_skips)
+        {
+            tracing::debug!("{skip_line}");
+        }
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+    if ahead_skips.critical_total() > 0
+        && let Some(skip_line) = ahead_skips_line(ahead_skips)
+    {
+        tracing::info!("{skip_line}");
+    }
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -4527,35 +4696,81 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod make_ahead_tests {
     use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Weak};
 
-    use super::make_ahead_of;
+    use crate::commit_pressure::CommitPressure;
+
+    use super::{
+        AheadEnqueue, AheadSkip, AheadSkipCounters, AheadSkips, ahead_skips_line, enqueue_ahead, make_ahead_of,
+        record_ahead_enqueue,
+    };
 
     #[test]
     fn makes_a_live_unsettled_texture_once() {
         let live = Arc::new(5u32);
         let made = Cell::new(Vec::new());
-        let ran = make_ahead_of(&Arc::downgrade(&live), |_| false, |v| made.set(vec![*v]));
-        assert!(ran);
+        let ran = make_ahead_of(Arc::downgrade(&live), CommitPressure::Normal, |_| false, |v| made.set(vec![*v]));
+        assert_eq!(ran, Ok(()));
         assert_eq!(made.take(), vec![5]);
+
+        let calls = Cell::new(0);
+        let tight = make_ahead_of(
+            Arc::downgrade(&live),
+            CommitPressure::Tight,
+            |_| false,
+            |_| calls.set(calls.get() + 1),
+        );
+        assert_eq!(tight, Ok(()));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
     fn skips_a_texture_let_go_or_already_settled() {
         let calls = Cell::new(0);
+        let skips = AheadSkipCounters::new();
         // Let go before a worker reached it: not upgraded, not made.
         let gone = Arc::downgrade(&Arc::new(1u32));
-        assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
+        let err = make_ahead_of(gone, CommitPressure::Normal, |_| false, |_| calls.set(calls.get() + 1))
+            .expect_err("dropped target should skip");
+        assert_eq!(err, AheadSkip::Dropped);
+        skips.record_worker_skip(err);
+
         let never: Weak<u32> = Weak::new();
-        assert!(!make_ahead_of(&never, |_| false, |_| calls.set(calls.get() + 1)));
+        let err = make_ahead_of(never, CommitPressure::Normal, |_| false, |_| calls.set(calls.get() + 1))
+            .expect_err("empty weak should skip");
+        assert_eq!(err, AheadSkip::Dropped);
+        skips.record_worker_skip(err);
+
         // Made (or settled unmade) by another maker first.
         let settled = Arc::new(2u32);
-        assert!(!make_ahead_of(&Arc::downgrade(&settled), |_| true, |_| calls.set(calls.get() + 1)));
+        let err = make_ahead_of(
+            Arc::downgrade(&settled),
+            CommitPressure::Normal,
+            |_| true,
+            |_| calls.set(calls.get() + 1),
+        )
+        .expect_err("settled target should skip");
+        assert_eq!(err, AheadSkip::Settled);
+        skips.record_worker_skip(err);
         assert_eq!(calls.get(), 0);
-        // Positive control: the same calls on a live, unsettled one make it.
+
+        assert_eq!(
+            skips.take(),
+            AheadSkips { critical_enqueue: 0, critical_worker: 0, dropped: 2, settled: 1 },
+        );
+        assert_eq!(skips.take(), AheadSkips::default());
+
+        // Positive control: the same calls on a live, unsettled one make it under non-critical pressure.
         let live = Arc::new(3u32);
-        assert!(make_ahead_of(&Arc::downgrade(&live), |v| *v != 3, |_| calls.set(calls.get() + 1)));
-        assert_eq!(calls.get(), 1);
+        for pressure in [CommitPressure::Normal, CommitPressure::Tight] {
+            assert_eq!(
+                make_ahead_of(Arc::downgrade(&live), pressure, |v| *v != 3, |_| calls.set(calls.get() + 1)),
+                Ok(()),
+            );
+        }
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
@@ -4564,7 +4779,185 @@ mod make_ahead_tests {
         let weak = Arc::downgrade(&strong);
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
-        assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+        assert_eq!(
+            make_ahead_of(weak, CommitPressure::Normal, |_| false, |_| panic!("a texture let go is never made")),
+            Err(AheadSkip::Dropped),
+        );
+    }
+
+    #[test]
+    fn skips_under_critical_commit_pressure_without_touching_no_place_and_recovers() {
+        let live = Arc::new(9u32);
+        let skips = AheadSkipCounters::new();
+        let no_place = AtomicU64::new(0);
+
+        // Enqueue-side under Critical: unsettled target is skipped and counted without touching no_place.
+        let push_calls = Cell::new(0);
+        let outcome = enqueue_ahead(&live, false, CommitPressure::Critical, |_| {
+            push_calls.set(push_calls.get() + 1);
+            true
+        });
+        assert_eq!(outcome, AheadEnqueue::CriticalPressure);
+        assert_eq!(push_calls.get(), 0);
+        record_ahead_enqueue(outcome, &skips, Some(&no_place));
+        assert_eq!(no_place.load(Relaxed), 0);
+
+        // Decoy: already-settled target under Critical does not count as a pressure skip.
+        let settled_outcome = enqueue_ahead(&live, true, CommitPressure::Critical, |_| {
+            push_calls.set(push_calls.get() + 1);
+            true
+        });
+        assert_eq!(settled_outcome, AheadEnqueue::Settled);
+        assert_eq!(push_calls.get(), 0);
+        record_ahead_enqueue(settled_outcome, &skips, Some(&no_place));
+        assert_eq!(no_place.load(Relaxed), 0);
+
+        // Queue full under non-critical pressure increments no_place, not critical skips.
+        for pressure in [CommitPressure::Normal, CommitPressure::Tight] {
+            let full_outcome = enqueue_ahead(&live, false, pressure, |_| false);
+            assert_eq!(full_outcome, AheadEnqueue::NoPlace);
+            record_ahead_enqueue(full_outcome, &skips, Some(&no_place));
+        }
+        assert_eq!(no_place.load(Relaxed), 2);
+
+        // Worker-side under Critical: drops Weak before upgrade/settled/make and records worker skip.
+        let settled_checks = Cell::new(0);
+        let make_calls = Cell::new(0);
+        let worker_err = make_ahead_of(
+            Arc::downgrade(&live),
+            CommitPressure::Critical,
+            |_| {
+                settled_checks.set(settled_checks.get() + 1);
+                false
+            },
+            |_| make_calls.set(make_calls.get() + 1),
+        )
+        .expect_err("critical pressure must skip on worker");
+        assert_eq!(worker_err, AheadSkip::CriticalPressure);
+        assert_eq!(Arc::weak_count(&live), 0);
+        assert_eq!(settled_checks.get(), 0);
+        assert_eq!(make_calls.get(), 0);
+        skips.record_worker_skip(worker_err);
+
+        // Recovery under Tight and Normal: enqueues and runs make without incrementing skips or no_place.
+        let mut recovered = Vec::new();
+        for pressure in [CommitPressure::Tight, CommitPressure::Normal] {
+            let outcome = enqueue_ahead(&live, false, pressure, |weak| {
+                recovered.push(weak);
+                true
+            });
+            assert_eq!(outcome, AheadEnqueue::Queued);
+            record_ahead_enqueue(outcome, &skips, Some(&no_place));
+            let weak = recovered.pop().expect("job queued once pressure recovered");
+            assert_eq!(
+                make_ahead_of(weak, pressure, |_| false, |_| make_calls.set(make_calls.get() + 1)),
+                Ok(()),
+            );
+        }
+        assert_eq!(make_calls.get(), 2);
+        assert_eq!(no_place.load(Relaxed), 2);
+        assert_eq!(
+            skips.take(),
+            AheadSkips { critical_enqueue: 1, critical_worker: 1, dropped: 0, settled: 0 },
+        );
+    }
+
+    #[test]
+    fn critical_pressure_skip_releases_weak_ref_and_does_not_block_worker_queue() {
+        let item = Arc::new(11u32);
+        let skips = AheadSkipCounters::new();
+        let mut queue: VecDeque<Weak<u32>> = VecDeque::with_capacity(1);
+        let push_bounded = |queue: &mut VecDeque<Weak<u32>>, weak| {
+            if queue.len() >= 1 {
+                return false;
+            }
+            queue.push_back(weak);
+            true
+        };
+
+        assert_eq!(
+            enqueue_ahead(&item, false, CommitPressure::Normal, |weak| push_bounded(&mut queue, weak)),
+            AheadEnqueue::Queued,
+        );
+        assert_eq!(Arc::weak_count(&item), 1);
+        assert_eq!(
+            enqueue_ahead(&item, false, CommitPressure::Normal, |weak| push_bounded(&mut queue, weak)),
+            AheadEnqueue::NoPlace,
+        );
+
+        let queued = queue.pop_front().expect("queued job");
+        let calls = Cell::new(0);
+        let err = make_ahead_of(queued, CommitPressure::Critical, |_| false, |_| calls.set(calls.get() + 1))
+            .expect_err("critical pressure must skip queued job");
+        assert_eq!(err, AheadSkip::CriticalPressure);
+        skips.record_worker_skip(err);
+        assert_eq!(Arc::weak_count(&item), 0);
+        assert_eq!(calls.get(), 0);
+        assert!(queue.is_empty());
+
+        assert_eq!(
+            enqueue_ahead(&item, false, CommitPressure::Tight, |weak| push_bounded(&mut queue, weak)),
+            AheadEnqueue::Queued,
+        );
+        assert_eq!(Arc::weak_count(&item), 1);
+        let fresh = queue.pop_front().expect("queued fresh job");
+        assert_eq!(
+            make_ahead_of(fresh, CommitPressure::Tight, |_| false, |_| calls.set(calls.get() + 1)),
+            Ok(()),
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(Arc::weak_count(&item), 0);
+
+        assert_eq!(
+            enqueue_ahead(&item, true, CommitPressure::Normal, |_| {
+                panic!("settled texture should not be queued")
+            }),
+            AheadEnqueue::Settled,
+        );
+        assert_eq!(
+            skips.take(),
+            AheadSkips { critical_enqueue: 0, critical_worker: 1, dropped: 0, settled: 0 },
+        );
+    }
+
+    #[test]
+    fn ahead_skips_line_formats_counts_and_stays_quiet_when_empty() {
+        assert_eq!(ahead_skips_line(AheadSkips::default()), None);
+
+        let counters = AheadSkipCounters::new();
+        for _ in 0..3 {
+            counters.record_enqueue_critical();
+        }
+        for _ in 0..2 {
+            counters.record_worker_skip(AheadSkip::CriticalPressure);
+        }
+        for _ in 0..4 {
+            counters.record_worker_skip(AheadSkip::Dropped);
+        }
+        for _ in 0..5 {
+            counters.record_worker_skip(AheadSkip::Settled);
+        }
+
+        let snapshot = counters.take();
+        assert_eq!(snapshot.critical_total(), 5);
+        assert_eq!(
+            ahead_skips_line(snapshot).as_deref(),
+            Some(
+                "mip handles: mip-ahead skipped since the last line: 5 jobs for critical commit pressure \
+                 (3 before enqueue, 2 on worker), 4 dropped, 5 already settled"
+            ),
+        );
+        assert_eq!(ahead_skips_line(counters.take()), None);
+
+        let non_pressure = AheadSkips { critical_enqueue: 0, critical_worker: 0, dropped: 1, settled: 2 };
+        assert_eq!(non_pressure.critical_total(), 0);
+        assert_eq!(
+            ahead_skips_line(non_pressure).as_deref(),
+            Some(
+                "mip handles: mip-ahead skipped since the last line: 0 jobs for critical commit pressure \
+                 (0 before enqueue, 0 on worker), 1 dropped, 2 already settled"
+            ),
+        );
     }
 
     #[test]
