@@ -5819,8 +5819,11 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let is_amd = desc.as_ref().is_some_and(desc_amd);
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
@@ -5829,6 +5832,8 @@ fn create() -> windows::core::Result<Host> {
             let effective_wave = wave_override(
                 std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref(),
                 std::env::var("LARP_HOST_WAVE").ok().as_deref(),
+                std::env::var("LARP_MAX_WAVE").ok().as_deref(),
+                is_amd,
                 o1.WaveLaneCountMin,
                 o1.WaveLaneCountMax,
             );
@@ -5884,11 +5889,6 @@ fn create() -> windows::core::Result<Host> {
         let copy_fence: ID3D12Fence = step("creating the copy fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
         let event = step("creating the fence event", CreateEventW(None, false, false, None))?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
-        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
-        let is_amd = desc.as_ref().is_some_and(desc_amd);
         // The vendor of the adapter the device is on, by the device's own LUID: the same
         // on every path `create_host_device` makes it by (an adapter it picked, or the
         // default one when none was picked). Where that cannot be asked, what the pick
@@ -31618,7 +31618,7 @@ mod fatal_tests {
 
 #[cfg(test)]
 mod wave_override_tests {
-    use super::{parse_wave_override, wave_override};
+    use super::{amd_adapter, parse_wave_override, wave_override};
     use std::sync::{Arc, Mutex};
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Metadata};
@@ -31722,6 +31722,47 @@ mod wave_override_tests {
     }
 
     #[test]
+    fn wave32_capable_adapters_keep_their_maximum_without_an_override() {
+        let amd = amd_adapter(0x1002, "AMD Radeon");
+        assert_eq!(wave_override(None, None, None, amd, 32, 64), 64);
+        assert_eq!(wave_override(None, None, None, amd, 16, 64), 64);
+        assert_eq!(wave_override(None, None, None, amd, 32, 32), 32);
+        assert_eq!(wave_override(None, None, None, amd, 64, 64), 64);
+        assert_eq!(wave_override(None, None, None, amd, 8, 16), 16);
+        assert_eq!(wave_override(None, None, Some("32"), amd, 32, 64), 32);
+        for (vendor, name) in [
+            (0x10de, "NVIDIA"),
+            (0x8086, "Intel"),
+            (0x1002, "NVIDIA"),
+            (0x1002, "Intel"),
+        ] {
+            let other = amd_adapter(vendor, name);
+            assert_eq!(wave_override(None, None, None, other, 32, 64), 64);
+            assert_eq!(wave_override(None, None, Some("32"), other, 32, 64), 64);
+        }
+    }
+
+    #[test]
+    fn explicit_wave_overrides_win_on_amd_in_host_then_alias_then_donor_order() {
+        assert_eq!(wave_override(Some("64"), Some("32"), Some("32"), true, 32, 64), 64);
+        assert_eq!(wave_override(None, Some("64"), Some("32"), true, 32, 64), 64);
+        assert_eq!(wave_override(None, None, Some("64"), true, 32, 64), 64);
+        assert_eq!(wave_override(None, None, Some("32"), true, 32, 64), 32);
+    }
+
+    #[test]
+    fn an_unsupported_amd_wave_override_keeps_the_device_default() {
+        alone("an_unsupported_amd_wave_override_keeps_the_device_default", || {
+            let (wave, warns) = warned(|| wave_override(None, None, Some("32"), true, 64, 64));
+            assert_eq!(wave, 64);
+            assert_eq!(warns.len(), 1);
+            assert_eq!(warns[0].var, "LARP_MAX_WAVE");
+            assert_eq!(wave_override(None, None, Some("48"), true, 32, 64), 64);
+            assert_eq!(wave_override(Some("48"), None, Some("32"), true, 32, 64), 64);
+        });
+    }
+
+    #[test]
     fn an_in_range_power_of_two_is_accepted_verbatim() {
         assert_eq!(parse_wave_override(Some("32"), 1, 64), Some(32));
         assert_eq!(parse_wave_override(Some(" 16 "), 1, 64), Some(16));
@@ -31752,7 +31793,7 @@ mod wave_override_tests {
         alone("an_invalid_primary_warns_once_for_it_and_falls_back_to_the_maximum", || {
             // The alias is a valid 32, but the primary is set, so it is never
             // consulted: the run takes the adapter maximum and is told why.
-            let (wave, warns) = warned(|| wave_override(Some("48"), Some("32"), 32, 64));
+            let (wave, warns) = warned(|| wave_override(Some("48"), Some("32"), None, false, 32, 64));
             assert_eq!(wave, 64);
             assert_eq!(
                 warns,
@@ -31769,7 +31810,7 @@ mod wave_override_tests {
     #[test]
     fn an_invalid_alias_alone_warns_for_it() {
         alone("an_invalid_alias_alone_warns_for_it", || {
-            let (wave, warns) = warned(|| wave_override(None, Some("48"), 32, 64));
+            let (wave, warns) = warned(|| wave_override(None, Some("48"), None, false, 32, 64));
             assert_eq!(wave, 64);
             assert_eq!(
                 warns,
@@ -31789,8 +31830,8 @@ mod wave_override_tests {
             // The guard says the warning once per process: the second invalid
             // setting falls back to the maximum without a second warning.
             let (wave, warns) = warned(|| {
-                assert_eq!(wave_override(Some("48"), None, 32, 64), 64);
-                wave_override(Some("40"), None, 32, 64)
+                assert_eq!(wave_override(Some("48"), None, None, false, 32, 64), 64);
+                wave_override(Some("40"), None, None, false, 32, 64)
             });
             assert_eq!(wave, 64);
             assert_eq!(warns.len(), 1);
@@ -31808,21 +31849,20 @@ mod wave_override_tests {
 
     #[test]
     fn an_absent_override_does_not_warn() {
-        let (wave, warns) = warned(|| wave_override(None, None, 32, 64));
+        let (wave, warns) = warned(|| wave_override(None, None, None, false, 32, 64));
         assert_eq!(wave, 64);
         assert!(warns.is_empty());
     }
 
     #[test]
     fn a_valid_override_does_not_warn() {
-        let (wave, warns) = warned(|| wave_override(Some("32"), None, 32, 64));
+        let (wave, warns) = warned(|| wave_override(Some("32"), None, None, false, 32, 64));
         assert_eq!(wave, 32);
         assert!(warns.is_empty());
     }
 }
 
-/// The `LARP_HOST_MAX_WAVE` (or its `LARP_HOST_WAVE` alias) value as
-/// offered: a power of two within the adapter's wave range, else
+/// A wave override must be a power of two within the adapter's wave range, else
 /// `None` — the caller warns when the variable was set but invalid.
 fn parse_wave_override(value: Option<&str>, min: u32, max: u32) -> Option<u32> {
     value?
@@ -31832,18 +31872,23 @@ fn parse_wave_override(value: Option<&str>, min: u32, max: u32) -> Option<u32> {
         .filter(|&w| w >= min && w <= max && w.is_power_of_two())
 }
 
-/// The wave-lane override for this run: the `LARP_HOST_MAX_WAVE` value,
-/// else the `LARP_HOST_WAVE` alias, when one of them is set to a power of
-/// two within the adapter's wave range; otherwise the adapter maximum.
-/// When a variable was set but its value cannot be used, this warns once
-/// naming the variable, the value and the range.
-fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32) -> u32 {
-    let (name, raw) = match primary {
-        Some(value) => ("LARP_HOST_MAX_WAVE", value),
-        None => match alias {
-            Some(value) => ("LARP_HOST_WAVE", value),
-            None => return max,
-        },
+/// The host overrides take precedence over AMD's `LARP_MAX_WAVE` alias.
+/// A missing or invalid override keeps the device maximum, even on AMD
+/// adapters supporting both widths. An invalid value also warns once.
+fn wave_override(
+    primary: Option<&str>,
+    alias: Option<&str>,
+    amd_override: Option<&str>,
+    is_amd: bool,
+    min: u32,
+    max: u32,
+) -> u32 {
+    // Adapted from Nerr/larp-nerr (817ddfd7), GPL-3.0-or-later.
+    let (name, raw) = match (primary, alias, amd_override) {
+        (Some(value), _, _) => ("LARP_HOST_MAX_WAVE", value),
+        (_, Some(value), _) => ("LARP_HOST_WAVE", value),
+        (_, _, Some(value)) if is_amd => ("LARP_MAX_WAVE", value),
+        _ => return max,
     };
     match parse_wave_override(Some(raw), min, max) {
         Some(wave) => wave,

@@ -4900,8 +4900,9 @@ fn guard_for(asked: Option<bool>, x86_64: bool) -> bool {
 
 /// Worker threads that can be told apart by the guard, over the run.
 const MAX_SLOTS: usize = 128;
-/// Per worker slot: its compile crashed (set in the handler), where.
+/// Per worker slot: its compile crashed (set in the handler), how and where.
 static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+static FAULT_ACCESS: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -5019,44 +5020,92 @@ fn amdxc_range() -> Option<(u64, u64)> {
     }
 }
 
-/// The handler: a worker inside a compile read or wrote one of the first
-/// pages, at an instruction of `amdxc64.dll`. See [`guard_start`].
+/// Windows `ExceptionInformation[0]` access type for a read access violation.
+const ACCESS_VIOLATION_READ: usize = 0;
+/// Windows `ExceptionInformation[0]` access type for a write access violation.
+const ACCESS_VIOLATION_WRITE: usize = 1;
+/// Windows `ExceptionInformation[0]` access type for an execute (DEP) access violation.
+const ACCESS_VIOLATION_EXECUTE: usize = 8;
+/// Exclusive upper bound of the near-null low pages guarded on AMD compiler
+/// read or write faults.
+const GUARD_LOW_PAGE_LIMIT: usize = 0x1_0000;
+/// Documented RDNA2 `amdxc64.dll` indexed-null-write fault address.
+const GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR: usize = 0x2000_000c;
+
+/// Human-readable label for Windows `EXCEPTION_ACCESS_VIOLATION`
+/// `ExceptionInformation[0]`.
+fn fault_access_kind(access: usize) -> &'static str {
+    match access {
+        ACCESS_VIOLATION_READ => "read",
+        ACCESS_VIOLATION_WRITE => "write",
+        ACCESS_VIOLATION_EXECUTE => "execute",
+        _ => "unknown",
+    }
+}
+
+/// Parking a worker can strand driver locks. Inside `amdxc64.dll` on an active
+/// guarded worker slot, handle only:
+/// - near-null low-page reads or writes (`< 0x10000`, `ExceptionInformation[0]`
+///   is read `0` or write `1`; execute faults and unknown access kinds pass
+///   through), or
+/// - writes (`ExceptionInformation[0] == 1`) at the documented RDNA2
+///   indexed-null-write address (`0x2000000c`).
+///
+/// All other faults continue to the next handler.
+// Adapted from funkyraptorzz/funk-larp (7000d312), GPL-3.0-or-later.
+fn is_guarded_fault(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+    rip: u64,
+    amdxc: (u64, u64),
+    slot: usize,
+) -> bool {
+    if record.ExceptionCode != windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION
+        || record.NumberParameters < 2
+        || !(amdxc.0..amdxc.1).contains(&rip)
+        || slot >= MAX_SLOTS
+    {
+        return false;
+    }
+    let access = record.ExceptionInformation[0];
+    let addr = record.ExceptionInformation[1];
+    let near_null_data_access =
+        addr < GUARD_LOW_PAGE_LIMIT && matches!(access, ACCESS_VIOLATION_READ | ACCESS_VIOLATION_WRITE);
+    let rdna2_indexed_null_write = access == ACCESS_VIOLATION_WRITE && addr == GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR;
+    near_null_data_access || rdna2_indexed_null_write
+}
+
+/// Handles faults inside a worker's active compile. See [`guard_start`].
+///
+/// # Safety
+/// Windows must supply a live exception record and context for this call.
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
-    // SAFETY: the system passes a live record.
+    // SAFETY: Windows passes a live exception record and context to the handler.
     unsafe {
         let record = &*(*info).ExceptionRecord;
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || record.NumberParameters < 2
-            || record.ExceptionInformation[1] >= 0x10000
-        {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
         if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        // Only a fault of AMD's compiler itself: any other code's access
-        // violation is left to its own handlers (or to end the run).
         #[cfg(target_arch = "x86_64")]
-        {
-            let rip = (*(*info).ContextRecord).Rip;
-            if rip < AMDXC_BASE.load(Ordering::Relaxed) || rip >= AMDXC_END.load(Ordering::Acquire) {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-        }
+        let rip = (*(*info).ContextRecord).Rip;
+        #[cfg(not(target_arch = "x86_64"))]
+        let rip = 0;
+        // Acquire the range published by guard_start before reading its base.
+        let end = AMDXC_END.load(Ordering::Acquire);
+        let amdxc = (AMDXC_BASE.load(Ordering::Relaxed), end);
         let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
-        if slot >= MAX_SLOTS {
+        if !is_guarded_fault(record, rip, amdxc, slot) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
+        FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: the system passes a live context.
-        FAULT_RIP[slot].store((*(*info).ContextRecord).Rip, Ordering::Relaxed);
+        FAULT_RIP[slot].store(rip, Ordering::Relaxed);
+        // Release: pairs with the AcqRel swap in watch(), which then reads
+        // FAULT_ACCESS/FAULT_ADDR/FAULT_RIP in lost().
         CRASHED[slot].store(true, Ordering::Release);
         let event = CRASH_EVENT.load(Ordering::Acquire);
         if event != 0 {
@@ -5138,9 +5187,11 @@ fn lost(slot: usize) {
         return;
     };
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
+    let access = FAULT_ACCESS[slot].load(Ordering::Relaxed);
     tracing::error!(
         key = p.key,
         shaders = ?p.shaders,
+        access = format_args!("{} ({access})", fault_access_kind(access)),
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (LARP_COMPILER_GUARD is on)"
@@ -9168,7 +9219,94 @@ mod tests {
 
 #[cfg(test)]
 mod guard_and_glass_tests {
-    use super::{glass_skipped, guard_for};
+    use super::{MAX_SLOTS, fault_access_kind, glass_skipped, guard_for, is_guarded_fault};
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+    const AMDXC: (u64, u64) = (0x7ff0_0000_0000, 0x7ff0_0100_0000);
+
+    fn access_violation(access: usize, address: usize) -> EXCEPTION_RECORD {
+        let mut record = EXCEPTION_RECORD {
+            ExceptionCode: EXCEPTION_ACCESS_VIOLATION,
+            NumberParameters: 2,
+            ..Default::default()
+        };
+        record.ExceptionInformation[0] = access;
+        record.ExceptionInformation[1] = address;
+        record
+    }
+
+    #[test]
+    fn low_page_writes_and_rdna2_indexed_null_write_match_the_compiler_guard() {
+        let matches = |access, address| is_guarded_fault(&access_violation(access, address), AMDXC.0 + 0xd5aab0, AMDXC, 0);
+        // Documented guarded signatures: near-null low-page writes and RDNA2 indexed-null write.
+        assert!(matches(1, 0), "null write");
+        assert!(matches(1, 0xffff), "last low-page write");
+        assert!(matches(1, 0x2000_000c), "documented RDNA2 indexed-null write");
+
+        // Non-read/write access types on low pages and any non-write at 0x2000000c must pass through.
+        assert!(!matches(8, 8), "execution fault in low page");
+        assert!(!matches(2, 8), "unknown access type in low page");
+        assert!(!matches(0, 0x2000_000c), "read at documented RDNA2 address");
+        assert!(!matches(8, 0x2000_000c), "execution fault at documented RDNA2 address");
+        assert!(!matches(2, 0x2000_000c), "unknown access type at documented RDNA2 address");
+
+        // Unrelated addresses (including neighbors of both signatures and heap addresses) must pass through.
+        assert!(!matches(1, 0x1_0000), "first address outside the low pages");
+        assert!(!matches(1, 0x2000_0000), "page base of documented RDNA2 address");
+        assert!(!matches(1, 0x2000_000b), "byte before documented RDNA2 address");
+        assert!(!matches(1, 0x2000_000d), "byte after documented RDNA2 address");
+        assert!(!matches(1, 0x1234_5678), "unrelated heap write");
+        assert!(!matches(1, usize::MAX), "unrelated high write");
+    }
+
+    #[test]
+    fn near_null_reads_match_compiler_guard_and_exclude_execute_and_high_reads() {
+        let matches = |access, address| is_guarded_fault(&access_violation(access, address), AMDXC.0 + 0xd5aab0, AMDXC, 0);
+        // Near-null low-page reads must be caught just like near-null writes.
+        assert!(matches(0, 0), "null read");
+        assert!(matches(0, 8), "near-null read");
+        assert!(matches(0, 0xffff), "last low-page read");
+
+        // Execution faults, unknown access types, and reads outside the low pages must pass through.
+        assert!(!matches(8, 0), "execution fault at null");
+        assert!(!matches(8, 8), "execution fault in low page");
+        assert!(!matches(8, 0xffff), "execution fault at last low-page byte");
+        assert!(!matches(2, 8), "unknown access type in low page");
+        assert!(!matches(0, 0x1_0000), "first read outside the low pages");
+        assert!(!matches(0, 0x2000_000c), "read at documented RDNA2 address");
+        assert!(!matches(0, 0x1234_5678), "unrelated heap read");
+        assert!(!matches(0, usize::MAX), "unrelated high read");
+    }
+
+    #[test]
+    fn guarded_faults_require_an_access_violation_in_amdxc_on_a_guarded_worker() {
+        let rip = AMDXC.1 - 1;
+        for (access, addr) in [(0, 8), (1, 8), (1, 0x2000_000c)] {
+            let mut record = access_violation(access, addr);
+            assert!(is_guarded_fault(&record, AMDXC.0, AMDXC, 0), "access={access} addr={addr:#x} at module start");
+            assert!(is_guarded_fault(&record, rip, AMDXC, MAX_SLOTS - 1), "access={access} addr={addr:#x} at last valid slot");
+            assert!(!is_guarded_fault(&record, AMDXC.0 - 1, AMDXC, 0), "access={access} addr={addr:#x} RIP before amdxc");
+            assert!(!is_guarded_fault(&record, AMDXC.1, AMDXC, 0), "access={access} addr={addr:#x} RIP at amdxc end");
+            assert!(!is_guarded_fault(&record, rip, (0, 0), 0), "access={access} addr={addr:#x} empty amdxc range");
+            assert!(!is_guarded_fault(&record, rip, AMDXC, MAX_SLOTS), "access={access} addr={addr:#x} slot past max");
+            assert!(!is_guarded_fault(&record, rip, AMDXC, usize::MAX), "access={access} addr={addr:#x} non-worker thread");
+            record.ExceptionCode = EXCEPTION_BREAKPOINT;
+            assert!(!is_guarded_fault(&record, rip, AMDXC, 0), "access={access} addr={addr:#x} non-AV exception");
+            record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+            record.NumberParameters = 1;
+            assert!(!is_guarded_fault(&record, rip, AMDXC, 0), "access={access} addr={addr:#x} insufficient parameters");
+        }
+    }
+
+    #[test]
+    fn fault_access_kind_labels_windows_access_violation_codes() {
+        assert_eq!(fault_access_kind(0), "read");
+        assert_eq!(fault_access_kind(1), "write");
+        assert_eq!(fault_access_kind(8), "execute");
+        assert_eq!(fault_access_kind(2), "unknown");
+        assert_eq!(fault_access_kind(usize::MAX), "unknown");
+    }
 
     /// The guard: on x86_64 only, as the variable says, else as the AMD
     /// defaults say (off).
