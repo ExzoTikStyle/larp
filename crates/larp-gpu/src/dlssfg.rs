@@ -93,7 +93,8 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
@@ -3874,7 +3875,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(
+        c"DLSSG.ColorBuffersHDR",
+        u32::from(color_buffers_hdr(DXGI_FORMAT(e.pictures.made_for.2), crate::hdr::hdr_active())),
+    );
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -3898,6 +3902,21 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
 }
 
+/// Whether NGX's `DLSSG.ColorBuffersHDR` flag should be set for color
+/// buffers in `format`.
+///
+/// Half-float (`R16G16B16A16_FLOAT`) swap-chain pictures are scRGB HDR
+/// unconditionally. Ten-bit (`R10G10B10A2_UNORM`) pictures carry HDR10
+/// (PQ / BT.2020) only while the swap chain is presenting HDR10
+/// (`hdr10_active`); otherwise they are 10-bit SDR.
+fn color_buffers_hdr(format: DXGI_FORMAT, hdr10_active: bool) -> bool {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => true,
+        DXGI_FORMAT_R10G10B10A2_UNORM => hdr10_active,
+        _ => false,
+    }
+}
+
 /// Why a generation failed where NGX's evaluation returned the failure
 /// `result`.
 fn evaluation_failure(result: u32) -> String {
@@ -3911,6 +3930,42 @@ fn a_failed_evaluation_names_its_result() {
         evaluation_failure(0xBAD0_0005)
             .starts_with("an evaluation returned 0xbad00005 (InvalidParameter: ")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn color_buffers_hdr_tracks_scrgb_and_active_hdr10() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        DXGI_FORMAT_UNKNOWN,
+    };
+    let cases = [
+        // scRGB half-float is always HDR regardless of the HDR10 PQ swap-chain flag.
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, false, 1u32),
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, true, 1),
+        // 10-bit UNORM is HDR10 only when the swap chain is actively presenting PQ / BT.2020.
+        (DXGI_FORMAT_R10G10B10A2_UNORM, true, 1),
+        (DXGI_FORMAT_R10G10B10A2_UNORM, false, 0),
+        // 8-bit SDR and non-swapchain/typeless formats are never flagged as HDR, even if hdr10_active is true.
+        (DXGI_FORMAT_R8G8B8A8_UNORM, false, 0),
+        (DXGI_FORMAT_R8G8B8A8_UNORM, true, 0),
+        (DXGI_FORMAT_B8G8R8A8_UNORM, false, 0),
+        (DXGI_FORMAT_B8G8R8A8_UNORM, true, 0),
+        (DXGI_FORMAT_R10G10B10A2_TYPELESS, false, 0),
+        (DXGI_FORMAT_R10G10B10A2_TYPELESS, true, 0),
+        (DXGI_FORMAT_R16G16B16A16_TYPELESS, false, 0),
+        (DXGI_FORMAT_R16G16B16A16_TYPELESS, true, 0),
+        (DXGI_FORMAT_UNKNOWN, false, 0),
+        (DXGI_FORMAT_UNKNOWN, true, 0),
+    ];
+    for (format, hdr10_active, expected) in cases {
+        let actual = u32::from(color_buffers_hdr(format, hdr10_active));
+        assert_eq!(
+            actual, expected,
+            "DLSSG.ColorBuffersHDR mismatch for format {:?} with hdr10_active={hdr10_active}",
+            format
+        );
+    }
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
