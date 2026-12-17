@@ -596,7 +596,9 @@ larp_log_no_first_frame() {
   return 0
 }
 
-# The newest shader-fixed GE-Proton, sorted by its embedded build version.
+# The newest shader-fixed GE-Proton, sorted by its embedded build version,
+# skipping any candidate whose vkd3d-proton metadata reports an old translator
+# (larp_proton_translator_state == old).
 # When Steam library roots are supplied, search each root's
 # compatibilitytools.d plus the system-wide folder. With no arguments, search
 # the usual Steam roots plus the system-wide folder. Renamed folders work too.
@@ -619,6 +621,9 @@ larp_find_fixed_ge_proton() {
   roots+=("$system")
   while IFS=$'\t' read -r _ cand; do
     if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$cand"; then
+      if larp_proton_old_translator "$cand"; then
+        continue
+      fi
       printf '%s\n' "$cand"
       return 0
     fi

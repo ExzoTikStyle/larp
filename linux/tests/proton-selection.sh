@@ -677,6 +677,56 @@ printf '1796000000 GE-Proton11-17\n' >"$renamed_ge/version"
 check "NVIDIA: a renamed fixed GE in a secondary library preempts old Experimental" \
   "$(pick "$home" nvidia)" "$renamed_ge"
 
+find_fixed_ge() {
+  local home="$1"
+  shift
+  (
+    export HOME="$home"
+    export LARP_SYSTEM_COMPAT_TOOLS="$home/system-compat"
+    # shellcheck source=/dev/null
+    source "$COMMON"
+    larp_find_fixed_ge_proton "$@" || true
+  )
+}
+
+home="$(fake_empty_home)"
+ge18="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-18"
+ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17"
+ge16="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
+fake_proton "$ge18" fsr4
+vkd3d_version "$ge18" 5705
+check "fixed GE: skips GE-Proton11-18 whose vkd3d-proton reports old translator" \
+  "$(find_fixed_ge "$home")" ""
+fake_proton "$ge16" fsr4
+vkd3d_version "$ge16" 5706
+check "fixed GE: skips old GE-Proton11-18 and picks confirmed-fixed GE-Proton11-16" \
+  "$(find_fixed_ge "$home")" "$ge16"
+fake_proton "$ge17" fsr4
+check "fixed GE: skips old GE-Proton11-18 and picks newer GE-Proton11-17 with unknown translator metadata" \
+  "$(find_fixed_ge "$home")" "$ge17"
+mkdir -p "$ge17/files/lib/wine/vkd3d-proton"
+printf 'no-git-repo-info\n' >"$ge17/files/lib/wine/vkd3d-proton/version"
+check "fixed GE: skips old GE-Proton11-18 and picks GE-Proton11-17 with unrecognised translator metadata" \
+  "$(find_fixed_ge "$home")" "$ge17"
+check "fixed GE (explicit root): skips old GE-Proton11-18 and picks GE-Proton11-17" \
+  "$(find_fixed_ge "$home" "$home/.local/share/Steam")" "$ge17"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+vkd3d_version "$experimental" 5705
+ge18="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-18"
+ge16="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
+fake_proton "$ge18" fsr4
+vkd3d_version "$ge18" 5705
+check "NVIDIA: old-translator GE-Proton11-18 does not preempt old Experimental" \
+  "$(pick "$home" nvidia)" "$experimental"
+check "AMD: old-translator GE-Proton11-18 rejected by FSR 4 is not re-selected by fixed-GE fallback" \
+  "$(pick "$home" amd)" "$experimental"
+fake_proton "$ge16" fsr4
+vkd3d_version "$ge16" 5706
+check "NVIDIA: skips old-translator GE-Proton11-18 and picks fixed GE-Proton11-16 ahead of old Experimental" \
+  "$(pick "$home" nvidia)" "$ge16"
+
 # larp_old_translator_hint on log $2 and Proton $3 in home $1, as hint does.
 old_hint() {
   local home="$1" log="$2" proton="$3"
@@ -730,6 +780,28 @@ check "old translation hint: silent after a clean run" "$(old_hint "$home" "$log
 check "old translation hint: silent when there is no log" "$(old_hint "$home" "$logs/none.log" "$cachy")" "rc=0"
 check "old translation hint: silent under a fixed GE-Proton" \
   "$(old_hint "$home" "$logs/overflow.log" "$ge17")" "rc=0"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+ge18="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-18"
+ge16="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
+fake_proton "$ge18" fsr4
+vkd3d_version "$ge18" 5705
+logs_old_ge="$home/logs"
+mkdir -p "$logs_old_ge"
+printf ' INFO larp_gpu::host: host device: D3D12 device made\r\n[larp exited with code 3] \r\n' >"$logs_old_ge/abort.log"
+printf '\033[33m WARN\033[0m larp_gpu::stall: stall: no frame begun for 20 s (frame 1); the submitting thread is between submissions (of 0 lists) for 20017.1 ms\r\n[larp exited with code -1073741819]\r\n' >"$logs_old_ge/frame0.log"
+got="$(old_hint "$home" "$logs_old_ge/abort.log" "$ge18")"
+check "old translation hint: does not recommend an old-translator GE-Proton11-18" \
+  "$(holds "$got" "PROTONPATH=")" "no"
+check "old translation hint: falls back to install advice when only old-translator GE-Proton is installed" \
+  "$(holds "$got" "Try GE-Proton 11-16 or newer")" "yes"
+fake_proton "$ge16" fsr4
+vkd3d_version "$ge16" 5706
+check "old translation hint: skips old-translator GE-Proton11-18 and offers fixed GE-Proton11-16" \
+  "$(holds "$(old_hint "$home" "$logs_old_ge/abort.log" "$ge18")" "PROTONPATH=$ge16 ")" "yes"
+check "#4000 hint: skips old-translator GE-Proton11-18 and offers fixed GE-Proton11-16" \
+  "$(holds "$(hint "$home" "$logs_old_ge/frame0.log" "$experimental")" "PROTONPATH=$ge16 ")" "yes"
 
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]
