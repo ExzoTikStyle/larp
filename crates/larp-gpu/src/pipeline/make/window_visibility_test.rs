@@ -108,23 +108,25 @@ fn window_visibility_dispatch_records_its_wait() {
 
     // The title's program, as far as the dispatch paths look: its hash and a translation
     // that binds nothing.
+    let mut host_shader = larp_shader::emit::HostShader {
+        stage: larp_shader::HwStage::Cs,
+        dxil: dxbc,
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
     let translated = super::super::Translated {
-        host: larp_shader::emit::HostShader {
-            stage: larp_shader::HwStage::Cs,
-            dxil: dxbc.clone(),
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0; 2],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
-        },
+        code: super::super::Code::take(&mut host_shader),
+        host: host_shader,
         used: Vec::new(),
         stores: true,
         stores_by_address: false,
