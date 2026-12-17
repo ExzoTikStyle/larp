@@ -18,15 +18,17 @@
 //! invalidate and re-describe only the affected pipelines instead of dropping
 //! the entire manifest.
 //!
-//! The file, `warm-manifest-v2.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then two length-prefixed (`u32` LE) sorted tables:
+//! Per-identity files, `warm-manifest-v2-<id>.bin` beside the blobs (with read
+//! fallback from legacy `warm-manifest-v2.bin`): [`MAGIC`], the identity (32 bytes),
+//! then two length-prefixed (`u32` LE) sorted tables:
 //! `entry_count` 48-byte pipeline records (title pipeline key 16 B,
 //! [`entry_scope`] 16 B, blob name 16 B) and `facts_count` 46-byte shader
 //! fact records (container BLAKE3 32 B, `has_code` 1 B, `code_len` 4 B,
 //! `code_hash` 8 B, `ProgramFacts` bits 1 B) so warm lookups skip `XBCH`
-//! decompression and GFX10 ISA scanning. It is written
+//! decompression and GFX10 ISA scanning. Each manifest is written
 //! whole, to a temporary name renamed over it, by whoever saves
-//! the list of creations (`super::blobs::save_created`), when something changed.
+//! the list of creations (`super::blobs::save_created`), when something changed,
+//! retaining up to the [`MAX_MANIFESTS`] most recently used identities on disk.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -43,6 +45,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const FILE: &str = "warm-manifest-v2.bin";
+const IDENTITY_FILE_PREFIX: &str = "warm-manifest-v2-";
+const IDENTITY_FILE_SUFFIX: &str = ".bin";
+const IDENTITY_FILE_HEX_BYTES: usize = 8;
+/// Maximum number of per-identity warm manifests retained on disk
+/// (including the active run's manifest).
+const MAX_MANIFESTS: usize = 16;
 const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -52,8 +60,158 @@ const SCOPE: usize = 16;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 16 + SCOPE + 16;
 const FACT_RECORD: usize = 32 + 1 + 4 + 8 + 1;
-/// [`load`]'s word for a manifest of another identity.
-const STALE: &str = "another build's, replaced at the next save";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskSource {
+    Identity,
+    Legacy,
+    None,
+    Stale,
+    Unreadable,
+}
+
+impl DiskSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Identity => "this build's",
+            Self::Legacy => "legacy",
+            Self::None => "none",
+            Self::Stale => "another build's, kept alongside the new one",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+struct DiskManifest {
+    entries: Entries,
+    facts: ShaderFacts,
+    source: DiskSource,
+}
+
+fn empty_disk(source: DiskSource) -> DiskManifest {
+    DiskManifest {
+        entries: Entries::new(),
+        facts: ShaderFacts::new(),
+        source,
+    }
+}
+
+/// Per-identity manifest path under `dir` using the 64-bit prefix of `identity`.
+/// [`decode_full`] still verifies all [`IDENTITY`] bytes in the file header.
+fn identity_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
+    use std::fmt::Write;
+    let mut name = String::with_capacity(
+        IDENTITY_FILE_PREFIX.len() + IDENTITY_FILE_HEX_BYTES * 2 + IDENTITY_FILE_SUFFIX.len(),
+    );
+    name.push_str(IDENTITY_FILE_PREFIX);
+    for b in &identity[..IDENTITY_FILE_HEX_BYTES] {
+        let _ = write!(name, "{b:02x}");
+    }
+    name.push_str(IDENTITY_FILE_SUFFIX);
+    dir.join(name)
+}
+
+fn is_identity_manifest_name(name: &str) -> bool {
+    let Some(hex) = name
+        .strip_prefix(IDENTITY_FILE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(IDENTITY_FILE_SUFFIX))
+    else {
+        return false;
+    };
+    hex.len() == IDENTITY_FILE_HEX_BYTES * 2
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn touch_modified(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+fn other_identity_manifest_meta(
+    entry: &std::fs::DirEntry,
+    own_name: Option<&OsStr>,
+) -> Option<std::fs::Metadata> {
+    let file_name = entry.file_name();
+    if Some(file_name.as_os_str()) == own_name
+        || !file_name.to_str().is_some_and(is_identity_manifest_name)
+    {
+        return None;
+    }
+    let meta = entry.metadata().ok()?;
+    meta.is_file().then_some(meta)
+}
+
+fn has_other_identity_manifest(dir: &Path, own: &Path) -> bool {
+    let own_name = own.file_name();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    read.filter_map(Result::ok)
+        .any(|entry| other_identity_manifest_meta(&entry, own_name).is_some())
+}
+
+fn load_from_dir(dir: &Path, identity: &[u8; IDENTITY]) -> DiskManifest {
+    let path = identity_path(dir, identity);
+    match std::fs::read(&path) {
+        Ok(bytes) => match decode_full(&bytes, identity) {
+            Some((entries, facts)) => {
+                touch_modified(&path);
+                DiskManifest { entries, facts, source: DiskSource::Identity }
+            }
+            None => empty_disk(DiskSource::Stale),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let legacy = dir.join(FILE);
+            match std::fs::read(&legacy) {
+                Ok(bytes) => match decode_full(&bytes, identity) {
+                    Some((entries, facts)) => DiskManifest { entries, facts, source: DiskSource::Legacy },
+                    None => empty_disk(DiskSource::Stale),
+                },
+                Err(le) if le.kind() == io::ErrorKind::NotFound => {
+                    let source = if has_other_identity_manifest(dir, &path) {
+                        DiskSource::Stale
+                    } else {
+                        DiskSource::None
+                    };
+                    empty_disk(source)
+                }
+                Err(le) => {
+                    tracing::warn!(error = %le, path = %legacy.display(), "pipeline warm manifest: not read, written anew");
+                    empty_disk(DiskSource::Unreadable)
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
+            empty_disk(DiskSource::Unreadable)
+        }
+    }
+}
+
+/// Removes the oldest per-identity manifests past `max_kept` (including `own`).
+fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
+    let keep_others = max_kept.saturating_sub(1);
+    let own_name = own.file_name();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut others: Vec<(std::time::SystemTime, OsString, PathBuf)> = read
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let meta = other_identity_manifest_meta(&entry, own_name)?;
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((modified, entry.file_name(), entry.path()))
+        })
+        .collect();
+    if others.len() <= keep_others {
+        return;
+    }
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, path) in others.into_iter().skip(keep_others) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
@@ -364,27 +522,22 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let identity = identity_now(dir);
-    let path = dir.join(FILE);
-    let (entries, facts, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode_full(&bytes, &identity) {
-            Some((entries, facts)) => (entries, facts, "this build's"),
-            None => (Entries::new(), ShaderFacts::new(), STALE),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), ShaderFacts::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), ShaderFacts::new(), "unreadable")
-        }
-    };
+    let path = identity_path(dir, &identity);
+    let disk = load_from_dir(dir, &identity);
+    let entries = disk.entries;
+    let facts = disk.facts;
+    let source = disk.source;
     let count = entries.len();
     let facts_count = facts.len();
+    // Migrate non-empty legacy single-file manifests into their per-identity file on next flush.
+    let dirty = source == DiskSource::Legacy && (count > 0 || facts_count > 0);
     let loaded_facts = facts.clone();
     let loaded = Loaded {
         mode,
         path,
         identity,
         loaded_facts,
-        state: Mutex::new(State { entries, facts, dirty: false }),
+        state: Mutex::new(State { entries, facts, dirty }),
     };
     if MANIFEST.set(loaded).is_err() {
         return;
@@ -398,16 +551,16 @@ pub(crate) fn load() {
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
-    } else if found == STALE {
+    } else if source == DiskSource::Stale {
         // Every pipeline is then described again (a minute or more): say
         // so where a release build's log shows it.
         tracing::info!(
             ?mode,
             ms,
-            "pipeline warm manifest: made under another build, driver or another setting a pipeline depends on; not used, written anew"
+            "pipeline warm manifest: none for this build, driver or settings; other identities' manifests kept, writing a new one"
         );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::debug!(file = source.label(), ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
@@ -595,11 +748,31 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
     false
 }
 
+fn save_to_path(
+    path: &Path,
+    identity: &[u8; IDENTITY],
+    entries: Vec<([u8; 16], [u8; SCOPE], [u8; 16])>,
+    facts: Vec<([u8; 32], Option<larp_shader::emit::CodeKey>, larp_shader::emit::ProgramFacts)>,
+    max_kept: usize,
+) -> io::Result<()> {
+    let bytes = encode_full(identity, entries, facts);
+    write_whole(path, &bytes)?;
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        prune_manifests(dir, path, max_kept);
+    }
+    Ok(())
+}
+
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    let loaded = MANIFEST.get()?;
+    flush_loaded(MANIFEST.get()?, MAX_MANIFESTS)
+}
+
+fn flush_loaded(loaded: &Loaded, max_kept: usize) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let (entries, facts): (Vec<_>, Vec<_>) = {
         let mut state = state(loaded);
@@ -614,8 +787,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     };
     let count = entries.len();
     let facts_count = facts.len();
-    let bytes = encode_full(&loaded.identity, entries, facts);
-    match write_whole(&loaded.path, &bytes) {
+    match save_to_path(&loaded.path, &loaded.identity, entries, facts, max_kept) {
         Ok(()) => {
             tracing::debug!(
                 entries = count,
@@ -631,6 +803,17 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
             Some(Err(e))
         }
     }
+}
+
+#[cfg(test)]
+fn save_to_dir(
+    dir: &Path,
+    identity: &[u8; IDENTITY],
+    entries: Vec<([u8; 16], [u8; SCOPE], [u8; 16])>,
+    facts: Vec<([u8; 32], Option<larp_shader::emit::CodeKey>, larp_shader::emit::ProgramFacts)>,
+    max_kept: usize,
+) -> io::Result<()> {
+    save_to_path(&identity_path(dir, identity), identity, entries, facts, max_kept)
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -749,7 +932,18 @@ fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; SCOPE], [u8; 1
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(FILE);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{base}.{}.{seq}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -1812,6 +2006,306 @@ mod tests {
         let mut bad_facts_bits = bytes.clone();
         bad_facts_bits[first_fact + 45] = 1 << 7;
         assert_eq!(decode_full(&bad_facts_bits, &identity), None);
+    }
+
+    fn temp_manifest_dir(label: &str) -> PathBuf {
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-manifest-{label}-{}-{nonce}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn per_identity_manifests_survive_config_toggle_round_trip() {
+        let dir = temp_manifest_dir("toggle");
+        let mut parts_a = parts();
+        parts_a.env = blob_env([(OsString::from("LARP_RESOLUTION"), OsString::from("2560x1440"))].into_iter());
+        let mut parts_b = parts();
+        parts_b.env = blob_env([(OsString::from("LARP_RESOLUTION"), OsString::from("3840x2160"))].into_iter());
+        let id_a = parts_a.identity();
+        let id_b = parts_b.identity();
+        assert_ne!(id_a, id_b);
+
+        let f_a = larp_shader::emit::ProgramFacts::from_bits(0b101_1010).unwrap();
+        let f_b = larp_shader::emit::ProgramFacts::from_bits(0b111_1111).unwrap();
+        let entries_a = vec![(name(1), [4u8; SCOPE], name(2)), (name(3), [5u8; SCOPE], name(4))];
+        let entries_b = vec![(name(1), [6u8; SCOPE], name(7))];
+        let facts_a = vec![([0x11u8; 32], Some((64u32, 0x1234_5678_9ABC_DEF0)), f_a)];
+        let facts_b = vec![([0x22u8; 32], None, f_b)];
+
+        save_to_dir(&dir, &id_a, entries_a.clone(), facts_a.clone(), MAX_MANIFESTS).unwrap();
+        save_to_dir(&dir, &id_b, entries_b.clone(), facts_b.clone(), MAX_MANIFESTS).unwrap();
+
+        let loaded_a = load_from_dir(&dir, &id_a);
+        assert_eq!(loaded_a.source, DiskSource::Identity);
+        assert_eq!(
+            loaded_a.entries,
+            entries_a.iter().map(|&(k, s, n)| (k, (s, n))).collect::<Entries>()
+        );
+        assert_eq!(
+            loaded_a.facts,
+            facts_a.iter().map(|&(b, c, f)| (b, (c, f))).collect::<ShaderFacts>()
+        );
+
+        let loaded_b = load_from_dir(&dir, &id_b);
+        assert_eq!(loaded_b.source, DiskSource::Identity);
+        assert_eq!(
+            loaded_b.entries,
+            entries_b.iter().map(|&(k, s, n)| (k, (s, n))).collect::<Entries>()
+        );
+        assert_eq!(
+            loaded_b.facts,
+            facts_b.iter().map(|&(b, c, f)| (b, (c, f))).collect::<ShaderFacts>()
+        );
+
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "no temporary file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_identity_manifest_pruning_enforces_cap_and_preserves_recently_used() {
+        let dir = temp_manifest_dir("prune");
+        let f = larp_shader::emit::ProgramFacts::from_bits(0b11_0011).unwrap();
+        let make_id = |tag: u8| {
+            let mut id = [tag; IDENTITY];
+            id[0] = tag;
+            id[31] = tag.wrapping_add(1);
+            id
+        };
+        let id_1 = make_id(0x10);
+        let id_2 = make_id(0x20);
+        let id_3 = make_id(0x30);
+        let id_4 = make_id(0x40);
+        let id_5 = make_id(0x50);
+
+        // Decoys that must never be pruned.
+        let legacy_file = dir.join(FILE);
+        let notes_file = dir.join("notes.txt");
+        let tmp_decoy = dir.join("warm-manifest-v2-0123456789abcdef.bin.123.0.tmp");
+        let short_decoy = dir.join("warm-manifest-v2-short.bin");
+        let upper_decoy = dir.join("warm-manifest-v2-0123456789ABCDEF.bin");
+        let sub_dir = dir.join("ab");
+        let sub_file = sub_dir.join("0123456789abcdef0123456789abcdef");
+        std::fs::write(&legacy_file, b"legacy-decoy").unwrap();
+        std::fs::write(&notes_file, b"keep-me").unwrap();
+        std::fs::write(&tmp_decoy, b"tmp-decoy").unwrap();
+        std::fs::write(&short_decoy, b"short-decoy").unwrap();
+        std::fs::write(&upper_decoy, b"upper-decoy").unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&sub_file, b"blob-decoy").unwrap();
+
+        let entry_for = |tag: u8| vec![(name(tag), [tag; SCOPE], name(tag + 1))];
+        let fact_for = |tag: u8| vec![([tag; 32], Some((u32::from(tag), u64::from(tag))), f)];
+
+        save_to_dir(&dir, &id_1, entry_for(1), fact_for(1), 3).unwrap();
+        save_to_dir(&dir, &id_2, entry_for(2), fact_for(2), 3).unwrap();
+        save_to_dir(&dir, &id_3, entry_for(3), fact_for(3), 3).unwrap();
+
+        let set_mtime = |id: &[u8; IDENTITY], t: std::time::SystemTime| {
+            let p = identity_path(&dir, id);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        set_mtime(&id_1, base + std::time::Duration::from_secs(10));
+        set_mtime(&id_2, base + std::time::Duration::from_secs(20));
+        set_mtime(&id_3, base + std::time::Duration::from_secs(30));
+
+        // Loading id_1 refreshes its mtime so id_2 becomes the oldest.
+        let bytes_1_before = std::fs::read(identity_path(&dir, &id_1)).unwrap();
+        let hit_1 = load_from_dir(&dir, &id_1);
+        assert_eq!(hit_1.source, DiskSource::Identity);
+        assert_eq!(std::fs::read(identity_path(&dir, &id_1)).unwrap(), bytes_1_before);
+
+        save_to_dir(&dir, &id_4, entry_for(4), fact_for(4), 3).unwrap();
+
+        let count_identity_files = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_str().is_some_and(is_identity_manifest_name))
+                .count()
+        };
+        assert_eq!(count_identity_files(), 3);
+        assert!(!identity_path(&dir, &id_2).exists());
+        let miss_2 = load_from_dir(&dir, &id_2);
+        assert_eq!(miss_2.source, DiskSource::Stale);
+        assert!(miss_2.entries.is_empty());
+        assert!(miss_2.facts.is_empty());
+
+        for (id, tag) in [(&id_1, 1u8), (&id_3, 3u8), (&id_4, 4u8)] {
+            let loaded = load_from_dir(&dir, id);
+            assert_eq!(loaded.source, DiskSource::Identity);
+            assert_eq!(loaded.entries.get(&name(tag)), Some(&([tag; SCOPE], name(tag + 1))));
+            assert_eq!(loaded.facts.get(&[tag; 32]), Some(&(Some((u32::from(tag), u64::from(tag))), f)));
+        }
+
+        // All non-manifest decoys remain untouched.
+        for decoy in [&legacy_file, &notes_file, &tmp_decoy, &short_decoy, &upper_decoy, &sub_file] {
+            assert!(decoy.is_file(), "decoy was unexpectedly removed: {}", decoy.display());
+        }
+
+        // Explicit ordering before saving id_5 evicts id_3 (oldest of 1, 3, 4).
+        set_mtime(&id_3, base + std::time::Duration::from_secs(30));
+        set_mtime(&id_1, base + std::time::Duration::from_secs(40));
+        set_mtime(&id_4, base + std::time::Duration::from_secs(50));
+        save_to_dir(&dir, &id_5, entry_for(5), fact_for(5), 3).unwrap();
+
+        assert_eq!(count_identity_files(), 3);
+        assert!(!identity_path(&dir, &id_3).exists());
+        for (id, tag) in [(&id_1, 1u8), (&id_4, 4u8), (&id_5, 5u8)] {
+            let loaded = load_from_dir(&dir, id);
+            assert_eq!(loaded.source, DiskSource::Identity);
+            assert_eq!(loaded.entries.get(&name(tag)), Some(&([tag; SCOPE], name(tag + 1))));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_identity_manifest_rejects_corrupt_and_prefix_colliding_files() {
+        assert!(is_identity_manifest_name("warm-manifest-v2-0123456789abcdef.bin"));
+        for bad in [
+            FILE,
+            "warm-manifest-v2-0123456789ABCDEF.bin",
+            "warm-manifest-v2-0123456789abcde.bin",
+            "warm-manifest-v2-0123456789abcdef0.bin",
+            "warm-manifest-v2-0123456789abcdeg.bin",
+            "warm-manifest-v2-0123456789abcdef.bin.1.0.tmp",
+            "warm-manifest-v1-0123456789abcdef.bin",
+        ] {
+            assert!(!is_identity_manifest_name(bad), "unexpected match for {bad}");
+        }
+
+        let dir = temp_manifest_dir("corrupt");
+        let id_good = [0x11u8; IDENTITY];
+        let id_corrupt = [0x22u8; IDENTITY];
+        assert_ne!(identity_path(&dir, &id_good), identity_path(&dir, &id_corrupt));
+        save_to_dir(&dir, &id_good, vec![(name(1), [2u8; SCOPE], name(3))], Vec::new(), MAX_MANIFESTS)
+            .unwrap();
+        assert_eq!(load_from_dir(&dir, &id_good).source, DiskSource::Identity);
+
+        std::fs::write(identity_path(&dir, &id_corrupt), b"VICMAN02corrupt").unwrap();
+        let corrupt = load_from_dir(&dir, &id_corrupt);
+        assert_eq!(corrupt.source, DiskSource::Stale);
+        assert!(corrupt.entries.is_empty());
+        assert!(corrupt.facts.is_empty());
+
+        // Atomic rewrite heals the corrupt file and leaves no .tmp files.
+        save_to_dir(&dir, &id_corrupt, vec![(name(4), [5u8; SCOPE], name(6))], Vec::new(), MAX_MANIFESTS)
+            .unwrap();
+        let healed = load_from_dir(&dir, &id_corrupt);
+        assert_eq!(healed.source, DiskSource::Identity);
+        assert_eq!(healed.entries.get(&name(4)), Some(&([5u8; SCOPE], name(6))));
+
+        // 64-bit filename prefix collision: full 32-byte header mismatch is rejected.
+        let mut id_x = [0x33u8; IDENTITY];
+        id_x[..8].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11]);
+        let mut id_y = id_x;
+        id_y[8] ^= 0xFF;
+        assert_eq!(identity_path(&dir, &id_x), identity_path(&dir, &id_y));
+        save_to_dir(&dir, &id_x, vec![(name(7), [8u8; SCOPE], name(9))], Vec::new(), MAX_MANIFESTS)
+            .unwrap();
+        let miss_y = load_from_dir(&dir, &id_y);
+        assert_eq!(miss_y.source, DiskSource::Stale);
+        assert!(miss_y.entries.is_empty());
+        assert_eq!(load_from_dir(&dir, &id_x).source, DiskSource::Identity);
+
+        // Flush failure keeps dirty=true, leaves 0 .tmp files, and does not prune existing manifests.
+        let bad_target = dir.join("blocked-dir");
+        std::fs::create_dir_all(&bad_target).unwrap();
+        let mut failing_entries = Entries::new();
+        failing_entries.insert(name(10), ([1u8; SCOPE], name(11)));
+        let failing = Loaded {
+            mode: Mode::On,
+            path: bad_target,
+            identity: [0x99u8; IDENTITY],
+            loaded_facts: ShaderFacts::new(),
+            state: Mutex::new(State {
+                entries: failing_entries,
+                facts: ShaderFacts::new(),
+                dirty: true,
+            }),
+        };
+        assert!(flush_loaded(&failing, 2).expect("dirty flush attempted").is_err());
+        assert!(state(&failing).dirty, "failed flush must keep dirty=true");
+        assert!(identity_path(&dir, &id_good).is_file());
+        assert!(identity_path(&dir, &id_corrupt).is_file());
+        assert!(identity_path(&dir, &id_x).is_file());
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "no temporary file left after failed flush");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_single_file_manifest_loads_as_fallback_without_clobbering() {
+        let dir = temp_manifest_dir("legacy");
+        let id_a = [0x44u8; IDENTITY];
+        let id_b = [0x55u8; IDENTITY];
+        let f_a = larp_shader::emit::ProgramFacts::from_bits(0b1_0101).unwrap();
+        let entries_a = vec![(name(1), [2u8; SCOPE], name(3))];
+        let facts_a = vec![([0xAAu8; 32], Some((32u32, 77u64)), f_a)];
+        let legacy_path = dir.join(FILE);
+        let legacy_bytes = encode_full(&id_a, entries_a, facts_a);
+        std::fs::write(&legacy_path, &legacy_bytes).unwrap();
+
+        let hit_a = load_from_dir(&dir, &id_a);
+        assert_eq!(hit_a.source, DiskSource::Legacy);
+        assert_eq!(hit_a.entries.get(&name(1)), Some(&([2u8; SCOPE], name(3))));
+        assert_eq!(hit_a.facts.get(&[0xAAu8; 32]), Some(&(Some((32, 77)), f_a)));
+
+        let miss_b = load_from_dir(&dir, &id_b);
+        assert_eq!(miss_b.source, DiskSource::Stale);
+        assert!(miss_b.entries.is_empty());
+
+        // Saving id_b writes its per-identity file and leaves legacy warm-manifest-v2.bin intact.
+        save_to_dir(&dir, &id_b, vec![(name(4), [5u8; SCOPE], name(6))], Vec::new(), MAX_MANIFESTS)
+            .unwrap();
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
+        let still_a = load_from_dir(&dir, &id_a);
+        assert_eq!(still_a.source, DiskSource::Legacy);
+        assert_eq!(still_a.entries.get(&name(1)), Some(&([2u8; SCOPE], name(3))));
+
+        // Migrating id_a via flush_loaded writes per-identity file and prefers it over legacy.
+        let mut migrated_entries = still_a.entries;
+        migrated_entries.insert(name(7), ([8u8; SCOPE], name(9)));
+        let loaded_a = Loaded {
+            mode: Mode::On,
+            path: identity_path(&dir, &id_a),
+            identity: id_a,
+            loaded_facts: still_a.facts.clone(),
+            state: Mutex::new(State {
+                entries: migrated_entries,
+                facts: still_a.facts,
+                dirty: true,
+            }),
+        };
+        assert_eq!(flush_loaded(&loaded_a, MAX_MANIFESTS).unwrap().unwrap(), 2);
+        assert!(!state(&loaded_a).dirty);
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
+
+        let preferred_a = load_from_dir(&dir, &id_a);
+        assert_eq!(preferred_a.source, DiskSource::Identity);
+        assert_eq!(preferred_a.entries.get(&name(7)), Some(&([8u8; SCOPE], name(9))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
