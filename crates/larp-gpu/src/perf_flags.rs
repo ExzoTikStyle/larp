@@ -1,6 +1,7 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Most flags default ON (`<FLAG>=0` or `<FLAG>=off` disables them for A/B
+//! testing without rebuilding); `LARP_OPT_DRAW_BIND` and
+//! `LARP_OPT_RECORD_PRIORITY` are opt-in and default OFF.
 
 use std::sync::OnceLock;
 
@@ -71,6 +72,25 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
         "LARP_OPT_SKIP_UNTOUCHED_LISTS",
         "skip submitting untouched title command lists",
     )
+}
+
+/// Enables draw/descriptor bind fast paths (`LARP_OPT_DRAW_BIND`, default off).
+/// Adapted from `Androtim--MiniVI` (`c021cd18`, GPL-3.0-or-later).
+#[inline]
+pub(crate) fn opt_draw_bind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_draw_bind_value(std::env::var_os("LARP_OPT_DRAW_BIND").as_deref());
+        tracing::info!(on, "perf: draw/descriptor bind fast paths (LARP_OPT_DRAW_BIND)");
+        on
+    })
+}
+
+/// Parses `LARP_OPT_DRAW_BIND` through the shared switch parser:
+/// `1`/`on`/`true`/`yes` enables; `0`/`off`/`false`/`no`, unset, empty,
+/// or an unrecognized value (with a warning) keeps it off.
+fn opt_draw_bind_value(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_OPT_DRAW_BIND", value).unwrap_or(false)
 }
 
 /// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
@@ -206,5 +226,25 @@ mod tests {
         let ab = text("ab").expect("mode 2 says what it does");
         assert!(ab.contains("every frame-rate line"), "mode 2 says it switches: {ab:?}");
         assert_ne!(on, ab, "the two modes say different things");
+    }
+
+    #[test]
+    fn opt_draw_bind_flag_defaults_off_and_parses_opt_in() {
+        use super::opt_draw_bind_value;
+
+        assert!(!opt_draw_bind_value(None));
+        for off in ["", " ", "\"\"", "0", " 0 ", "off", "OFF", "false", "no", "\"0\"", "\t0\r\n"] {
+            assert!(!opt_draw_bind_value(Some(OsStr::new(off))), "{off:?} should stay off");
+        }
+        for unknown in ["2", "garbage", "ab"] {
+            assert!(
+                !opt_draw_bind_value(Some(OsStr::new(unknown))),
+                "{unknown:?} should keep default off"
+            );
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "YES", "\"1\"", "1\r\n"] {
+            assert!(opt_draw_bind_value(Some(OsStr::new(on))), "{on:?} should opt in");
+        }
+        assert!(flag_on(None));
     }
 }

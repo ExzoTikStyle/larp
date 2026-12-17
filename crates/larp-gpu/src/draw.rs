@@ -856,9 +856,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
@@ -884,9 +882,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -994,8 +991,11 @@ struct Built {
     /// [`OWN_SHIFT`]).
     entries: Vec<u32>,
     /// How many of `entries` are [`OWED`], and which, a bit by the entry's
-    /// slot of the table.
+    /// slot of the table, plus bitmask of resolved [`Lasts`] kinds still present
+    /// and whether any slot appears multiple times in `entries`.
     owed: u32,
+    has_lasts: u8,
+    has_dups: bool,
     owing: Vec<u64>,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
@@ -1083,6 +1083,10 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
     }
 }
 
+const HAS_COUNTS: u8 = 1;
+const HAS_OPENING: u8 = 2;
+const HAS_DUP_OWED: u8 = 4;
+
 impl Built {
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
@@ -1090,6 +1094,8 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.has_lasts = 0;
+        self.has_dups = false;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -4157,9 +4163,7 @@ impl State {
             input_copies,
             recycled_clean,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(dynamic);
         *hud_radar_group = 0;
         *pending_gbuffer = None;
         *pipeline = 0;
@@ -7642,6 +7646,7 @@ impl State {
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
+                built.has_dups = false;
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
             }
@@ -7727,7 +7732,7 @@ impl State {
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
-                built.at[k as usize] = i as u16 + 1;
+                built.set_slot_index(k as usize, i, from_before);
                 built.records[i] = slot_read.map(|s| s.raw);
                 Some(walked(e, &entry))
             })?;
@@ -7801,14 +7806,7 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
-                    _ => {}
-                }
-            }
-            built.owe();
+            built.invalidate_counts(emptied, opened, crate::perf_flags::opt_draw_bind());
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -7820,6 +7818,13 @@ impl State {
             }
             return Some(());
         }
+        if crate::perf_flags::opt_draw_bind() && !built.reads_owed(reads.bits, reads.picks) {
+            built.found.clear();
+            if stands {
+                tablefill::add(N::Found, 1);
+            }
+            return Some(());
+        }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0;
@@ -7828,9 +7833,7 @@ impl State {
             let e = built.entries[i];
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
-                built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
-                built.owed -= 1;
-                built.owing[k as usize / 64] &= !(1 << (k % 64));
+                built.apply_resolved(k, lasts);
             }
         };
         for at in 0..built.owing.len().min(reads.bits.len()) {
@@ -9426,28 +9429,100 @@ impl Built {
     fn assert_owing_matches_rescan(&self) {
         let mut owing = vec![0; self.words.len().div_ceil(64)];
         let mut owed = 0;
+        let mut has_lasts = 0u8;
         for &entry in &self.entries {
             if entry & OWED != 0 {
                 let slot = (entry & crate::tablefill::INDEX) as usize;
-                owing[slot / 64] |= 1 << (slot % 64);
+                let bit = 1u64 << (slot % 64);
+                if owing[slot / 64] & bit != 0 {
+                    has_lasts |= HAS_DUP_OWED;
+                }
+                owing[slot / 64] |= bit;
                 owed += 1;
+            } else {
+                match Lasts::of(entry) {
+                    Lasts::Counts => has_lasts |= HAS_COUNTS,
+                    Lasts::Opening => has_lasts |= HAS_OPENING,
+                    Lasts::List => {}
+                }
             }
         }
         debug_assert_eq!(self.owed, owed);
         debug_assert_eq!(self.owing, owing);
+        debug_assert_eq!(self.has_lasts, has_lasts);
+    }
+
+    fn set_slot_index(&mut self, k: usize, i: usize, from_before: bool) {
+        if !from_before && self.at[k] != 0 {
+            self.has_dups = true;
+        }
+        self.at[k] = i as u16 + 1;
+    }
+
+    fn apply_resolved(&mut self, k: u32, lasts: Lasts) {
+        let i = usize::from(self.at[k as usize]) - 1;
+        let e = self.entries[i];
+        self.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+        self.owed -= 1;
+        self.owing[k as usize / 64] &= !(1 << (k % 64));
+        self.note_resolved_lasts(lasts);
+    }
+
+    fn note_resolved_lasts(&mut self, lasts: Lasts) {
+        match lasts {
+            Lasts::Counts => self.has_lasts |= HAS_COUNTS,
+            Lasts::Opening => self.has_lasts |= HAS_OPENING,
+            Lasts::List => {}
+        }
+    }
+
+    #[inline]
+    fn counts_stale(&self, emptied: bool, opened: bool) -> bool {
+        self.has_dups
+            || (self.has_lasts & HAS_DUP_OWED != 0)
+            || (emptied && self.has_lasts & HAS_COUNTS != 0)
+            || (opened && self.has_lasts & HAS_OPENING != 0)
+    }
+
+    fn invalidate_counts(&mut self, emptied: bool, opened: bool, fast: bool) -> bool {
+        if fast && !self.counts_stale(emptied, opened) {
+            return false;
+        }
+        for e in &mut self.entries {
+            match Lasts::of(*e) {
+                Lasts::Counts if emptied => *e |= OWED,
+                Lasts::Opening if opened => *e |= OWED,
+                _ => {}
+            }
+        }
+        self.owe();
+        true
+    }
+
+    #[inline]
+    fn reads_owed(&self, bits: &[u64], picks: &[u32]) -> bool {
+        (0..self.owing.len().min(bits.len())).any(|at| self.owing[at] & bits[at] != 0)
+            || picks.iter().any(|&k| self.owes(k))
     }
 
     fn reset_owing(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        self.has_lasts = 0;
     }
 
     fn note_owed(&mut self, e: u32) {
         if e & OWED != 0 {
             let k = (e & crate::tablefill::INDEX) as usize;
-            self.owing[k / 64] |= 1 << (k % 64);
+            let bit = 1u64 << (k % 64);
+            if self.owing[k / 64] & bit != 0 {
+                self.has_lasts |= HAS_DUP_OWED;
+            }
+            self.owing[k / 64] |= bit;
             self.owed += 1;
+        } else {
+            self.note_resolved_lasts(Lasts::of(e));
         }
     }
 
@@ -11966,4 +12041,195 @@ fn indirect_compute_drop_records_the_list_and_its_roots() {
         roots[0].contains(&format!("{:#x}", &list as *const _ as usize)),
         "{capture}"
     );
+}
+
+#[cfg(test)]
+mod draw_bind_tests {
+    use super::{Built, LASTS_SHIFT, Lasts, OWED};
+
+    #[test]
+    fn counts_stale_tracks_resolved_lasts_and_ignores_owed_entries() {
+        let mut b = Built {
+            words: vec![0; 4],
+            entries: vec![
+                0 | ((Lasts::List as u32) << LASTS_SHIFT),
+                1 | OWED | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                2 | OWED | ((Lasts::Opening as u32) << LASTS_SHIFT),
+            ],
+            ..Default::default()
+        };
+        b.owe();
+        assert_eq!(b.owed, 2);
+        assert!(!b.counts_stale(true, true), "already-OWED counts/opening entries need no rescan");
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        // Resolving slot 1 (`Lasts::Counts`) enables `counts_stale(true, false)` only.
+        b.entries[1] = 1 | ((Lasts::Counts as u32) << LASTS_SHIFT);
+        b.owed -= 1;
+        b.owing[0] &= !(1 << 1);
+        b.note_resolved_lasts(Lasts::Counts);
+        assert!(b.counts_stale(true, false));
+        assert!(!b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        // Resolving slot 2 (`Lasts::Opening`) with slot 1 made OWED enables `opened` only.
+        b.entries[1] |= OWED;
+        b.entries[2] = 2 | ((Lasts::Opening as u32) << LASTS_SHIFT);
+        b.owe();
+        assert_eq!(b.owed, 1);
+        assert!(!b.counts_stale(true, false));
+        assert!(b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        // Resolving slot 1 again enables both `emptied` and `opened`.
+        b.entries[1] = 1 | ((Lasts::Counts as u32) << LASTS_SHIFT);
+        b.owed -= 1;
+        b.owing[0] &= !(1 << 1);
+        b.note_resolved_lasts(Lasts::Counts);
+        assert!(b.counts_stale(true, false));
+        assert!(b.counts_stale(false, true));
+        #[cfg(debug_assertions)]
+        b.assert_owing_matches_rescan();
+
+        b.reuse();
+        assert!(!b.counts_stale(true, true));
+    }
+
+    #[test]
+    fn reads_owed_detects_disjoint_and_overlapping_bits_and_picks() {
+        let mut b = Built {
+            words: vec![0; 130],
+            entries: vec![
+                3 | OWED,
+                65 | OWED,
+            ],
+            ..Default::default()
+        };
+        b.owe();
+        assert_eq!(b.owed, 2);
+        assert!(!b.reads_owed(&[], &[]));
+        assert!(!b.reads_owed(&[1 << 2, 1 << 0], &[0, 64, 66]));
+        assert!(b.reads_owed(&[1 << 3, 0], &[]), "low word bit 3 overlaps");
+        assert!(b.reads_owed(&[0, 1 << (65 - 64)], &[]), "high word bit 65 overlaps");
+        assert!(b.reads_owed(&[0, 0], &[65]), "pick slot 65 overlaps");
+        assert!(b.reads_owed(&[0], &[65]), "shorter read bits still checks all picks");
+    }
+
+    #[test]
+    fn invalidate_counts_fast_path_matches_full_rescan_across_all_combinations() {
+        let make = || {
+            let mut b = Built {
+                words: vec![0; 8],
+                entries: vec![
+                    0 | ((Lasts::List as u32) << LASTS_SHIFT),
+                    1 | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                    2 | OWED | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                    3 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+                    4 | OWED | ((Lasts::Opening as u32) << LASTS_SHIFT),
+                ],
+                ..Default::default()
+            };
+            b.owe();
+            b
+        };
+        for resolved_counts in [false, true] {
+            for resolved_opening in [false, true] {
+                for emptied in [false, true] {
+                    for opened in [false, true] {
+                        let mut fast = make();
+                        let mut full = make();
+                        if !resolved_counts {
+                            fast.entries[1] |= OWED;
+                            full.entries[1] |= OWED;
+                        }
+                        if !resolved_opening {
+                            fast.entries[3] |= OWED;
+                            full.entries[3] |= OWED;
+                        }
+                        fast.owe();
+                        full.owe();
+
+                        let ran_fast = fast.invalidate_counts(emptied, opened, true);
+                        full.invalidate_counts(emptied, opened, false);
+                        assert_eq!(fast.entries, full.entries);
+                        assert_eq!(fast.owed, full.owed);
+                        assert_eq!(fast.owing, full.owing);
+                        assert_eq!(
+                            ran_fast,
+                            (emptied && resolved_counts) || (opened && resolved_opening)
+                        );
+                        #[cfg(debug_assertions)]
+                        {
+                            fast.assert_owing_matches_rescan();
+                            full.assert_owing_matches_rescan();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_slot_build_resolve_invalidate_read_matches_full_rescan() {
+        // Case 1: two OWED entries sharing slot 1; resolving the last leaves entry 0 OWED.
+        // Changing `opened` when entry 1 has `Lasts::Counts` must force rescan so read sees slot 1 owed.
+        let run_case = |entries: Vec<u32>, resolve_lasts: Lasts, fast_path: bool| {
+            let mut b = Built {
+                words: vec![0; 4],
+                at: vec![0; 4],
+                entries,
+                ..Default::default()
+            };
+            b.rebuild_entries(|built, i, e| {
+                let k = (e & 0xFFFF) as usize;
+                built.set_slot_index(k, i, false);
+                Some(e)
+            })
+            .unwrap();
+            assert_eq!(b.at[1], 2);
+            b.apply_resolved(1, resolve_lasts);
+            assert!(
+                !b.reads_owed(&[1 << 1], &[]),
+                "clearing shared owing bit after resolving last entry matches work() loop"
+            );
+            b.invalidate_counts(false, true, fast_path);
+            (
+                b.entries.clone(),
+                b.owed,
+                b.owing.clone(),
+                b.reads_owed(&[1 << 1], &[]),
+            )
+        };
+
+        let fast_both_owed = run_case(vec![1 | OWED, 1 | OWED], Lasts::Counts, true);
+        let full_both_owed = run_case(vec![1 | OWED, 1 | OWED], Lasts::Counts, false);
+        assert_eq!(fast_both_owed, full_both_owed);
+        assert_eq!(fast_both_owed.1, 1);
+        assert!(
+            fast_both_owed.3,
+            "duplicate owed slot must remain readable as owed (Worked) after invalidate"
+        );
+
+        // Case 2: one OWED entry + one non-OWED Lasts::List entry sharing slot 1 (`HAS_DUP_OWED == 0`);
+        // `has_dups` triggers rescan so entry 0's owed bit is restored cleanly.
+        let fast_mixed = run_case(
+            vec![1 | OWED, 1 | ((Lasts::List as u32) << LASTS_SHIFT)],
+            Lasts::List,
+            true,
+        );
+        let full_mixed = run_case(
+            vec![1 | OWED, 1 | ((Lasts::List as u32) << LASTS_SHIFT)],
+            Lasts::List,
+            false,
+        );
+        assert_eq!(fast_mixed, full_mixed);
+        assert_eq!(fast_mixed.1, 1);
+        assert!(
+            fast_mixed.3,
+            "mixed duplicate slot caught by `has_dups` must restore owed bit on invalidate"
+        );
+    }
 }

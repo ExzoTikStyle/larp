@@ -166,7 +166,7 @@ pub(crate) fn registered_test_view_heap() -> Box<Heap> {
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
-/// [`release_dynamic`] over its use of one.
+/// [`release_dynamic_batch`] over its use of one.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
@@ -736,15 +736,64 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+/// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS` read
+/// lock (when `LARP_OPT_DRAW_BIND` is enabled), retiring displaced host
+/// resources strictly after dropping `SHADER_HEAPS`.
+pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
+    if slots.is_empty() {
+        return;
+    }
+    let release = |ranges: &[(usize, u32, u32)]| {
+        release_dynamic_ranges(
+            ranges,
+            |heap| heap.host.get()?.as_deref(),
+            host::HostHeap::release_collecting,
+            crate::host::retire_reference,
+        );
+    };
+    if crate::perf_flags::opt_draw_bind() {
+        release(slots);
+    } else {
+        for range in slots {
+            release(std::slice::from_ref(range));
+        }
+    }
+}
+
+/// Keep the last host lookup only while the registry pins its heap.
+/// Lock order: SHADER_HEAPS (read), then the host's next and kept locks.
+fn release_dynamic_ranges<H, T>(
+    slots: &[(usize, u32, u32)],
+    mut resolve: impl FnMut(&Heap) -> Option<&H>,
+    mut collect: impl FnMut(&H, u32, u32, &mut Vec<T>),
+    mut retire: impl FnMut(T),
+) {
+    let mut retired = Vec::new();
     {
-        host.release(first, n);
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut cached: Option<(usize, Option<&H>)> = None;
+        for &(heap, first, n) in slots {
+            let host = match cached {
+                Some((h, host)) if h == heap => host,
+                _ => {
+                    let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                        // SAFETY: Heap::drop needs the write lock to unregister
+                        // this heap. The cached borrow ends before the read guard.
+                        resolve(unsafe { &*(heap as *const Heap) })
+                    } else {
+                        None
+                    };
+                    cached = Some((heap, found));
+                    found
+                }
+            };
+            if let Some(host) = host {
+                collect(host, first, n, &mut retired);
+            }
+        }
+    }
+    for old in retired {
+        retire(old);
     }
 }
 

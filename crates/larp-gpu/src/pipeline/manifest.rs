@@ -206,6 +206,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OPT_LIST_REUSE",
     "LARP_OPT_RELEASE_HELD",
     "LARP_OPT_FENCE_WAIT",
+    "LARP_OPT_DRAW_BIND",
     "LARP_FAST_HEAP_TABLES",
     // Telemetry counters and periodic diagnostics (`shadow`, `sessionwatch`).
     "LARP_OWNED_COPY_STATS",
@@ -1288,6 +1289,8 @@ mod tests {
             ("LARP_OPT_RELEASE_HELD", "1"),
             ("LARP_OPT_FENCE_WAIT", "0"),
             ("LARP_OPT_FENCE_WAIT", "1"),
+            ("LARP_OPT_DRAW_BIND", "0"),
+            ("LARP_OPT_DRAW_BIND", "1"),
             ("LARP_FAST_HEAP_TABLES", "0"),
             ("LARP_FAST_HEAP_TABLES", "1"),
             ("LARP_OWNED_COPY_STATS", "0"),
@@ -1318,6 +1321,7 @@ mod tests {
         for longer in [
             "LARP_KEEP_COMPUTE_2",
             "LARP_OPT_COPY_BATCH_2",
+            "LARP_OPT_DRAW_BIND_2",
             "LARP_SESSION_WATCH_2",
             "LARP_SKIP_INTRO_2",
             "LARP_SAFE_MODE",

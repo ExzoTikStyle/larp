@@ -1788,7 +1788,7 @@ fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
 
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
-    /// [`HostHeap::release`]: the first's index.
+    /// [`HostHeap::release_collecting`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
         let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
@@ -2373,19 +2373,24 @@ impl HostHeap {
         }
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
-    ///
-    /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
+    /// Gives back `n` slots from [`Self::dynamic`], collecting their resources
+    /// so the caller can retire them after dropping the heap registry lock.
+    pub(super) fn release_collecting(&self, first: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
+        give_back(&self.next, &self.kept, self.dynamic_base, at, n, retired, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
-        for old in old {
+    }
+
+    /// Returns dynamic slots outside the heap registry in host tests.
+    #[cfg(test)]
+    pub(crate) fn release(&self, first: u32, n: u32) {
+        let mut retired = Vec::new();
+        self.release_collecting(first, n, &mut retired);
+        for old in retired {
             crate::host::retire_reference(old);
         }
     }
@@ -2424,7 +2429,7 @@ impl HostHeap {
     /// Whether slot `index` keeps nothing itself: a slot past the title's.
     /// What a list's single slot shows is held by the list, and what
     /// another user kept in the slot went when the slot was given back
-    /// ([`HostHeap::release`]).
+    /// ([`HostHeap::release_collecting`]).
     fn held_by_lists(&self, index: u32) -> bool {
         index >= self.count
     }
@@ -5052,31 +5057,114 @@ fn fits_desc(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unor
     stores(view, unordered)
 }
 
-/// Whether the host supports typed unordered access views in `format`.
-fn typed_store(format: u32) -> bool {
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        return ok;
-    }
+/// Probes whether the active host device supports typed UAVs for DXGI `format`.
+/// A missing device or failed query leaves the format unknown for a later retry.
+fn query_typed_store(format: u32) -> Option<bool> {
+    let h = host()?;
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
         Format: DXGI_FORMAT(format as i32),
         ..Default::default()
     };
-    let ok = host().is_some_and(|h| {
-        // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
+    // SAFETY: a plain query into a struct of its size.
+    let result = unsafe {
+        h.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    typed_store_support(result, support.Support1)
+}
+
+fn typed_store_support(result: windows::core::Result<()>, flags: D3D12_FORMAT_SUPPORT1) -> Option<bool> {
+    result.ok()?;
+    Some(flags.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+}
+
+// Use the same operations on the production and Loom atomic types.
+macro_rules! typed_store_slot {
+    ($slot:expr, $probe:expr) => {{
+        use std::sync::atomic::Ordering::Relaxed;
+        let slot = $slot;
+        // The byte is the entire result. No other data is published.
+        match slot.load(Relaxed) {
+            2 => true,
+            1 => false,
+            _ => match $probe {
+                Some(ok) => {
+                    // A concurrent successful probe may have won during the driver call.
+                    match slot.compare_exchange(0, if ok { 2 } else { 1 }, Relaxed, Relaxed) {
+                        Ok(_) => ok,
+                        Err(winner) => winner == 2,
+                    }
+                }
+                None => false,
+            },
         }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-    });
+    }};
+}
+
+/// Cache lookup/population for [`typed_store`]:
+/// when `fast` is true (`LARP_OPT_DRAW_BIND=1`), `fast_table` stores `0`
+/// (unknown), `1` (false), or `2` (true) for DXGI formats `<= 192` and
+/// `overflow` handles formats `> 192`, probing off-lock in both paths.
+/// When `fast` is false (`LARP_OPT_DRAW_BIND=0`), `legacy` holds its mutex
+/// across `probe` to preserve the serialized device-query path. In every
+/// path, `probe` returning `None` returns `false` without poisoning any
+/// cache entry.
+fn typed_store_with(
+    format: u32,
+    fast: bool,
+    fast_table: &[std::sync::atomic::AtomicU8; 193],
+    overflow: &Mutex<Vec<(u32, bool)>>,
+    legacy: &Mutex<Vec<(u32, bool)>>,
+    probe: impl FnOnce(u32) -> Option<bool>,
+) -> bool {
+    if !fast {
+        // Hold the mutex across probe so LARP_OPT_DRAW_BIND=0 preserves serialized device queries.
+        let mut known = legacy.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+            return ok;
+        }
+        let Some(ok) = probe(format) else {
+            return false;
+        };
+        known.push((format, ok));
+        return ok;
+    }
+    if let Some(slot) = fast_table.get(format as usize) {
+        return typed_store_slot!(slot, probe(format));
+    }
+    {
+        let known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+            return ok;
+        }
+    }
+    let Some(ok) = probe(format) else {
+        return false;
+    };
+    let mut known = overflow.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, existing)) = known.iter().find(|(f, _)| *f == format) {
+        return existing;
+    }
     known.push((format, ok));
     ok
+}
+
+/// Whether the host supports typed unordered access views in `format`.
+fn typed_store(format: u32) -> bool {
+    static FAST: [std::sync::atomic::AtomicU8; 193] = [const { std::sync::atomic::AtomicU8::new(0) }; 193];
+    static OVERFLOW: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    static LEGACY: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    typed_store_with(
+        format,
+        crate::perf_flags::opt_draw_bind(),
+        &FAST,
+        &OVERFLOW,
+        &LEGACY,
+        query_typed_store,
+    )
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
@@ -6066,7 +6154,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 }
 
 /// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
-/// and returns what they kept, for the caller to retire; `given` is told,
+/// and appends what they kept to `retired`; `given` is told,
 /// under `next`'s lock, how many of them were taken.
 ///
 /// A list's slots keep nothing (the list holds what they show): what
@@ -6079,17 +6167,15 @@ fn give_back<T>(
     next: &Mutex<(u32, Vec<bool>)>,
     kept: &[Mutex<Option<T>>],
     base: u32,
-    dynamic: u32,
     at: u32,
     n: u32,
+    retired: &mut Vec<T>,
     given: impl FnOnce(u32),
-) -> Vec<T> {
-    let mut old = Vec::new();
+) {
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
-    let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+    if let Some(slots) = guard.1.get_mut(at as usize..) {
         let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
+        for (i, taken) in slots.iter_mut().take(n as usize).enumerate() {
             if !*taken {
                 continue;
             }
@@ -6098,14 +6184,12 @@ fn give_back<T>(
             if let Some(slot) = kept.get(index)
                 && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
-                old.push(resource);
+                retired.push(resource);
             }
             *taken = false;
         }
         given(count);
     }
-    drop(guard);
-    old
 }
 
 /// The bits under `larp_shader::emit::BYTES_IN_HEAP` of a list's dword for
@@ -7377,7 +7461,7 @@ mod tests {
                     next.lock().unwrap().1[0] = true;
                     barrier.wait();
                     let mut count = 0;
-                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    give_back(&next, &kept, 0, 0, 1, &mut retired, |given| count = given);
                     assert_eq!(count, 1);
                     barrier.wait();
                     // The taker looks at the slot before the next round.
@@ -7422,14 +7506,81 @@ mod tests {
         let next = Mutex::new((0u32, vec![true, false, true, true]));
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
-        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
-        assert_eq!((count, old), (2, vec![2, 4]));
+        let mut old = Vec::new();
+        give_back(&next, &kept, 2, 0, 3, &mut old, |given| count = given);
+        assert_eq!(count, 2);
+        assert_eq!(old, [2, 4]);
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
         assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
-        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
-        assert_eq!((count, old), (1, vec![5]));
-        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
-        assert!(old.is_empty());
+        give_back(&next, &kept, 2, 3, u32::MAX, &mut old, |given| count = given);
+        assert_eq!(count, 1);
+        assert_eq!(old, [2, 4, 5]);
+        give_back(&next, &kept, 2, 9, 1, &mut old, |_| panic!("nothing to give back"));
+        assert_eq!(old, [2, 4, 5]);
+    }
+
+    #[test]
+    fn batched_give_back_pins_each_heap_and_retires_after_unlock() {
+        use super::super::{Heap, SHADER_HEAPS, registered_test_view_heap, release_dynamic_ranges, test_view_heap};
+
+        // A competing registry reader in another test would invalidate try_write.
+        const NAME: &str = "descriptor::host::tests::batched_give_back_pins_each_heap_and_retires_after_unlock";
+        if !std::env::args_os().any(|arg| arg == NAME) {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", NAME])
+                .output()
+                .expect("the test binary started again");
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && report.contains("test result: ok. 1 passed;"),
+                "{report}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        // Real registry and heap pointers, with numbered resources in place of COM objects.
+        let a = registered_test_view_heap();
+        let b = registered_test_view_heap();
+        let missing = test_view_heap();
+        let key = |heap: &Heap| std::ptr::from_ref(heap) as usize;
+        let (ka, kb) = (key(&a), key(&b));
+        let next_a = Mutex::new((0, vec![true; 4]));
+        let next_b = Mutex::new((0, vec![true; 4]));
+        let kept_a = [10, 11, 12, 13].map(|id| Mutex::new(Some(id)));
+        let kept_b = [20, 21, 22, 23].map(|id| Mutex::new(Some(id)));
+        let mut lookups = Vec::new();
+        let mut retired = Vec::new();
+        release_dynamic_ranges(
+            &[(ka, 0, 1), (ka, 1, 1), (kb, 0, 1), (ka, 2, 1), (key(&missing), 3, 1), (ka, 0, 1)],
+            |heap| {
+                lookups.push(key(heap));
+                Some(heap)
+            },
+            |heap, first, n, pending| {
+                assert!(SHADER_HEAPS.try_write().is_err(), "registry must pin the cached heap");
+                let (next, kept) = match key(heap) {
+                    k if k == ka => (&next_a, &kept_a),
+                    k if k == kb => (&next_b, &kept_b),
+                    _ => panic!("unregistered heap reached give_back"),
+                };
+                give_back(next, kept, 0, first, n, pending, |_| {});
+            },
+            |old| {
+                assert!(SHADER_HEAPS.try_write().is_ok(), "retirement still holds the registry");
+                if retired.is_empty() {
+                    // Even the last slot is reusable before the first retirement.
+                    let mut slots = next_a.try_lock().expect("released allocator lock");
+                    assert_eq!(free_run(&slots.1, 2, 1), Some(2));
+                    slots.1[2] = true;
+                    assert_eq!(kept_a[2].try_lock().unwrap().replace(99), None);
+                }
+                retired.push(old);
+            },
+        );
+        assert_eq!(lookups, [ka, kb, ka, ka], "only adjacent ranges share a lookup");
+        assert_eq!(retired, [10, 11, 20, 12]);
+        assert_eq!(next_a.lock().unwrap().1, [false, false, true, true]);
+        assert_eq!(next_b.lock().unwrap().1, [false, true, true, true]);
+        assert_eq!(*kept_a[2].lock().unwrap(), Some(99), "new owner's resource must survive");
+        assert_eq!(*kept_a[3].lock().unwrap(), Some(13), "a missing heap cannot reuse the last lookup");
     }
 
     /// Only a sampler's records are taken for one in a heap of views.
@@ -8651,5 +8802,186 @@ mod drawstat_tests {
         assert_eq!(readable_bucket(OTHER, true), READABLE_EMPTY);
         assert_eq!(readable_bucket(OTHER, false), OTHER);
         assert_eq!(readable_bucket(BUFFER_NONE, false), BUFFER_NONE);
+    }
+}
+
+#[cfg(test)]
+mod draw_bind_host_tests {
+    use super::{D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, typed_store_support, typed_store_with};
+    use std::sync::atomic::AtomicU8;
+    use std::sync::{Arc, Mutex, TryLockError, mpsc};
+    use std::time::Duration;
+
+    fn fresh_table() -> [AtomicU8; 193] {
+        [const { AtomicU8::new(0) }; 193]
+    }
+
+    #[test]
+    fn typed_store_retries_failed_feature_query_but_caches_unsupported() {
+        let failed = || typed_store_support(Err(windows::core::Error::empty()), Default::default());
+        assert_eq!(failed(), None);
+        assert_eq!(typed_store_support(Ok(()), Default::default()), Some(false));
+        let table = fresh_table();
+        let overflow = Mutex::new(Vec::new());
+        let legacy = Mutex::new(Vec::new());
+        for (format, fast) in [(28, true), (300, true), (28, false)] {
+            assert!(!typed_store_with(format, fast, &table, &overflow, &legacy, |_| failed()));
+            assert!(typed_store_with(format, fast, &table, &overflow, &legacy, |_| {
+                typed_store_support(Ok(()), D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+            }));
+        }
+    }
+
+    #[test]
+    fn loom_typed_store_racing_misses_keep_the_first_success() {
+        use loom::sync::{Arc, atomic::AtomicU8};
+
+        for other in [Some(false), None] {
+            loom::model(move || {
+                let slot = Arc::new(AtomicU8::new(0));
+                let worker = Arc::clone(&slot);
+                let peer = loom::thread::spawn(move || typed_store_slot!(&worker, other));
+                let observed = typed_store_slot!(&slot, Some(true));
+                let concurrent = peer.join().unwrap();
+                let cached = slot.load(std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(cached, if observed { 2 } else { 1 });
+                if other.is_some() {
+                    assert_eq!(concurrent, observed, "both successful callers must see the winner");
+                } else {
+                    assert!(observed, "a failed query cannot publish unsupported");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn typed_store_fast_probes_off_lock_and_legacy_holds_mutex() {
+        let fast = fresh_table();
+        let overflow = Mutex::new(Vec::new());
+        let legacy = Mutex::new(Vec::new());
+
+        let mut probes = 0usize;
+        assert!(typed_store_with(28, true, &fast, &overflow, &legacy, |_| {
+            assert!(overflow.try_lock().is_ok(), "fast probe must not lock overflow");
+            assert!(legacy.try_lock().is_ok(), "fast probe must not lock legacy");
+            probes += 1;
+            Some(true)
+        }));
+        assert!(typed_store_with(28, true, &fast, &overflow, &legacy, |_| {
+            panic!("fast hit must not probe again");
+        }));
+        assert!(!typed_store_with(87, true, &fast, &overflow, &legacy, |_| {
+            probes += 1;
+            Some(false)
+        }));
+        assert!(!typed_store_with(87, true, &fast, &overflow, &legacy, |_| {
+            panic!("fast false hit must not probe again");
+        }));
+
+        // Overflow format > 192 probes with no mutex held, then caches.
+        assert!(typed_store_with(300, true, &fast, &overflow, &legacy, |f| {
+            assert_eq!(f, 300);
+            assert!(overflow.try_lock().is_ok(), "overflow mutex must be dropped before probe");
+            assert!(legacy.try_lock().is_ok(), "overflow probe must not lock legacy");
+            probes += 1;
+            Some(true)
+        }));
+        assert!(typed_store_with(300, true, &fast, &overflow, &legacy, |_| {
+            panic!("overflow hit must not probe again");
+        }));
+
+        // Legacy mode holds its mutex across probe to preserve pre-PR serialized behavior.
+        assert!(typed_store_with(28, false, &fast, &overflow, &legacy, |_| {
+            assert!(
+                matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)),
+                "legacy mutex must be held during probe"
+            );
+            probes += 1;
+            Some(true)
+        }));
+        assert!(legacy.try_lock().is_ok(), "legacy mutex must be released after return");
+        assert!(typed_store_with(28, false, &fast, &overflow, &legacy, |_| {
+            panic!("legacy hit must not probe again");
+        }));
+
+        // Legacy mode uses the legacy mutex for formats > 192 as well.
+        assert!(!typed_store_with(300, false, &fast, &overflow, &legacy, |f| {
+            assert_eq!(f, 300);
+            assert!(
+                matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)),
+                "legacy mutex must be held during overflow-range probe"
+            );
+            assert!(overflow.try_lock().is_ok(), "legacy probe must not lock overflow");
+            probes += 1;
+            Some(false)
+        }));
+        assert!(legacy.try_lock().is_ok(), "legacy mutex must be released after return");
+        assert!(!typed_store_with(300, false, &fast, &overflow, &legacy, |_| {
+            panic!("legacy overflow-range hit must not probe again");
+        }));
+        assert_eq!(probes, 5);
+    }
+
+    #[test]
+    fn typed_store_legacy_serializes_concurrent_probe_under_mutex() {
+        let fast = Arc::new(fresh_table());
+        let overflow = Arc::new(Mutex::new(Vec::new()));
+        let legacy = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let (f1, o1, l1) = (Arc::clone(&fast), Arc::clone(&overflow), Arc::clone(&legacy));
+        let t1 = std::thread::spawn(move || {
+            typed_store_with(28, false, &f1, &o1, &l1, |fmt| {
+                assert_eq!(fmt, 28);
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).expect("release signal");
+                Some(true)
+            })
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("legacy probe entered");
+        assert!(
+            matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)),
+            "legacy mutex must remain held across probe"
+        );
+
+        let (f2, o2, l2) = (Arc::clone(&fast), Arc::clone(&overflow), Arc::clone(&legacy));
+        let t2 = std::thread::spawn(move || {
+            typed_store_with(28, false, &f2, &o2, &l2, |_| {
+                panic!("concurrent legacy caller must wait and reuse cached result");
+            })
+        });
+
+        release_tx.send(()).unwrap();
+        assert!(t1.join().unwrap());
+        assert!(t2.join().unwrap());
+        assert!(legacy.try_lock().is_ok(), "legacy mutex must be released after return");
+    }
+
+    #[test]
+    fn typed_store_none_host_does_not_poison_any_cache() {
+        let fast = fresh_table();
+        let overflow = Mutex::new(Vec::new());
+        let legacy = Mutex::new(Vec::new());
+
+        assert!(!typed_store_with(10, true, &fast, &overflow, &legacy, |_| None));
+        assert!(typed_store_with(10, true, &fast, &overflow, &legacy, |_| Some(true)));
+
+        assert!(!typed_store_with(250, true, &fast, &overflow, &legacy, |_| None));
+        assert!(typed_store_with(250, true, &fast, &overflow, &legacy, |_| Some(true)));
+
+        assert!(!typed_store_with(10, false, &fast, &overflow, &legacy, |_| {
+            assert!(
+                matches!(legacy.try_lock(), Err(TryLockError::WouldBlock)),
+                "legacy mutex must be held during None probe"
+            );
+            None
+        }));
+        assert!(
+            legacy.try_lock().is_ok(),
+            "legacy mutex must be released after None probe returns false"
+        );
+        assert!(typed_store_with(10, false, &fast, &overflow, &legacy, |_| Some(true)));
     }
 }
