@@ -2384,6 +2384,10 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    let shed_target = crate::cardmem::copies_shed_target();
+    if shed_target != 0 {
+        crate::shadow::shed_card_copies(shed_target);
+    }
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -9110,6 +9114,16 @@ enum Step {
     /// title memory, as they take a `Refresh`; it is never done on the card
     /// behind the flights ([`plan_card_order`]).
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+}
+
+/// Keeps a real, unsubmitted shader write alive without building a host list.
+#[cfg(test)]
+pub(crate) fn recorded_gpu_write_for_test(
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    address: usize,
+    len: usize,
+) -> impl Send {
+    Step::GpuWrite(shadow, address, len)
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -19070,6 +19084,57 @@ impl HostList {
             return false;
         }
         let deferred = self.deferred();
+        let mut gpu_writes: Vec<(&std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+        let mut gpu_write_index: FastMap<usize, usize> = FastMap::default();
+        let declare_shadow_writes =
+            |batch: &mut Batch, shadow: &std::sync::Arc<crate::shadow::Shadow>, ranges: &[(usize, usize)]| {
+                // The shaders start from the title's data: this copy's
+                // pending refresh first. The other copies' wait for
+                // the next flush of all (flushing all of them at every
+                // range a dispatch writes made thousands of write-watch
+                // askings a frame).
+                if batch.has(shadow) {
+                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
+                    batch.flush_one(shadow);
+                }
+                #[cfg(feature = "diagnostics")]
+                let snapshot = std::time::Instant::now();
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                shadow.writing_many(ranges);
+                #[cfg(feature = "diagnostics")]
+                {
+                    add(C::GpuWrites, ranges.len() as u64);
+                    add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
+                }
+            };
+        let flush_gpu_writes = |batch: &mut Batch,
+                                gpu_writes: &mut Vec<(&std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+                                gpu_write_index: &mut FastMap<usize, usize>| {
+            if gpu_writes.is_empty() {
+                return;
+            }
+            gpu_write_index.clear();
+            for (shadow, ranges) in gpu_writes.drain(..) {
+                declare_shadow_writes(batch, shadow, &ranges);
+            }
+        };
+        let flush_gpu_write_one = |batch: &mut Batch,
+                                   shadow: &std::sync::Arc<crate::shadow::Shadow>,
+                                   gpu_writes: &mut Vec<(&std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+                                   gpu_write_index: &mut FastMap<usize, usize>| {
+            if gpu_writes.is_empty() {
+                return;
+            }
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let Some(at) = gpu_write_index.remove(&key) else {
+                return;
+            };
+            let (target, ranges) = gpu_writes.swap_remove(at);
+            if let Some((moved, _)) = gpu_writes.get(at) {
+                gpu_write_index.insert(std::sync::Arc::as_ptr(moved) as usize, at);
+            }
+            declare_shadow_writes(batch, target, &ranges);
+        };
         let steps = &deferred.copies;
         // Asked once a list: most submissions have no step for the card, and
         // then no step is looked up.
@@ -19106,6 +19171,7 @@ impl HostList {
             let mut flushed = 0;
             let copied = match step {
                 &Step::Copy(dst, src, len, made) => {
+                    flush_gpu_writes(batch, &mut gpu_writes, &mut gpu_write_index);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -19157,6 +19223,7 @@ impl HostList {
                     };
                     // On the card, in the list's prelude ([`fill_late`]).
                     if has_planned && let Some((shadow, chunk, at, from)) = planned(step) {
+                        flush_gpu_write_one(batch, &shadow, &mut gpu_writes, &mut gpu_write_index);
                         #[cfg(feature = "diagnostics")]
                         {
                             add(C::Copies, 1);
@@ -19187,6 +19254,7 @@ impl HostList {
                     fill_run(&steps[at..next])
                 }
                 Step::Refresh(shadow, address, len, ask) => {
+                    flush_gpu_write_one(batch, shadow, &mut gpu_writes, &mut gpu_write_index);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Refreshes, 1);
@@ -19235,6 +19303,7 @@ impl HostList {
                     continue;
                 }
                 Step::Exact(shadow, address, len, ask) => {
+                    flush_gpu_write_one(batch, shadow, &mut gpu_writes, &mut gpu_write_index);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Refreshes, 1);
@@ -19245,6 +19314,7 @@ impl HostList {
                 }
                 Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
                     if matches!(step, Step::Run(_)) {
+                        flush_gpu_writes(batch, &mut gpu_writes, &mut gpu_write_index);
                         batch.title_written();
                     }
                     let phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
@@ -19263,23 +19333,13 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
-                    // The shaders start from the title's data: this copy's
-                    // pending refresh first. The other copies' wait for
-                    // the next flush of all (flushing all of them at every
-                    // range a dispatch writes made thousands of write-watch
-                    // askings a frame).
-                    if batch.has(shadow) {
-                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
-                        batch.flush_one(shadow);
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    let snapshot = std::time::Instant::now();
-                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                    shadow.writing(*address, *len);
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        add(C::GpuWrites, 1);
-                        add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    match gpu_write_index.get(&key).copied() {
+                        Some(idx) => gpu_writes[idx].1.push((*address, *len)),
+                        None => {
+                            gpu_write_index.insert(key, gpu_writes.len());
+                            gpu_writes.push((shadow, vec![(*address, *len)]));
+                        }
                     }
                     continue;
                 }
@@ -19287,6 +19347,7 @@ impl HostList {
             PREPARING[0].fetch_add(since().saturating_sub(flushed), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        flush_gpu_writes(batch, &mut gpu_writes, &mut gpu_write_index);
         had_deferred
     }
 }

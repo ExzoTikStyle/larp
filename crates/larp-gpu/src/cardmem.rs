@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`reserve_place_copy`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -183,6 +183,12 @@ impl Figures {
         self.budget != 0 && self.used > self.target()
     }
 
+    /// Whether local card memory use has exceeded the active budget
+    /// (`budget != 0 && used > budget`).
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
+
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
@@ -301,10 +307,13 @@ fn look_state() -> Look {
         return *l;
     }
     let asked = ASKED.load(Relaxed);
+    // Close the old generation *before* sampling. A placement completed
+    // during video_memory() may be absent from that sample. Carry its
+    // charge until the next look. LOOK keeps new snapshots behind the read.
+    l.placed_look = reset_placed_word(&PLACED_SINCE);
     l.figures = host.video_memory().map(|v| Snapshot::from_video_memory(v, asked, host.uma_classification()));
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.room_look = publish_room(&ROOM_LOOK, l.figures.map(|s| s.local.target().saturating_sub(s.local.used)));
-    l.placed_look = reset_placed_word(&PLACED_SINCE);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|s| s.local.over_target()) {
@@ -497,7 +506,7 @@ pub(crate) struct Sample {
 pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target raises the pressure to (far and middle
 /// bands thinned, the nearest whole).
-const CARD_OVER_MOST: u32 = 2;
+pub(crate) const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -631,18 +640,331 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-/// Reserves `bytes` against the card-memory placement budget and returns a
-/// token to release with [`release_place`] if placing on card memory fails.
-///
-/// With no figures, returns a zero-unit reservation so placement may proceed.
-pub(crate) fn reserve_place(bytes: u64) -> Option<PlaceReservation> {
-    reserve_place_with(&PLACED_SINCE, figures_with_look, bytes)
+/// Minimum and maximum card-memory budget reserved for copies with recent
+/// shader-write declarations so GPU-side piece comparison remains active
+/// between [`Figures::target`] and `budget` while `used <= budget`.
+pub(crate) const CARD_HOT_LEAST: u64 = 256 << 20;
+pub(crate) const CARD_HOT_MOST: u64 = 768 << 20;
+
+/// Scaled hot shader-write copy budget for `budget` bytes: a sixteenth of
+/// `budget` clamped to [`CARD_HOT_LEAST`]..=[`CARD_HOT_MOST`], or
+/// [`CARD_HOT_MOST`] when `budget == 0`.
+pub(crate) fn hot_copy_cap(budget: u64) -> u64 {
+    if budget == 0 {
+        CARD_HOT_MOST
+    } else {
+        (budget / 16).clamp(CARD_HOT_LEAST, CARD_HOT_MOST)
+    }
 }
 
-/// Releases an unused placement reservation back into [`PLACED_SINCE`] if the
-/// look active when it was reserved is still current.
-pub(crate) fn release_place(res: PlaceReservation) {
-    release_place_word(&PLACED_SINCE, res);
+/// Maximum bytes of hot shader-write copies kept on the card under `f`:
+/// [`hot_copy_cap`] while `used <= budget`, `0` once over budget.
+pub(crate) fn hot_copy_limit_for(f: Option<Figures>) -> u64 {
+    match f {
+        Some(f) if f.over_budget() => 0,
+        Some(f) => hot_copy_cap(f.budget),
+        None => CARD_HOT_MOST,
+    }
+}
+
+/// Current byte limit for hot shader-write copies kept on the card.
+pub(crate) fn hot_copy_limit() -> u64 {
+    hot_copy_limit_for(figures())
+}
+
+/// Whether placing new cold card-backed or mapped copies of title memory is
+/// blocked by card memory pressure (`used > budget` or `pressure >= MOST_PRESSURE`).
+pub(crate) fn copies_blocked_at(f: Figures, pressure: u32) -> bool {
+    f.over_budget() || pressure >= MOST_PRESSURE
+}
+
+/// Dynamic ceiling for card-mirrored buffer copies (`CARD_MOST` at most,
+/// scaled to a quarter of `f.target()` on smaller budgets).
+pub(crate) fn copies_card_cap_for(f: Figures, max_bytes: u64) -> u64 {
+    if f.budget == 0 { max_bytes } else { (f.target() / 4).min(max_bytes) }
+}
+
+/// Current dynamic ceiling for card-mirrored buffer copies.
+pub(crate) fn copies_card_cap(max_bytes: u64) -> u64 {
+    figures().map_or(max_bytes, |f| copies_card_cap_for(f, max_bytes))
+}
+
+/// Dynamic ceiling for mapped loose windows (`WINDOW_MAPPED_MOST` at most,
+/// scaled to 30% of `f.target()` on smaller budgets so 16+ GiB cards saturate
+/// at `WINDOW_MAPPED_MOST`).
+pub(crate) fn copies_mapped_cap_for(f: Figures, max_bytes: u64) -> u64 {
+    if f.budget == 0 { max_bytes } else { (f.target() / 10 * 3).min(max_bytes) }
+}
+
+/// Current dynamic ceiling for mapped loose windows.
+pub(crate) fn copies_mapped_cap(max_bytes: u64) -> u64 {
+    figures().map_or(max_bytes, |f| copies_mapped_cap_for(f, max_bytes))
+}
+
+/// Combined dynamic ceiling for placeable `Pool::Copies` allocations
+/// (card-mirrored buffers plus mapped windows), 40% of `f.target()` at most.
+pub(crate) fn copies_placeable_cap_for(f: Figures, max_bytes: u64) -> u64 {
+    if f.budget == 0 { max_bytes } else { (f.target() / 10 * 4).min(max_bytes) }
+}
+
+/// Target bytes of placeable card/mapped copies to shed back to PC memory in
+/// `Host::sweep()`, or `0` when the card is not under copy-shedding pressure.
+pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32) -> u64 {
+    const SHED_MIN: u64 = 64 << 20;
+    const SHED_MAX: u64 = 512 << 20;
+    if let Some(excess) = f.filter(|f| f.budget != 0 && f.used > f.target()).map(|f| f.used - f.target()) {
+        excess.clamp(SHED_MIN, SHED_MAX)
+    } else if pressure >= CARD_OVER_MOST {
+        SHED_MIN
+    } else {
+        0
+    }
+}
+
+/// Current byte target for shedding cold placeable card/mapped copies.
+pub(crate) fn copies_shed_target() -> u64 {
+    copies_shed_target_for(figures(), pressure_level())
+}
+
+/// Whether a cold placeable copy of `bytes` may be placed in card memory under
+/// `s`, `placed`, `pressure`, and `placeable_bytes`.
+#[cfg(test)]
+fn may_place_at(
+    s: Snapshot,
+    placed: u64,
+    bytes: u64,
+    pressure: u32,
+    placeable_bytes: u64,
+) -> bool {
+    fits_cold_budget(s, placed, bytes, pressure)
+        && placeable_bytes.saturating_add(bytes)
+            <= copies_placeable_cap_for(s.local, crate::shadow::COPIES_PLACEABLE_MOST)
+}
+
+fn fits_cold_budget(s: Snapshot, placed: u64, bytes: u64, pressure: u32) -> bool {
+    if copies_blocked_at(s.local, pressure) {
+        return false;
+    }
+    let used_before = s.local.used.saturating_add(placed);
+    used_before.saturating_add(bytes) <= s.placement_cap(used_before)
+}
+
+fn fits_hot_budget(f: Figures, placed: u64, bytes: u64) -> bool {
+    !f.over_budget() && (f.budget == 0 || f.used.saturating_add(placed).saturating_add(bytes) <= f.budget)
+}
+
+fn fits_hot_cap(budget: u64, committed_hot: u64, new_inflight: u64) -> bool {
+    committed_hot.saturating_add(new_inflight) <= hot_copy_cap(budget)
+}
+
+/// Whether a hot shader-write copy of `bytes` may be placed on the card under
+/// `f`, `placed`, and `hot_bytes`: strictly requires `used <= budget` and
+/// `used + placed + bytes <= budget` when `budget != 0`, and
+/// `hot_bytes + bytes <= hot_copy_cap(f.budget)`.
+#[cfg(test)]
+pub(crate) fn may_place_hot_at(f: Figures, placed: u64, bytes: u64, hot_bytes: u64) -> bool {
+    fits_hot_budget(f, placed, bytes) && fits_hot_cap(f.budget, hot_bytes, bytes)
+}
+
+/// Staging and cold copies drop their token on successful allocation and
+/// explicitly return it with [`release_place`] on failure.
+pub(crate) struct AllocationPlace(Option<PlaceReservation>);
+
+impl Drop for AllocationPlace {
+    fn drop(&mut self) {
+        if let Some(res) = self.0.take() {
+            if std::thread::panicking() {
+                release_place_word(&PLACED_SINCE, res);
+            } else {
+                commit_place_word(&PLACED_SINCE, res);
+            }
+        }
+    }
+}
+
+/// Reserves card memory until the staging allocation completes.
+pub(crate) fn reserve_place(bytes: u64) -> Option<AllocationPlace> {
+    reserve_place_with(&PLACED_SINCE, figures_with_look, bytes).map(|res| AllocationPlace(Some(res)))
+}
+
+// A single admission point for card mirrors and mapped windows. The charge
+// covers allocation, publication and retirement without a handoff gap.
+static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Live or in-progress copy bytes counted against cold placement.
+pub(crate) struct CopyCharge<'a, W: PlacedWord = AtomicU64> {
+    counter: &'a W,
+    bytes: u64,
+}
+
+impl<W: PlacedWord> Drop for CopyCharge<'_, W> {
+    fn drop(&mut self) {
+        let _ = self.counter.update(|n| n.checked_sub(self.bytes));
+    }
+}
+
+fn charge_copy<W: PlacedWord>(counter: &W, bytes: u64, cap: u64) -> Option<CopyCharge<'_, W>> {
+    counter.update(|n| n.checked_add(bytes).filter(|&next| next <= cap)).ok()?;
+    Some(CopyCharge { counter, bytes })
+}
+
+/// Hot copies bypass the dynamic cold limit but count against subsequent
+/// cold admissions, just as a live card mirror does.
+pub(crate) fn charge_hot_copy(bytes: u64) -> Option<CopyCharge<'static>> {
+    charge_copy(&COPY_BYTES, bytes, crate::shadow::COPIES_PLACEABLE_MOST)
+}
+
+/// Reserves both the placement budget and the combined copy cap. Dropping
+/// the charge refunds the latter even if allocation or publication fails.
+pub(crate) fn reserve_place_copy(bytes: u64) -> Option<(AllocationPlace, CopyCharge<'static>)> {
+    let (place, charge) = reserve_copy_with(&PLACED_SINCE, &COPY_BYTES, figures_with_look, bytes, pressure_level())?;
+    Some((AllocationPlace(Some(place)), charge))
+}
+
+fn reserve_copy_with<'a, W: PlacedWord>(
+    placed: &W,
+    copies: &'a W,
+    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64),
+    bytes: u64,
+    pressure: u32,
+) -> Option<(PlaceReservation, CopyCharge<'a, W>)> {
+    if pressure >= MOST_PRESSURE {
+        return None;
+    }
+    for _ in 0..8 {
+        let (figures, look) = snapshot();
+        let max = crate::shadow::COPIES_PLACEABLE_MOST;
+        let cap = figures.map_or(max, |s| copies_placeable_cap_for(s.local, max));
+        let charge = charge_copy(copies, bytes, cap)?;
+        match try_reserve_for_look_with(
+            placed, look, figures, bytes,
+            &|s, before, req| fits_cold_budget(s, before, req, pressure),
+        ) {
+            ReserveAttempt::Reserved(place) => return Some((place, charge)),
+            ReserveAttempt::OverBudget => return None,
+            ReserveAttempt::StaleLook => continue,
+        }
+    }
+    None
+}
+
+/// Reserves `bytes` for a hot shader-write card copy within [`hot_copy_cap`],
+/// strictly gated on `used + placed + bytes <= budget` and serializing
+/// in-flight hot accounting under [`HOT_INFLIGHT_BYTES`] until the returned
+/// RAII [`HotPlaceReservation`] is committed via [`HotPlaceReservation::commit_hot`]
+/// after winning publication and registering in `shadow::CARDED`, or rolled back
+/// on drop.
+pub(crate) fn reserve_place_hot(bytes: u64) -> Option<HotPlaceReservation<'static>> {
+    reserve_place_hot_with_keep(
+        &PLACED_SINCE,
+        &HOT_INFLIGHT_BYTES,
+        figures_with_look,
+        bytes,
+        crate::shadow::hot_card_bytes_into,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn reserve_place_hot_for_test<'a>(
+    placed: &'a AtomicU64,
+    hot_inflight: &'a Mutex<u64>,
+    budget: u64,
+    used: u64,
+    bytes: u64,
+    hot_bytes: impl Fn() -> u64,
+) -> Option<HotPlaceReservation<'a>> {
+    let sample = Snapshot {
+        local: Figures {
+            system: budget,
+            budget,
+            used,
+        },
+        non_local_budget: 0,
+        non_local_used: 0,
+        non_local_tight: false,
+    };
+    reserve_place_hot_with(placed, hot_inflight, || (Some(sample), 0), bytes, hot_bytes)
+}
+
+#[cfg(test)]
+fn reserve_place_hot_with<'a, W: PlacedWord, H: HotInflightLock>(
+    placed: &'a W,
+    hot_inflight: &'a H,
+    snapshot: impl FnMut() -> (Option<Snapshot>, u64),
+    bytes: u64,
+    mut hot_bytes: impl FnMut() -> u64,
+) -> Option<HotPlaceReservation<'a, W, H>> {
+    reserve_place_hot_with_keep(placed, hot_inflight, snapshot, bytes, move |_: &mut Vec<()>| {
+        hot_bytes()
+    })
+}
+
+fn reserve_place_hot_with_keep<'a, W: PlacedWord, H: HotInflightLock, T>(
+    placed: &'a W,
+    hot_inflight: &'a H,
+    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64),
+    bytes: u64,
+    mut hot_bytes: impl FnMut(&mut Vec<T>) -> u64,
+) -> Option<HotPlaceReservation<'a, W, H>> {
+    for _ in 0..8 {
+        let (figures, expected_look) = snapshot();
+        let place = match try_reserve_for_look_with(
+            placed,
+            expected_look,
+            figures,
+            bytes,
+            &|s, placed_before, req| fits_hot_budget(s.local, placed_before, req),
+        ) {
+            ReserveAttempt::Reserved(place) => place,
+            ReserveAttempt::OverBudget => return None,
+            ReserveAttempt::StaleLook => continue,
+        };
+        let budget = figures.map_or(0, |s| s.local.budget);
+        let mut guard = HotPlaceReservation {
+            placed,
+            place: Some(place),
+            hot_inflight,
+            bytes: 0,
+        };
+        // Declared strictly before acquiring `hot_inflight` (and after `guard` so
+        // `keep_alive` drops first) so any `Arc<T>` upgraded inside `hot_bytes`
+        // drops strictly after BOTH `CARDED` and `HOT_INFLIGHT_BYTES` unlock, even on unwind.
+        let mut keep_alive: Vec<T> = Vec::new();
+        // Serialize hot-cap admission against concurrent hot reservations,
+        // commits, and rollbacks under `hot_inflight` (leaf lock order:
+        // `HOT_INFLIGHT_BYTES` -> `CARDED`, never nested with `LOOK`,
+        // `BUFFERS`, or `PLACED_SINCE`'s CAS loop, and never held across
+        // D3D12 allocation or last-owner `Arc<Shadow>` COM `Release`). Reading
+        // `hot_bytes` while holding `hot_inflight` prevents an ABA overshoot
+        // where a concurrent caller reserves, registers in `CARDED`, and
+        // commits back to zero in-flight between sampling and reserving.
+        let admitted = hot_inflight.lock_inflight(|inflight| {
+            let Some(new_inflight) = inflight.checked_add(bytes) else {
+                return false;
+            };
+            let committed_hot = hot_bytes(&mut keep_alive);
+            if fits_hot_cap(budget, committed_hot, new_inflight) {
+                *inflight = new_inflight;
+                true
+            } else {
+                false
+            }
+        });
+        if admitted {
+            guard.bytes = bytes;
+            return Some(guard);
+        }
+        // Hot cap refused: dropping `guard` refunds `placed` before returning.
+        return None;
+    }
+    None
+}
+
+/// Refunds an unsuccessful staging or cold copy allocation, across looks.
+pub(crate) fn release_place(mut place: AllocationPlace) {
+    if let Some(res) = place.0.take() {
+        release_place_word(&PLACED_SINCE, res);
+    }
 }
 
 enum ReserveAttempt {
@@ -651,24 +973,14 @@ enum ReserveAttempt {
     StaleLook,
 }
 
-fn try_reserve_for_look(
+fn try_reserve_for_look_with(
     placed: &impl PlacedWord,
     expected_look: u64,
     figures: Option<Snapshot>,
     bytes: u64,
+    allow: &impl Fn(Snapshot, u64, u64) -> bool,
 ) -> ReserveAttempt {
     let expected_look = expected_look & PLACED_LOOK_MASK;
-    let Some(f) = figures else {
-        let live_look = (placed.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
-        return if live_look == expected_look {
-            ReserveAttempt::Reserved(PlaceReservation {
-                look: expected_look,
-                units: 0,
-            })
-        } else {
-            ReserveAttempt::StaleLook
-        };
-    };
     let units = bytes.div_ceil(PLACED_UNIT);
     if units > PLACED_UNITS_MASK {
         return ReserveAttempt::OverBudget;
@@ -688,12 +1000,19 @@ fn try_reserve_for_look(
         else {
             return None;
         };
-        let used_before_request = f.local.used.saturating_add(cur_units.saturating_mul(PLACED_UNIT));
-        let total = used_before_request.saturating_add(units.saturating_mul(PLACED_UNIT));
-        (total <= f.placement_cap(used_before_request)).then_some((look << PLACED_UNITS_BITS) | new_units)
+        let placed_before = cur_units.saturating_mul(PLACED_UNIT);
+        let req_bytes = units.saturating_mul(PLACED_UNIT);
+        // Even a look without figures can be followed by one with a budget
+        // while this allocation is still outstanding. Pending is a subset
+        // of total, so the bound on new_units protects both fields.
+        if figures.is_some_and(|f| !allow(f, placed_before, req_bytes)) {
+            return None;
+        }
+        Some((cur & !PLACED_UNITS_MASK) + (units << PENDING_SHIFT) + new_units)
     });
     match updated {
         Ok(_) => ReserveAttempt::Reserved(PlaceReservation {
+            #[cfg(test)]
             look: expected_look,
             units,
         }),
@@ -707,9 +1026,13 @@ fn reserve_place_with<W: PlacedWord>(
     mut snapshot: impl FnMut() -> (Option<Snapshot>, u64),
     bytes: u64,
 ) -> Option<PlaceReservation> {
+    let allow = |f: Snapshot, placed_before, req| {
+        let used_before_request = f.local.used.saturating_add(placed_before);
+        used_before_request.saturating_add(req) <= f.placement_cap(used_before_request)
+    };
     for _ in 0..8 {
         let (figures, expected_look) = snapshot();
-        match try_reserve_for_look(placed, expected_look, figures, bytes) {
+        match try_reserve_for_look_with(placed, expected_look, figures, bytes, &allow) {
             ReserveAttempt::Reserved(res) => return Some(res),
             ReserveAttempt::OverBudget => return None,
             ReserveAttempt::StaleLook => {}
@@ -718,31 +1041,16 @@ fn reserve_place_with<W: PlacedWord>(
     None
 }
 
-fn release_place_word(placed: &impl PlacedWord, res: PlaceReservation) {
-    if res.units == 0 {
-        return;
-    }
-    let _ = placed.update(|cur| {
-        let look = (cur >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
-        if look != res.look {
-            return None;
-        }
-        let cur_units = cur & PLACED_UNITS_MASK;
-        let new_units = cur_units.saturating_sub(res.units);
-        Some((look << PLACED_UNITS_BITS) | new_units)
-    });
+// A successful allocation stays in the total until the next sample. Failure
+// removes both charges. Neither operation depends on the generation: reset
+// carries the pending subset forward, even through generation wrap. Each
+// operation consumes a unique ticket, so neither field can borrow from the next.
+fn commit_place_word(placed: &impl PlacedWord, res: PlaceReservation) {
+    let _ = placed.update(|cur| cur.checked_sub(res.units << PENDING_SHIFT));
 }
 
-/// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// at or below four fifths of the budget. With little shared memory left
-/// on a discrete card, stop accepting copies once prior use reaches three
-/// quarters. Copies are made as the world loads, before its textures
-/// and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    reserve_place(bytes).is_some()
+fn release_place_word(placed: &impl PlacedWord, res: PlaceReservation) {
+    let _ = placed.update(|cur| cur.checked_sub((res.units << PENDING_SHIFT) | res.units));
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -989,13 +1297,16 @@ fn share_under(wine: bool) -> u64 {
     if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
 }
 
-const PLACED_UNIT: u64 = 4096;
-const PLACED_UNITS_BITS: u32 = 40;
-const PLACED_UNITS_MASK: u64 = (1 << PLACED_UNITS_BITS) - 1;
+pub(crate) const PLACED_UNIT: u64 = 4096;
+// Two 22-bit counts in 4 KiB units (just under 16 GiB per look), then
+// the 20-bit generation. Requests beyond the counters fall back to RAM.
+const PENDING_SHIFT: u32 = 22;
+const PLACED_UNITS_BITS: u32 = 2 * PENDING_SHIFT;
+pub(crate) const PLACED_UNITS_MASK: u64 = (1 << PENDING_SHIFT) - 1;
 const PLACED_LOOK_BITS: u32 = 64 - PLACED_UNITS_BITS;
 const PLACED_LOOK_MASK: u64 = (1 << PLACED_LOOK_BITS) - 1;
 
-trait PlacedWord {
+pub(crate) trait PlacedWord {
     fn load_acquire(&self) -> u64;
     fn update(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64>;
 }
@@ -1010,23 +1321,93 @@ impl PlacedWord for AtomicU64 {
     }
 }
 
-/// An active budget reservation from [`reserve_place`], tied to the look
-/// active when it was issued so stale releases after a fresh look are no-ops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PlaceReservation {
+/// Leaf mutex abstraction over in-flight hot card-copy bytes so `loom` can
+/// exhaustively model admission/commit/rollback interleavings alongside
+/// `std::sync::Mutex<u64>`.
+pub(crate) trait HotInflightLock {
+    fn lock_inflight<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R;
+}
+
+impl HotInflightLock for Mutex<u64> {
+    fn lock_inflight<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R {
+        let mut inflight = self.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut inflight)
+    }
+}
+
+/// A pending placement carried forward until committed or refunded.
+#[derive(Debug)]
+struct PlaceReservation {
+    #[cfg(test)]
     look: u64,
     units: u64,
 }
 
-/// The current look generation (upper 24 bits) and [`PLACED_UNIT`]s reserved
-/// since the last look at the system (lower 40 bits).
+/// Generation-aware RAII rollback guard for a hot card-copy reservation.
+///
+/// Holds both the pending placement against `PLACED_SINCE` across looks
+/// and the in-flight hot byte claim against
+/// [`HOT_INFLIGHT_BYTES`] until the copy wins publication and is registered in
+/// `shadow::CARDED` ([`HotPlaceReservation::commit_hot`]).
+///
+/// Dropping an uncommitted reservation — on allocation failure, panic
+/// unwinding, or losing the `shadow::lookup` publication race — refunds both
+/// the in-flight hot bytes and the outstanding placement in `PLACED_SINCE`.
+#[derive(Debug)]
+pub(crate) struct HotPlaceReservation<
+    'a,
+    W: PlacedWord = AtomicU64,
+    H: HotInflightLock = Mutex<u64>,
+> {
+    placed: &'a W,
+    place: Option<PlaceReservation>,
+    hot_inflight: &'a H,
+    bytes: u64,
+}
+
+impl<W: PlacedWord, H: HotInflightLock> HotPlaceReservation<'_, W, H> {
+    /// Commits the hot reservation after winning publication and registering
+    /// the copy in `shadow::CARDED`.
+    ///
+    /// Releases the in-flight hot byte claim (now represented in `CARDED`)
+    /// while keeping the `PLACED_SINCE` budget reservation active for the
+    /// current look.
+    pub(crate) fn commit_hot(mut self) {
+        if let Some(place) = self.place.take() {
+            commit_place_word(self.placed, place);
+        }
+        // Drop returns the in-flight bytes on both commit and rollback.
+    }
+}
+
+impl<W: PlacedWord, H: HotInflightLock> Drop for HotPlaceReservation<'_, W, H> {
+    fn drop(&mut self) {
+        if let Some(place) = self.place.take() {
+            release_place_word(self.placed, place);
+        }
+        if self.bytes != 0 {
+            self.hot_inflight.lock_inflight(|inflight| {
+                *inflight = inflight.saturating_sub(self.bytes);
+            });
+        }
+    }
+}
+
+/// From high to low: generation, pending units and total units charged.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of hot shader-write card copies currently reserved by
+/// [`reserve_place_hot`] and not yet committed after `shadow::CARDED`
+/// registration. Serializes hot-cap admission with commits and rollbacks
+/// (leaf lock order: `HOT_INFLIGHT_BYTES` -> `shadow::CARDED`).
+static HOT_INFLIGHT_BYTES: Mutex<u64> = Mutex::new(0);
 
 fn reset_placed_word(placed: &impl PlacedWord) -> u64 {
     let mut next_look = 0;
     let _ = placed.update(|cur| {
         next_look = ((cur >> PLACED_UNITS_BITS).wrapping_add(1)) & PLACED_LOOK_MASK;
-        Some(next_look << PLACED_UNITS_BITS)
+        let pending = (cur >> PENDING_SHIFT) & PLACED_UNITS_MASK;
+        Some((next_look << PLACED_UNITS_BITS) | (pending << PENDING_SHIFT) | pending)
     });
     next_look
 }
@@ -1221,6 +1602,13 @@ mod tests {
         }
     }
 
+    impl HotInflightLock for loom::sync::Mutex<u64> {
+        fn lock_inflight<R>(&self, f: impl FnOnce(&mut u64) -> R) -> R {
+            let mut inflight = self.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut inflight)
+        }
+    }
+
     /// Figures that are not there, or with no budget, are no full card.
     #[test]
     fn headroom_tells_an_unknown_budget_from_a_full_card() {
@@ -1374,18 +1762,19 @@ mod tests {
         let look1 = reset_placed_word(&placed);
         assert_eq!(look1, 1);
 
-        let current = reserve_place_with(&placed, || (figures, look1), 16 << 20)
-            .expect("16 MiB fits in look 1");
+        assert!(reserve_place_with(&placed, || (figures, look1), 16 << 20).is_none());
+        let current = reserve_place_with(&placed, || (figures, look1), 8 << 20)
+            .expect("8 MiB fits alongside the outstanding 32 MiB");
         release_place_word(&placed, stale);
 
         assert_eq!(
             placed.load(Relaxed) & PLACED_UNITS_MASK,
-            (16 << 20) / PLACED_UNIT,
+            (8 << 20) / PLACED_UNIT,
             "stale release from look 0 must not refund or underflow look 1"
         );
         assert!(
-            reserve_place_with(&placed, || (figures, look1), 32 << 20).is_none(),
-            "look 1 must retain its 16 MiB reservation after stale release"
+            reserve_place_with(&placed, || (figures, look1), 33 << 20).is_none(),
+            "look 1 must retain its 8 MiB reservation after stale release"
         );
 
         release_place_word(&placed, current);
@@ -1393,14 +1782,31 @@ mod tests {
     }
 
     #[test]
-    fn reserve_place_without_figures_allows_placement_and_ignores_release() {
+    fn full_pending_counter_never_carries_into_the_generation() {
+        let placed = AtomicU64::new(0);
+        let max = PLACED_UNITS_MASK * PLACED_UNIT;
+        let all = reserve_place_with(&placed, || (None, 0), max).expect("counter limit fits");
+        assert!(reserve_place_with(&placed, || (None, 0), 1).is_none());
+        let look = reset_placed_word(&placed);
+        assert_eq!(look, 1);
+        assert!(reserve_place_with(&placed, || (None, look), 1).is_none());
+        release_place_word(&placed, all);
+        assert_eq!(placed.load(Relaxed), look << PLACED_UNITS_BITS);
+        assert!(reserve_place_with(&placed, || (None, look), max + 1).is_none());
+        assert!(reserve_place_with(&placed, || (None, look), max).is_some());
+    }
+
+    #[test]
+    fn reserve_place_without_figures_tracks_pending_until_the_next_sample() {
         let placed = AtomicU64::new(0);
         let res = reserve_place_with(&placed, || (None, 0), 32 << 20)
             .expect("no-figures path permits placement");
-        assert_eq!(res, PlaceReservation { look: 0, units: 0 });
-        assert_eq!(placed.load(Relaxed), 0);
+        let next = reset_placed_word(&placed);
+        let tight = local_sample(8 * GB, 8 * GB / 10 * 8 - 32 * MB);
+        assert!(reserve_place_with(&placed, || (Some(tight), next), 1).is_none());
         release_place_word(&placed, res);
-        assert_eq!(placed.load(Relaxed), 0);
+        assert_eq!(placed.load(Relaxed), next << PLACED_UNITS_BITS);
+        assert!(reserve_place_with(&placed, || (Some(tight), next), 32 * MB).is_some());
     }
 
     #[test]
@@ -1460,7 +1866,7 @@ mod tests {
 
             let budget = 8u64 << 30;
             let cap = budget / 10 * 8;
-            let loose = local_sample(budget, cap - (40 << 20));
+            let loose = local_sample(budget, cap - (48 << 20));
             let placed = Arc::new(AtomicU64::new(0));
             let state = Arc::new(Mutex::new((Some(loose), 0u64)));
             let look0_res = reserve_place_with(&*placed, || (Some(loose), 0), 32 << 20)
@@ -1962,5 +2368,724 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hot_copy_cap_scales_with_budget_between_least_and_most() {
+        assert_eq!(CARD_HOT_LEAST, 256 << 20);
+        assert_eq!(CARD_HOT_MOST, 768 << 20);
+        // 4 GiB card clamps to CARD_HOT_LEAST (256 MiB).
+        assert_eq!(hot_copy_cap(4 * GB), CARD_HOT_LEAST);
+        // 8 GiB card scales cleanly to 512 MiB (budget / 16).
+        assert_eq!(hot_copy_cap(8 * GB), 512 << 20);
+        // 12 GiB card scales to 768 MiB (budget / 16 == CARD_HOT_MOST).
+        assert_eq!(hot_copy_cap(12 * GB), CARD_HOT_MOST);
+        // 16–32 GiB cards saturate at CARD_HOT_MOST (768 MiB).
+        assert_eq!(hot_copy_cap(16 * GB), CARD_HOT_MOST);
+        assert_eq!(hot_copy_cap(24 * GB), CARD_HOT_MOST);
+        assert_eq!(hot_copy_cap(32 * GB), CARD_HOT_MOST);
+        // Unknown (0) budget falls back to CARD_HOT_MOST.
+        assert_eq!(hot_copy_cap(0), CARD_HOT_MOST);
+    }
+
+    #[test]
+    fn may_place_hot_at_permits_between_target_and_budget_and_never_exceeds_budget() {
+        let f8 = Figures { budget: 8 * GB, system: 8 * GB, used: 0 };
+        let cap8 = hot_copy_cap(8 * GB);
+        assert_eq!(cap8, 512 << 20);
+        let over_target = Figures { used: f8.target() + (16 << 20), ..f8 };
+        let over_target_snap = local_sample(f8.budget, over_target.used);
+
+        // Cold placement is blocked past 80% / target, while hot placement is permitted
+        // between target() and budget up to hot_copy_cap(budget) when used + placed + bytes <= budget.
+        assert!(!may_place_at(over_target_snap, 0, 64 * MB, 0, 0));
+        assert!(may_place_hot_at(over_target, 0, 64 * MB, 0));
+        assert!(may_place_hot_at(over_target, 0, 64 * MB, cap8 - 64 * MB));
+        // Refuses once hot_used + bytes > hot_copy_cap or hot_used >= hot_copy_cap.
+        assert!(!may_place_hot_at(over_target, 0, 64 * MB + 1, cap8 - 64 * MB));
+        assert!(!may_place_hot_at(over_target, 0, 1, cap8));
+
+        // Hard invariant: NEVER exceed adapter budget (used + placed + bytes <= budget).
+        let near_budget = Figures { used: f8.budget - 32 * MB, ..f8 };
+        assert!(may_place_hot_at(near_budget, 0, 32 * MB, 0));
+        assert!(!may_place_hot_at(near_budget, 0, 32 * MB + 1, 0));
+        assert!(!may_place_hot_at(near_budget, 16 * MB, 32 * MB, 0));
+
+        let at_budget = Figures { used: f8.budget, ..f8 };
+        assert!(!may_place_hot_at(at_budget, 0, 64 * MB, 0));
+        assert!(!may_place_hot_at(at_budget, 0, 1, 0));
+
+        let over_budget = Figures { used: f8.budget + 1, ..f8 };
+        assert!(!may_place_hot_at(over_budget, 0, 1, 0));
+        assert!(!may_place_hot_at(over_budget, 0, 0, 0));
+
+        // Overflow safety.
+        assert!(!may_place_hot_at(over_target, u64::MAX, 1, 0));
+        assert!(!may_place_hot_at(over_target, 0, 1, u64::MAX));
+
+        // hot_copy_limit_for enforces 0 when over budget, scaled cap when <= budget.
+        assert_eq!(hot_copy_limit_for(Some(over_target)), cap8);
+        assert_eq!(hot_copy_limit_for(Some(at_budget)), cap8);
+        assert_eq!(hot_copy_limit_for(Some(over_budget)), 0);
+        assert_eq!(hot_copy_limit_for(None), CARD_HOT_MOST);
+        assert_eq!(hot_copy_limit_for(Some(Figures { budget: 0, system: 0, used: GB })), CARD_HOT_MOST);
+    }
+
+    #[test]
+    fn large_gpu_under_target_matches_baseline_cold_placement_and_no_shed() {
+        let card_most = 1024 * MB;
+        let mapped_most = 4096 * MB;
+        let placeable_most = card_most + mapped_most;
+
+        for budget in [15 * GB + 256 * MB, 16 * GB, 24 * GB, 32 * GB] {
+            let f = Figures { budget, system: budget, used: budget / 2 };
+            let s = local_sample(budget, f.used);
+            assert_eq!(copies_card_cap_for(f, card_most), card_most);
+            assert_eq!(copies_mapped_cap_for(f, mapped_most), mapped_most);
+            assert_eq!(copies_placeable_cap_for(f, placeable_most), placeable_most);
+            assert_eq!(copies_shed_target_for(Some(f), 0), 0);
+            assert!(may_place_at(s, 0, 64 * MB, 0, placeable_most - 64 * MB));
+            // Exact 80% placement cap parity with 390b460b when used <= target().
+            let cap80 = budget / 10 * 8;
+            let at_80 = local_sample(budget, cap80 - 64 * MB);
+            assert!(may_place_at(at_80, 0, 64 * MB, 0, 0));
+            assert!(!may_place_at(at_80, 0, 64 * MB + 1, 0, 0));
+        }
+    }
+
+    #[test]
+    fn cold_copies_pressure_caps_and_shed_target_behave_cleanly_on_small_cards() {
+        let small = Figures { budget: 4 * GB, system: 4 * GB, used: 0 };
+        let card_most = 1024 * MB;
+        let mapped_most = 4096 * MB;
+        let placeable_most = card_most + mapped_most;
+
+        assert_eq!(copies_card_cap_for(small, card_most), small.target() / 4);
+        assert_eq!(copies_mapped_cap_for(small, mapped_most), small.target() / 10 * 3);
+        assert_eq!(copies_placeable_cap_for(small, placeable_most), small.target() / 10 * 4);
+        assert!(copies_card_cap_for(small, card_most) < card_most);
+        assert!(copies_mapped_cap_for(small, mapped_most) < mapped_most);
+        assert!(copies_placeable_cap_for(small, placeable_most) < placeable_most);
+
+        let cap = copies_placeable_cap_for(small, placeable_most);
+        let small_snap = local_sample(4 * GB, 0);
+        assert!(may_place_at(small_snap, 0, 64 * MB, 0, cap - 64 * MB));
+        assert!(!may_place_at(small_snap, 0, 64 * MB + 1, 0, cap - 64 * MB));
+
+        // copies_blocked_at blocks past budget or at MOST_PRESSURE.
+        let f8 = Figures { budget: 8 * GB, system: 8 * GB, used: 0 };
+        assert!(!copies_blocked_at(Figures { used: f8.target(), ..f8 }, 0));
+        assert!(!copies_blocked_at(Figures { used: f8.budget, ..f8 }, CARD_OVER_MOST));
+        assert!(copies_blocked_at(Figures { used: f8.budget + 1, ..f8 }, 0));
+        assert!(copies_blocked_at(f8, MOST_PRESSURE));
+
+        // Shed target scales with overrun past target and pressure >= CARD_OVER_MOST.
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target(), ..f8 }), 0), 0);
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target(), ..f8 }), CARD_OVER_MOST), 64 * MB);
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 16 * MB, ..f8 }), 0), 64 * MB);
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 200 * MB, ..f8 }), 0), 200 * MB);
+        assert_eq!(copies_shed_target_for(Some(Figures { used: f8.target() + 900 * MB, ..f8 }), 0), 512 * MB);
+        assert_eq!(copies_shed_target_for(None, CARD_OVER_MOST), 64 * MB);
+        assert_eq!(copies_shed_target_for(None, 0), 0);
+    }
+
+    #[test]
+    fn hot_reservation_tracks_placed_bytes_and_refunds_on_release() {
+        let placed = AtomicU64::new(0);
+        let hot_inflight = Mutex::new(0u64);
+        let budget = 8 * GB;
+        let s = local_sample(budget, budget - 96 * MB);
+        let reserve_hot = |bytes, hot_bytes| {
+            reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), 0), bytes, || hot_bytes)
+        };
+
+        let r1 = reserve_hot(64 * MB, 0).expect("64 MiB fits within 96 MiB remaining below budget");
+        assert_eq!(*hot_inflight.lock().unwrap(), 64 * MB);
+        // Second 64 MiB would push used + placed + bytes over budget -> refused without leaking hot_inflight.
+        assert!(reserve_hot(64 * MB, 0).is_none());
+        assert_eq!(*hot_inflight.lock().unwrap(), 64 * MB);
+        // 32 MiB fits right up to budget.
+        let r2 = reserve_hot(32 * MB, 0).expect("32 MiB hits budget exactly");
+        assert_eq!(*hot_inflight.lock().unwrap(), 96 * MB);
+        assert!(reserve_hot(4096, 0).is_none());
+        assert_eq!(*hot_inflight.lock().unwrap(), 96 * MB);
+
+        drop(r1);
+        drop(r2);
+        assert_eq!(placed.load(Relaxed) & PLACED_UNITS_MASK, 0);
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn hot_reservation_serializes_cap_check_and_retries_stale_look() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Cap refusal refunds `placed` and preserves any existing `hot_inflight`.
+        let placed = AtomicU64::new(0);
+        let hot_inflight = Mutex::new(0u64);
+        let budget = 8 * GB;
+        let cap8 = hot_copy_cap(budget);
+        let s = local_sample(budget, budget - 128 * MB);
+        let held = reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), 0), 32 * MB, || 0)
+            .expect("32 MiB fits");
+        assert_eq!(*hot_inflight.lock().unwrap(), 32 * MB);
+
+        let calls = AtomicUsize::new(0);
+        let res = reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), 0), 64 * MB, || {
+            calls.fetch_add(1, Relaxed);
+            cap8 - 64 * MB
+        });
+        assert!(
+            res.is_none(),
+            "committed (cap - 64 MiB) + inflight (32 MiB) + req (64 MiB) must refuse and refund placed"
+        );
+        assert_eq!(calls.load(Relaxed), 1);
+        assert_eq!(
+            placed.load(Relaxed) & PLACED_UNITS_MASK,
+            (32 * MB) / PLACED_UNIT,
+            "refused hot reservation must refund its own placed units without touching held"
+        );
+        assert_eq!(*hot_inflight.lock().unwrap(), 32 * MB);
+        drop(held);
+        assert_eq!(placed.load(Relaxed) & PLACED_UNITS_MASK, 0);
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+
+        // 2. Outer stale-look retry on the no-figures path: attempt 1 sees
+        //    stale look 0 (retries without locking hot_inflight / hot_bytes),
+        //    attempt 2 sees live look 1 with hot_bytes = CARD_HOT_MOST -> must refuse cleanly.
+        let placed_nf = AtomicU64::new(1 << PLACED_UNITS_BITS);
+        let hot_inflight_nf = Mutex::new(0u64);
+        let mut snap_calls = 0usize;
+        let hot_calls = AtomicUsize::new(0);
+        let res_nf = reserve_place_hot_with(
+            &placed_nf,
+            &hot_inflight_nf,
+            || {
+                let look = if snap_calls == 0 { 0 } else { 1 };
+                snap_calls += 1;
+                (None, look)
+            },
+            64 * MB,
+            || {
+                hot_calls.fetch_add(1, Relaxed);
+                CARD_HOT_MOST
+            },
+        );
+        assert!(res_nf.is_none(), "stale-look retry must refuse at CARD_HOT_MOST");
+        assert_eq!(snap_calls, 2);
+        assert_eq!(hot_calls.load(Relaxed), 1);
+        assert_eq!(*hot_inflight_nf.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn hot_reservation_unwind_and_stale_look_rollback_refund_both_counters() {
+        let placed = AtomicU64::new(0);
+        let hot_inflight = Mutex::new(0u64);
+        let budget = 8 * GB;
+        let s = local_sample(budget, budget - 96 * MB);
+
+        // 1. Panic unwind while holding an uncommitted `HotPlaceReservation`
+        //    must refund BOTH `PLACED_SINCE` and `HOT_INFLIGHT_BYTES`.
+        let res = reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), 0), 64 * MB, || 0)
+            .expect("64 MiB fits");
+        assert_eq!(placed.load(Acquire) & PLACED_UNITS_MASK, (64 * MB) / PLACED_UNIT);
+        assert_eq!(*hot_inflight.lock().unwrap(), 64 * MB);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = res;
+            panic!("simulated allocation/publication unwind");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            placed.load(Acquire) & PLACED_UNITS_MASK,
+            0,
+            "unwind must refund PLACED_SINCE"
+        );
+        assert_eq!(
+            *hot_inflight.lock().unwrap(),
+            0,
+            "unwind must refund HOT_INFLIGHT_BYTES"
+        );
+
+        // Subsequent 64 MiB reservation succeeds cleanly after rollback.
+        let r_after = reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), 0), 64 * MB, || 0)
+            .expect("64 MiB must fit again after unwind rollback");
+
+        // 2. Generation-aware rollback: if the look advances and look 1 reserves
+        //    32 MiB before the stale look 0 reservation unwinds/drops, look 1's
+        //    PLACED_SINCE units remain intact while look 0's HOT_INFLIGHT_BYTES
+        //    claim is still refunded.
+        let look1 = reset_placed_word(&placed);
+        let r_look1 = reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), look1), 32 * MB, || 0)
+            .expect("32 MiB fits in look 1");
+        assert_eq!(placed.load(Acquire) & PLACED_UNITS_MASK, (96 * MB) / PLACED_UNIT);
+        assert_eq!(*hot_inflight.lock().unwrap(), 96 * MB);
+
+        let stale_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _stale_guard = r_after;
+            panic!("simulated stale-look unwind");
+        }));
+        assert!(stale_panicked.is_err());
+        assert_eq!(
+            placed.load(Acquire) & PLACED_UNITS_MASK,
+            (32 * MB) / PLACED_UNIT,
+            "stale look 0 unwind must not subtract look 1 PLACED_SINCE units"
+        );
+        assert_eq!(
+            *hot_inflight.lock().unwrap(),
+            32 * MB,
+            "stale look 0 unwind must still refund its HOT_INFLIGHT_BYTES claim"
+        );
+
+        r_look1.commit_hot();
+        assert_eq!(
+            placed.load(Acquire) & PLACED_UNITS_MASK,
+            (32 * MB) / PLACED_UNIT,
+            "commit_hot keeps look 1 PLACED_SINCE units active"
+        );
+        assert_eq!(*hot_inflight.lock().unwrap(), 0, "commit_hot releases HOT_INFLIGHT_BYTES");
+    }
+
+    #[test]
+    fn concurrent_hot_reservations_cannot_overshoot_hot_copy_cap() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let budget = 8 * GB;
+        let cap8 = hot_copy_cap(budget);
+        assert_eq!(cap8, 512 * MB);
+        // 512 MiB headroom below total budget (enough for two 64 MiB copies),
+        // but 448 MiB already hot in CARDED leaves only 64 MiB under hot_copy_cap.
+        let s = local_sample(budget, budget - 512 * MB);
+
+        // Run multiple rounds where BOTH callers start from zero inflight and
+        // immediately execute the unrestricted handoff (`CARDED` push ->
+        // `commit_hot`, returning inflight to 0), directly stressing the ABA
+        // interleaving against `hot_copy_cap`.
+        for round in 0..32 {
+            let placed = Arc::new(AtomicU64::new(0));
+            let hot_inflight = Arc::new(Mutex::new(0u64));
+            let carded_hot = Arc::new(Mutex::new(448 * MB));
+            let start_barrier = Arc::new(Barrier::new(2));
+
+            let winners: usize = thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for _ in 0..2 {
+                    let placed = &*placed;
+                    let hot_inflight = &*hot_inflight;
+                    let carded_hot = &*carded_hot;
+                    let start_barrier = &*start_barrier;
+                    handles.push(scope.spawn(move || {
+                        start_barrier.wait();
+                        let Some(res) = reserve_place_hot_with(
+                            placed,
+                            hot_inflight,
+                            || (Some(s), 0),
+                            64 * MB,
+                            || *carded_hot.lock().unwrap(),
+                        ) else {
+                            return false;
+                        };
+                        // Unrestricted production handoff: register in CARDED, then commit_hot().
+                        *carded_hot.lock().unwrap() += 64 * MB;
+                        res.commit_hot();
+                        true
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| usize::from(h.join().expect("thread")))
+                    .sum()
+            });
+
+            assert_eq!(
+                winners, 1,
+                "round {round}: at most one 64 MiB hot reservation may succeed from 448 MiB under 512 MiB cap"
+            );
+            assert_eq!(
+                *carded_hot.lock().unwrap(),
+                512 * MB,
+                "round {round}: committed hot bytes must never overshoot 512 MiB cap"
+            );
+            assert_eq!(
+                *hot_inflight.lock().unwrap(),
+                0,
+                "round {round}: inflight bytes must return to 0 after commit"
+            );
+            assert_eq!(
+                placed.load(Acquire) & PLACED_UNITS_MASK,
+                (64 * MB) / PLACED_UNIT,
+                "round {round}: refused caller must refund its placed reservation"
+            );
+        }
+
+        // Rollback path: dropping an uncommitted reservation refunds BOTH counters
+        // and allows a subsequent 64 MiB reservation; after commit_hot, further
+        // 64 MiB reservations are refused while placed stays at 64 MiB.
+        let placed = AtomicU64::new(0);
+        let hot_inflight = Mutex::new(0u64);
+        let carded_hot = Mutex::new(448 * MB);
+        let res = reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), 0), 64 * MB, || {
+            *carded_hot.lock().unwrap()
+        })
+        .expect("64 MiB fits");
+        drop(res);
+        assert_eq!(placed.load(Acquire) & PLACED_UNITS_MASK, 0);
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+
+        let res = reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), 0), 64 * MB, || {
+            *carded_hot.lock().unwrap()
+        })
+        .expect("64 MiB must fit again after rollback refund");
+        assert_eq!(*hot_inflight.lock().unwrap(), 64 * MB);
+        *carded_hot.lock().unwrap() += 64 * MB;
+        res.commit_hot();
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+        assert_eq!(*carded_hot.lock().unwrap(), 512 * MB);
+        assert!(
+            reserve_place_hot_with(&placed, &hot_inflight, || (Some(s), 0), 64 * MB, || {
+                *carded_hot.lock().unwrap()
+            })
+            .is_none(),
+            "once registered in CARDED at 512 MiB cap, further hot reservations must be refused"
+        );
+        assert_eq!(placed.load(Acquire) & PLACED_UNITS_MASK, (64 * MB) / PLACED_UNIT);
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn loom_hot_pending_survives_generation_wrap_and_commit_until_sampled() {
+        loom::model(|| {
+            use loom::sync::{Arc, Mutex, atomic::AtomicU64};
+            use loom::thread;
+
+            let budget = 8 * GB;
+            let s = local_sample(budget, budget - 64 * MB);
+            let placed = Arc::new(AtomicU64::new(PLACED_LOOK_MASK << PLACED_UNITS_BITS));
+            let inflight = Arc::new(Mutex::new(0));
+            let held = reserve_place_hot_with(
+                &*placed, &*inflight, || (Some(s), PLACED_LOOK_MASK), 64 * MB, || 0,
+            ).expect("first allocation fits");
+            let look = reset_placed_word(&*placed);
+            assert_eq!(look, 0, "generation wrapped while allocation was pending");
+            let p = placed.clone();
+            let h = inflight.clone();
+            let rival = thread::spawn(move || {
+                reserve_place_hot_with(&*p, &*h, || (Some(s), look), 1, || 0).is_some()
+            });
+            held.commit_hot();
+            assert!(!rival.join().unwrap(), "the sample cannot include the outstanding allocation");
+            assert_eq!(*inflight.lock().unwrap(), 0);
+            assert_eq!(placed.load_acquire(), 64 * MB / PLACED_UNIT);
+            let next = reset_placed_word(&*placed);
+            assert!(reserve_place_hot_with(&*placed, &*inflight, || (Some(s), next), 64 * MB, || 0).is_some());
+        });
+    }
+
+    #[test]
+    fn loom_cold_card_and_mapped_window_compete_for_one_copy_charge() {
+        loom::model(|| {
+            use loom::sync::{Arc, atomic::AtomicU64, mpsc};
+            use loom::thread;
+
+            let s = local_sample(8 * GB, 0);
+            let cap = copies_placeable_cap_for(s.local, crate::shadow::COPIES_PLACEABLE_MOST);
+            let base = cap - 64 * MB;
+            let copies = Arc::new(AtomicU64::new(base));
+            let placed = Arc::new(AtomicU64::new(0));
+            let p = placed.clone();
+            let c = copies.clone();
+            // Neither charge can be returned until both callers have tried.
+            let (done, wait) = mpsc::channel();
+            let card = thread::spawn(move || {
+                let result = reserve_copy_with(&*p, &*c, || (Some(s), 0), 64 * MB, 0);
+                wait.recv().unwrap();
+                if let Some((res, _charge)) = result {
+                    release_place_word(&*p, res);
+                    true
+                } else {
+                    false
+                }
+            });
+            let window = reserve_copy_with(&*placed, &*copies, || (Some(s), 0), 64 * MB, 0);
+            done.send(()).unwrap();
+            assert_ne!(card.join().unwrap(), window.is_some(), "exactly one copy fits");
+            if let Some((res, _charge)) = window {
+                release_place_word(&*placed, res);
+            }
+            assert_eq!(placed.load_acquire(), 0);
+            assert_eq!(copies.load_acquire(), base);
+        });
+    }
+
+    #[test]
+    fn cold_copy_refunds_failed_and_stale_admissions_and_counts_live_hot_copies() {
+        let placed = AtomicU64::new(0);
+        let s = local_sample(8 * GB, 0);
+        let cap = copies_placeable_cap_for(s.local, crate::shadow::COPIES_PLACEABLE_MOST);
+        let copies = AtomicU64::new(cap - 64 * MB);
+        let hot = charge_copy(&copies, 64 * MB, crate::shadow::COPIES_PLACEABLE_MOST).unwrap();
+        assert!(reserve_copy_with(&placed, &copies, || (Some(s), 0), 1, 0).is_none());
+        drop(hot);
+        let full = local_sample(8 * GB, 8 * GB);
+        assert!(reserve_copy_with(&placed, &copies, || (Some(full), 0), 64 * MB, 0).is_none());
+        let look = reset_placed_word(&placed);
+        let mut stale = true;
+        let (res, live) = reserve_copy_with(&placed, &copies, || {
+            let old = std::mem::take(&mut stale);
+            (Some(s), if old { 0 } else { look })
+        }, 64 * MB, 0).expect("failed and stale attempts both refunded their charge");
+        commit_place_word(&placed, res);
+        let next = reset_placed_word(&placed);
+        assert!(reserve_copy_with(&placed, &copies, || (Some(s), next), 1, 0).is_none());
+        drop(live);
+        assert_eq!(copies.load(Relaxed), cap - 64 * MB);
+    }
+
+    #[test]
+    fn loom_hot_reservation_handoff_never_overshoots_hot_copy_cap() {
+        loom::model(|| {
+            use loom::sync::{Arc, Mutex, atomic::AtomicU64};
+            use loom::thread;
+
+            let budget = 8 * GB;
+            let s = local_sample(budget, budget - 512 * MB);
+            let placed = Arc::new(AtomicU64::new(0));
+            let hot_inflight = Arc::new(Mutex::new(0u64));
+            let carded_hot = Arc::new(Mutex::new(448 * MB));
+
+            // Both callers start from zero inflight and perform unrestricted
+            // reserve -> CARDED push -> commit_hot() (inflight returns to 0),
+            // covering the exact ABA interleaving under exhaustive Loom exploration.
+            let p1 = Arc::clone(&placed);
+            let h1 = Arc::clone(&hot_inflight);
+            let c1 = Arc::clone(&carded_hot);
+            let t1 = thread::spawn(move || {
+                let Some(res) = reserve_place_hot_with(
+                    &*p1,
+                    &*h1,
+                    || (Some(s), 0),
+                    64 * MB,
+                    || *c1.lock().unwrap(),
+                ) else {
+                    return false;
+                };
+                *c1.lock().unwrap() += 64 * MB;
+                res.commit_hot();
+                true
+            });
+
+            let p2 = Arc::clone(&placed);
+            let h2 = Arc::clone(&hot_inflight);
+            let c2 = Arc::clone(&carded_hot);
+            let t2 = thread::spawn(move || {
+                let Some(res) = reserve_place_hot_with(
+                    &*p2,
+                    &*h2,
+                    || (Some(s), 0),
+                    64 * MB,
+                    || *c2.lock().unwrap(),
+                ) else {
+                    return false;
+                };
+                *c2.lock().unwrap() += 64 * MB;
+                res.commit_hot();
+                true
+            });
+
+            let won1 = t1.join().expect("t1");
+            let won2 = t2.join().expect("t2");
+            assert_eq!(
+                usize::from(won1) + usize::from(won2),
+                1,
+                "concurrent hot reservations from zero inflight must never overshoot hot_copy_cap"
+            );
+            assert_eq!(*carded_hot.lock().unwrap(), 512 * MB);
+            assert_eq!(*hot_inflight.lock().unwrap(), 0);
+            assert_eq!(placed.load_acquire() & PLACED_UNITS_MASK, (64 * MB) / PLACED_UNIT);
+        });
+    }
+
+    #[test]
+    fn hot_reservation_drops_upgraded_carded_entries_after_both_locks_release() {
+        use std::cell::RefCell;
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::{Arc, Mutex, TryLockError, Weak};
+
+        struct DropLockProbe {
+            size: u64,
+            hot_inflight: Arc<Mutex<u64>>,
+            carded: Arc<Mutex<Vec<Weak<DropLockProbe>>>>,
+            drops: Arc<AtomicUsize>,
+            saw_lock_held: Arc<AtomicBool>,
+        }
+
+        impl Drop for DropLockProbe {
+            fn drop(&mut self) {
+                if matches!(self.hot_inflight.try_lock(), Err(TryLockError::WouldBlock))
+                    || matches!(self.carded.try_lock(), Err(TryLockError::WouldBlock))
+                {
+                    self.saw_lock_held.store(true, SeqCst);
+                }
+                self.drops.fetch_add(1, SeqCst);
+            }
+        }
+
+        let budget = 8 * GB;
+        let s = local_sample(budget, budget - 512 * MB);
+        let placed = AtomicU64::new(0);
+        let hot_inflight = Arc::new(Mutex::new(0u64));
+        let carded: Arc<Mutex<Vec<Weak<DropLockProbe>>>> = Arc::new(Mutex::new(Vec::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let saw_lock_held = Arc::new(AtomicBool::new(false));
+
+        let make_probe = |size| {
+            Arc::new(DropLockProbe {
+                size,
+                hot_inflight: Arc::clone(&hot_inflight),
+                carded: Arc::clone(&carded),
+                drops: Arc::clone(&drops),
+                saw_lock_held: Arc::clone(&saw_lock_held),
+            })
+        };
+
+        // Positive controls: dropping while either `hot_inflight` or `carded` is
+        // locked must trip `saw_lock_held` (WouldBlock).
+        {
+            let ctrl_flag = Arc::new(AtomicBool::new(false));
+            let ctrl_drops = Arc::new(AtomicUsize::new(0));
+            let _h_guard = hot_inflight.lock().unwrap();
+            drop(DropLockProbe {
+                size: 0,
+                hot_inflight: Arc::clone(&hot_inflight),
+                carded: Arc::clone(&carded),
+                drops: Arc::clone(&ctrl_drops),
+                saw_lock_held: Arc::clone(&ctrl_flag),
+            });
+            assert_eq!(ctrl_drops.load(SeqCst), 1);
+            assert!(
+                ctrl_flag.load(SeqCst),
+                "positive control must detect Drop under hot_inflight lock"
+            );
+        }
+        {
+            let ctrl_flag = Arc::new(AtomicBool::new(false));
+            let ctrl_drops = Arc::new(AtomicUsize::new(0));
+            let _c_guard = carded.lock().unwrap();
+            drop(DropLockProbe {
+                size: 0,
+                hot_inflight: Arc::clone(&hot_inflight),
+                carded: Arc::clone(&carded),
+                drops: Arc::clone(&ctrl_drops),
+                saw_lock_held: Arc::clone(&ctrl_flag),
+            });
+            assert_eq!(ctrl_drops.load(SeqCst), 1);
+            assert!(
+                ctrl_flag.load(SeqCst),
+                "positive control must detect Drop under carded lock"
+            );
+        }
+
+        // 1. Admitted path with both a hot copy and a cold/0-byte copy whose last
+        //    external owners are removed/retired while `carded` and `hot_inflight`
+        //    are held: upgraded `Arc`s stay alive in `keep_alive` until BOTH unlock.
+        let live_hot = make_probe(64 * MB);
+        let live_cold = make_probe(0);
+        *carded.lock().unwrap() = vec![Arc::downgrade(&live_hot), Arc::downgrade(&live_cold)];
+        let external = RefCell::new(vec![live_hot, live_cold]);
+
+        let res = reserve_place_hot_with_keep(
+            &placed,
+            &*hot_inflight,
+            || (Some(s), 0),
+            64 * MB,
+            |keep_alive| {
+                let sum = crate::shadow::collect_hot_card_bytes(&carded, keep_alive, |probe| {
+                    // Simulate a concurrent unregister + immediate retire on
+                    // another thread dropping the external strong ref AFTER
+                    // `collect_hot_card_bytes` already upgraded this entry's `Weak`.
+                    external
+                        .borrow_mut()
+                        .retain(|p| !std::ptr::eq(Arc::as_ptr(p), std::ptr::from_ref(probe)));
+                    probe.size
+                });
+                assert_eq!(
+                    drops.load(SeqCst),
+                    0,
+                    "upgraded entries must stay alive until after both CARDED and HOT_INFLIGHT_BYTES unlock"
+                );
+                sum
+            },
+        )
+        .expect("64 MiB admitted when committed hot = 64 MiB and cap = 512 MiB");
+        assert_eq!(drops.load(SeqCst), 2, "both upgraded probes must drop after keep_alive clears");
+        assert!(
+            !saw_lock_held.load(SeqCst),
+            "last-owner Drop must observe both CARDED and HOT_INFLIGHT_BYTES unlocked (admitted path)"
+        );
+        res.commit_hot();
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+        let _ = reset_placed_word(&placed);
+
+        // 2. Refused path at 512 MiB cap: upgraded last-owner probe drops strictly
+        //    off both locks, and both `placed` + `hot_inflight` refund cleanly.
+        let full_probe = make_probe(512 * MB);
+        *carded.lock().unwrap() = vec![Arc::downgrade(&full_probe)];
+        external.borrow_mut().push(full_probe);
+
+        let refused = reserve_place_hot_with_keep(
+            &placed,
+            &*hot_inflight,
+            || (Some(s), placed.load_acquire() >> PLACED_UNITS_BITS),
+            64 * MB,
+            |keep_alive| {
+                crate::shadow::collect_hot_card_bytes(&carded, keep_alive, |probe| {
+                    external.borrow_mut().clear();
+                    probe.size
+                })
+            },
+        );
+        assert!(refused.is_none());
+        assert_eq!(drops.load(SeqCst), 3);
+        assert!(
+            !saw_lock_held.load(SeqCst),
+            "last-owner Drop must observe both locks unlocked (refused path)"
+        );
+        assert_eq!(placed.load_acquire() & PLACED_UNITS_MASK, 0);
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+
+        // 3. Unwind path: if `hot_bytes` panics after upgrading a last-owner
+        //    entry, both mutexes unwind and unlock BEFORE `keep_alive` drops
+        //    the probe and BEFORE `HotPlaceReservation` refunds `placed`.
+        let unwind_probe = make_probe(64 * MB);
+        *carded.lock().unwrap() = vec![Arc::downgrade(&unwind_probe)];
+        external.borrow_mut().push(unwind_probe);
+        let res_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = reserve_place_hot_with_keep(
+                &placed,
+                &*hot_inflight,
+                || (Some(s), placed.load_acquire() >> PLACED_UNITS_BITS),
+                64 * MB,
+                |keep_alive| {
+                    crate::shadow::collect_hot_card_bytes(&carded, keep_alive, |_probe| {
+                        external.borrow_mut().clear();
+                        panic!("simulated panic after upgrading last-owner Weak")
+                    })
+                },
+            );
+        }));
+        assert!(res_unwind.is_err());
+        assert!(hot_inflight.is_poisoned());
+        assert!(carded.is_poisoned());
+        assert_eq!(drops.load(SeqCst), 4);
+        assert!(
+            !saw_lock_held.load(SeqCst),
+            "last-owner Drop on unwind must observe both locks unlocked (not WouldBlock)"
+        );
+        assert_eq!(
+            placed.load_acquire() & PLACED_UNITS_MASK,
+            0,
+            "HotPlaceReservation guard must also refund PLACED_SINCE on unwind inside hot_bytes"
+        );
     }
 }
