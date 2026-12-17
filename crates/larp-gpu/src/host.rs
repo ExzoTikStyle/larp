@@ -303,6 +303,10 @@ pub(crate) struct Host {
     /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
     /// the count is not known ([`Host::graphics_queues`]).
     graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
+    /// Per-device bounded spare pools for `HostList` device-local bind buffers
+    /// (`card_constants` and `indirect_args`), cloned into lists created for
+    /// this host and drained off-lock in [`Host::drop`] before `self.device` drops.
+    bind_spares: std::sync::Arc<BindSpares>,
     /// Exclusive shutdown token for the process-wide `crate::ahead` worker,
     /// populated only for the real host stored in [`HOST`] (`None` for mock or
     /// rejected `Host` instances).
@@ -317,6 +321,9 @@ unsafe impl Sync for Host {}
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // Release this host's pooled device-local bind buffers off-lock before
+        // `self.device` drops, leaving any other live `Host` untouched.
+        self.bind_spares.drain();
         // Stop and join the ahead-of-time upload worker and drop unused ahead
         // spares before the host D3D12 device is released — strictly when this
         // `Host` is the registered worker owner, so dropping a foreign/mock
@@ -4271,6 +4278,79 @@ fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
     })
 }
 
+/// Snapshot of hit, miss, and eviction counts for a single spare pool.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PoolCounterSnapshot {
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl PoolCounterSnapshot {
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            hits: self.hits.saturating_sub(earlier.hits),
+            misses: self.misses.saturating_sub(earlier.misses),
+            evictions: self.evictions.saturating_sub(earlier.evictions),
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self.hits == 0 && self.misses == 0 && self.evictions == 0
+    }
+}
+
+/// Combined diagnostics counters for a [`Host`]'s bind-buffer spare pools
+/// (`const_spare` and `indirect_spare`).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BindSpareStats {
+    const_slab: PoolCounterSnapshot,
+    indirect: PoolCounterSnapshot,
+}
+
+#[cfg(feature = "diagnostics")]
+impl BindSpareStats {
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            const_slab: self.const_slab.since(earlier.const_slab),
+            indirect: self.indirect.since(earlier.indirect),
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self.const_slab.is_zero() && self.indirect.is_zero()
+    }
+}
+
+/// Totals of bind-buffer spare pool hits, misses, and evictions on the
+/// initialized host, or zeroes if no host has been created yet.
+#[cfg(feature = "diagnostics")]
+fn bind_spare_totals() -> BindSpareStats {
+    host_if_initialized().map_or_else(BindSpareStats::default, |h| h.bind_spares.stats_snapshot())
+}
+
+/// A diagnostics-only line after the frame line reporting per-pool hits,
+/// misses, and cap-overflow evictions since the last line, or `None` when
+/// every counter delta is zero.
+#[cfg(feature = "diagnostics")]
+fn bind_spares_line(s: BindSpareStats) -> Option<String> {
+    (!s.is_zero()).then(|| {
+        format!(
+            "  bind buffer pools since the last line: const slab {} hits, {} misses, {} evictions; \
+             indirect {} hits, {} misses, {} evictions",
+            s.const_slab.hits,
+            s.const_slab.misses,
+            s.const_slab.evictions,
+            s.indirect.hits,
+            s.indirect.misses,
+            s.indirect.evictions,
+        )
+    })
+}
+
 /// The frame line's words for the card's busy share ([`card_clock_line`]).
 fn busy_text(busy: Option<f64>) -> String {
     match busy {
@@ -6139,6 +6219,7 @@ fn create() -> windows::core::Result<Host> {
             uma,
             cache_coherent_uma,
             graphics_queues,
+            bind_spares: std::sync::Arc::new(BindSpares::new()),
             ahead_owner: None,
         })
     }
@@ -6369,8 +6450,6 @@ struct Recording {
     twins: FastMap<usize, std::sync::Arc<crate::resource::Twin>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::collections::BTreeSet<String>,
-    /// Bytes reserved for constants and whether the card buffer is shader-readable.
-    card_constants: (u64, bool),
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -6390,8 +6469,6 @@ impl Recording {
         self.pipelines.clear();
         self.card_reads.clear();
         self.notes.clear();
-        // The last submission ran: the buffer decayed to common.
-        self.card_constants = (0, false);
     }
 }
 
@@ -6481,8 +6558,8 @@ pub(crate) struct HostList {
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`], [`LEASE_RR_PRELUDE`]), held until that recording is
     /// done with: the list is opened again, given back
-    /// ([`HostList::release`]) or dropped. The list's is `None` once given
-    /// back: it holds nothing to run then.
+    /// ([`HostList::release_collecting`]) or dropped. The list's is `None`
+    /// once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 4]>,
     /// The list behind's last recording, where that went into a list opened
     /// ahead ([`ready`]) instead of `behind`: held as [`LEASE_BEHIND`] is.
@@ -6495,12 +6572,11 @@ pub(crate) struct HostList {
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
     card_budget: OnceLock<Option<ID3D12Resource>>,
-    /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
-    /// grown to the largest indirect execution recorded on the list.
-    indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    /// Device-local constants buffer retained across resets. The active
-    /// range and resource state belong to the recording.
-    constants_buffer: OnceLock<ID3D12Resource>,
+    /// Device-local per-list bind buffers (`card_constants` and `indirect_args`)
+    /// paired with the owning [`Host`]'s [`BindSpares`] pools. Returned to
+    /// `BindSpares` only in [`HostList::clear`] after all GPU submissions of the
+    /// list have completed; direct `Drop` without `clear` drops them without recycling.
+    bind_buffers: ListBindBuffers,
     /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
     /// or `rt::heap_structures`) or acceleration-structure/positions writes
     /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`].
@@ -6746,7 +6822,8 @@ fn stated_batch_accumulates_scopes_and_submits_only_the_final_layout() {
     list.close();
     list.layouts_submitted();
     assert_eq!(copy.layout_of(0), Some(7));
-    list.clear();
+    let mut evicted = RecycledBindBuffers::default();
+    list.clear(&mut evicted);
     assert!(list.untouched());
     assert!(list.recording().entries.is_empty());
 }
@@ -8696,6 +8773,20 @@ struct Spare<T> {
     bytes: u64,
 }
 
+/// Buffers that could not stay in a bounded [`Spare`] pool and must be
+/// dropped after releasing the pool mutex.
+struct SpareExcess<T> {
+    rejected: Option<T>,
+    evicted: Vec<T>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl<T> SpareExcess<T> {
+    fn dropped_count(&self) -> u64 {
+        self.evicted.len() as u64 + u64::from(self.rejected.is_some())
+    }
+}
+
 impl<T> Spare<T> {
     const fn new() -> Self {
         Spare { kept: Vec::new(), bytes: 0 }
@@ -8708,15 +8799,1987 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
+    /// A kept thing of at least `size` bytes, the smallest such (most recently
+    /// returned on ties): a buffer kept for a big ask does not go to a small one.
+    /// Adapted from motherforge/mothercore (4e6f5f38), GPL-3.0-or-later.
+    fn take_at_least(&mut self, size: u64) -> Option<(T, u64)> {
+        let at = self
+            .kept
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, (_, s))| *s >= size)
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(i, _)| i)?;
+        let (thing, kept) = self.kept.remove(at);
+        self.bytes -= kept;
+        Some((thing, kept))
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+        if size == 0 || self.bytes.checked_add(size).is_none_or(|next| next > most) {
             return Some(thing);
         }
         self.bytes += size;
         self.kept.push((thing, size));
         None
+    }
+
+    /// Keeps `thing` (`size` bytes) within the `most`-byte cap, returning any
+    /// rejected or oldest-evicted items so the caller drops them outside the lock.
+    ///
+    /// Rejects empty buffers and buffers individually larger than `most` without
+    /// disturbing existing pooled entries.
+    fn give_bounded(&mut self, thing: T, size: u64, most: u64) -> SpareExcess<T> {
+        if size == 0 || size > most {
+            return SpareExcess {
+                rejected: Some(thing),
+                evicted: Vec::new(),
+            };
+        }
+        if let Some(next) = self.bytes.checked_add(size)
+            && next <= most
+        {
+            self.bytes = next;
+            self.kept.push((thing, size));
+            return SpareExcess {
+                rejected: None,
+                evicted: Vec::new(),
+            };
+        }
+        let mut evict = 0usize;
+        let mut freed_bytes = 0u64;
+        for &(_, kept_size) in &self.kept {
+            evict += 1;
+            freed_bytes += kept_size;
+            if (self.bytes - freed_bytes)
+                .checked_add(size)
+                .is_some_and(|next| next <= most)
+            {
+                break;
+            }
+        }
+        let evicted = self.kept.drain(..evict).map(|(t, _)| t).collect();
+        self.bytes = (self.bytes - freed_bytes) + size;
+        self.kept.push((thing, size));
+        SpareExcess {
+            rejected: None,
+            evicted,
+        }
+    }
+
+    /// Empties the pool and returns every kept item so the caller drops them
+    /// outside the lock.
+    fn drain_all(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.kept)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.kept.len()
+    }
+}
+
+/// The size of one list-constants buffer ([`HostList::card_constants_at`]).
+/// Adapted from motherforge/mothercore (4e6f5f38), GPL-3.0-or-later.
+const CARD_CONSTANTS_SIZE: u64 = 1 << 20;
+/// The most bytes of list-constant buffers kept per host while no list holds them (32 MiB).
+const CONST_SPARE_MOST: u64 = 32 << 20;
+/// The most bytes of indirect-argument buffers kept per host while no list holds
+/// them (64 MiB).
+const INDIRECT_SPARE_MOST: u64 = 64 << 20;
+
+/// Cache-line-isolated relaxed counters for a single spare pool.
+#[cfg(feature = "diagnostics")]
+#[repr(align(64))]
+struct PoolCounters {
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    evictions: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl PoolCounters {
+    const fn new() -> Self {
+        Self {
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+            evictions: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn note_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_evictions(&self, count: u64) {
+        if count > 0 {
+            self.evictions.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> PoolCounterSnapshot {
+        PoolCounterSnapshot {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(test)]
+    fn reset(&self) {
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+        self.evictions.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Per-[`Host`] bounded spare pools for `HostList` device-local bind buffers.
+///
+/// Owned by [`Host`] via `Arc<BindSpares>` and cloned into each [`HostList`]
+/// created from that `Host`, so pooled resources stay scoped to the D3D12
+/// device that created them and [`Host::drop`] drains only its own pools.
+/// Adapted from motherforge/mothercore (4e6f5f38), GPL-3.0-or-later.
+struct BindSpares<R = ID3D12Resource> {
+    /// List-constant buffers no list holds: a list gives its buffer back only
+    /// when it is cleared (every submission of it has finished, so nothing
+    /// reads it and its state has decayed back to `D3D12_RESOURCE_STATE_COMMON`),
+    /// and the next list on the same host takes one instead of allocating anew.
+    const_spare: Mutex<Spare<R>>,
+    /// Indirect-argument buffers no list holds, given back at a list's clear
+    /// after every submission of it has finished ([`HostList::indirect_scratch`]).
+    /// Stored behind `Arc<R>` so [`ListBindBuffers::acquire_indirect_scratch`]
+    /// only clones the `Arc` while its slot mutex is held and performs any
+    /// underlying COM `AddRef` strictly off-lock.
+    indirect_spare: Mutex<Spare<std::sync::Arc<R>>>,
+    #[cfg(feature = "diagnostics")]
+    const_counters: PoolCounters,
+    #[cfg(feature = "diagnostics")]
+    indirect_counters: PoolCounters,
+}
+
+impl<R> BindSpares<R> {
+    fn new() -> Self {
+        Self {
+            const_spare: Mutex::new(Spare::new()),
+            indirect_spare: Mutex::new(Spare::new()),
+            #[cfg(feature = "diagnostics")]
+            const_counters: PoolCounters::new(),
+            #[cfg(feature = "diagnostics")]
+            indirect_counters: PoolCounters::new(),
+        }
+    }
+
+    fn take_const_or_create(&self, create: impl FnOnce() -> Option<R>) -> Option<R> {
+        #[cfg(feature = "diagnostics")]
+        let mut missed = false;
+        let out = take_exact_or_create(&self.const_spare, CARD_CONSTANTS_SIZE, || {
+            #[cfg(feature = "diagnostics")]
+            {
+                missed = true;
+            }
+            create()
+        });
+        #[cfg(feature = "diagnostics")]
+        if missed {
+            self.const_counters.note_miss();
+        } else {
+            self.const_counters.note_hit();
+        }
+        out
+    }
+
+    fn give_const_collecting(&self, buffer: R) -> SpareExcess<R> {
+        let excess = give_spare_collecting(
+            &self.const_spare,
+            buffer,
+            CARD_CONSTANTS_SIZE,
+            CONST_SPARE_MOST,
+        );
+        #[cfg(feature = "diagnostics")]
+        self.const_counters.note_evictions(excess.dropped_count());
+        excess
+    }
+
+    fn give_const(&self, buffer: R) {
+        let excess = self.give_const_collecting(buffer);
+        drop(excess);
+    }
+
+    fn take_indirect_or_create(
+        &self,
+        needed: u64,
+        create: impl FnOnce() -> Option<(std::sync::Arc<R>, u64)>,
+    ) -> Option<(std::sync::Arc<R>, u64)> {
+        #[cfg(feature = "diagnostics")]
+        let mut missed = false;
+        let out = take_at_least_or_create(&self.indirect_spare, needed, || {
+            #[cfg(feature = "diagnostics")]
+            {
+                missed = true;
+            }
+            create()
+        });
+        #[cfg(feature = "diagnostics")]
+        if missed {
+            self.indirect_counters.note_miss();
+        } else {
+            self.indirect_counters.note_hit();
+        }
+        out
+    }
+
+    fn give_indirect_collecting(
+        &self,
+        buffer: std::sync::Arc<R>,
+        cap: u64,
+    ) -> SpareExcess<std::sync::Arc<R>> {
+        let excess = give_spare_collecting(
+            &self.indirect_spare,
+            buffer,
+            cap,
+            INDIRECT_SPARE_MOST,
+        );
+        #[cfg(feature = "diagnostics")]
+        self.indirect_counters.note_evictions(excess.dropped_count());
+        excess
+    }
+
+    fn give_indirect(&self, buffer: std::sync::Arc<R>, cap: u64) {
+        let excess = self.give_indirect_collecting(buffer, cap);
+        drop(excess);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn stats_snapshot(&self) -> BindSpareStats {
+        BindSpareStats {
+            const_slab: self.const_counters.snapshot(),
+            indirect: self.indirect_counters.snapshot(),
+        }
+    }
+
+    #[cfg(all(test, feature = "diagnostics"))]
+    fn reset_stats(&self) {
+        self.const_counters.reset();
+        self.indirect_counters.reset();
+    }
+
+    /// Empties both spare pools and drops every kept buffer outside the locks.
+    fn drain(&self) {
+        drain_spare(&self.const_spare);
+        drain_spare(&self.indirect_spare);
+    }
+}
+
+fn append_vec<T>(dst: &mut Vec<T>, src: Vec<T>) {
+    if !src.is_empty() {
+        if dst.is_empty() {
+            *dst = src;
+        } else {
+            dst.extend(src);
+        }
+    }
+}
+
+fn append_excess<T>(dst: &mut Vec<T>, excess: SpareExcess<T>) {
+    if let Some(rejected) = excess.rejected {
+        dst.push(rejected);
+    }
+    append_vec(dst, excess.evicted);
+}
+
+/// Evicted or rejected bind buffers collected by [`ListBindBuffers::recycle_into`],
+/// [`HostList::clear`], [`HostList::reset`], [`HostList::release_collecting`],
+/// [`crate::list::recycle_into`], [`crate::host::Host::execute_late`], and
+/// [`crate::host::Host::send_late`] into caller-owned storage declared before any
+/// outer mutex (such as `List::state`, `Host::presenter`, `Host::submitted`,
+/// `passrec::SAVER`, `queue::RELEASING`, or `Queue::held`) so they drop strictly
+/// off-lock on both normal return and unwind.
+///
+/// The accumulator itself performs no heap allocations when no buffers are
+/// evicted or rejected.
+#[must_use = "drop evicted bind buffers after releasing outer locks"]
+pub(crate) struct RecycledBindBuffers<R = ID3D12Resource> {
+    consts: Vec<R>,
+    indirect: Vec<std::sync::Arc<R>>,
+}
+
+impl<R> Default for RecycledBindBuffers<R> {
+    fn default() -> Self {
+        Self {
+            consts: Vec::new(),
+            indirect: Vec::new(),
+        }
+    }
+}
+
+impl<R> RecycledBindBuffers<R> {
+    fn push_consts(&mut self, excess: SpareExcess<R>) {
+        append_excess(&mut self.consts, excess);
+    }
+
+    fn push_indirect(&mut self, excess: SpareExcess<std::sync::Arc<R>>) {
+        append_excess(&mut self.indirect, excess);
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.consts.is_empty() && self.indirect.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.consts.len() + self.indirect.len()
+    }
+}
+
+/// Per-list device-local bind buffer slots paired with the owning host's
+/// [`BindSpares`].
+///
+/// Dropping `ListBindBuffers` without calling [`Self::recycle`] (for example,
+/// dropping an unsubmitted or retired [`HostList`] directly) drops held buffers
+/// directly and never returns them to `spares`.
+struct ListBindBuffers<R = ID3D12Resource> {
+    spares: std::sync::Arc<BindSpares<R>>,
+    /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
+    /// grown to the largest indirect execution recorded on the list.
+    indirect_args: Mutex<Option<(std::sync::Arc<R>, u64)>>,
+    /// Device-local buffer constant buffer views of the list read, filled by
+    /// copies on the card ([`HostList::card_constants`]): the buffer, the bytes
+    /// used, and whether it is in the constant buffer state (it decays to the
+    /// common state when a submission has run).
+    card_constants: Mutex<Option<(R, u64, bool)>>,
+}
+
+impl<R> ListBindBuffers<R> {
+    fn new(spares: std::sync::Arc<BindSpares<R>>) -> Self {
+        Self {
+            spares,
+            indirect_args: Mutex::new(None),
+            card_constants: Mutex::new(None),
+        }
+    }
+
+    /// Ensures `self.card_constants` holds a [`CARD_CONSTANTS_SIZE`] buffer,
+    /// taking one from this host's `const_spare` or invoking `make` with
+    /// neither `self.card_constants` nor `const_spare` locked.
+    fn ensure_card_constants(&self, make: impl FnOnce(u64) -> Option<R>) -> Option<()> {
+        {
+            let c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+            if c.is_some() {
+                return Some(());
+            }
+        }
+        let fresh = self
+            .spares
+            .take_const_or_create(|| make(CARD_CONSTANTS_SIZE))?;
+        let extra = {
+            let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+            if c.is_none() {
+                *c = Some((fresh, 0, false));
+                None
+            } else {
+                Some(fresh)
+            }
+        };
+        if let Some(extra) = extra {
+            self.spares.give_const(extra);
+        }
+        Some(())
+    }
+
+    /// Acquires an indirect-argument scratch buffer of at least `size` bytes,
+    /// reusing a smallest-fit buffer from this host's `indirect_spare` or
+    /// invoking `make` with neither `self.indirect_args` nor `indirect_spare`
+    /// locked. Only `Arc::clone` executes under `self.indirect_args`; any
+    /// `R::clone` (COM `AddRef`) runs strictly after the mutex is released.
+    /// Any smaller buffer replaced mid-recording is passed to `keep` so it
+    /// stays alive until `clear()` rather than returning to the pool while
+    /// earlier commands in the list may still reference it.
+    fn acquire_indirect_scratch(
+        &self,
+        size: u64,
+        keep: impl FnOnce(&R),
+        make: impl FnOnce(u64) -> Option<R>,
+    ) -> Option<R>
+    where
+        R: Clone,
+    {
+        let needed = size.max(64 << 10);
+        let mut prev = 0;
+        let hit = {
+            let slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((buffer, cap)) = &*slot {
+                if *cap >= needed {
+                    Some(std::sync::Arc::clone(buffer))
+                } else {
+                    prev = *cap;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(hit) = hit {
+            return Some((*hit).clone());
+        }
+        let alloc = prev
+            .saturating_mul(2)
+            .max(needed)
+            .checked_next_multiple_of(64 << 10)?;
+        // A buffer another list on this host finished with, big enough for this
+        // one: sparing the allocation, which the first clamp of a recording
+        // would otherwise pay again.
+        let (buffer, cap) = self.spares.take_indirect_or_create(needed, || {
+            let buffer = make(alloc)?;
+            Some((std::sync::Arc::new(buffer), alloc))
+        })?;
+        let (chosen, old, extra) = {
+            let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((existing, existing_cap)) = &*slot
+                && *existing_cap >= needed
+            {
+                (std::sync::Arc::clone(existing), None, Some((buffer, cap)))
+            } else {
+                let old = slot.replace((std::sync::Arc::clone(&buffer), cap));
+                (buffer, old, None)
+            }
+        };
+        if let Some((old_buf, _)) = old {
+            keep(&old_buf);
+        }
+        if let Some((extra_buf, extra_cap)) = extra {
+            self.spares.give_indirect(extra_buf, extra_cap);
+        }
+        Some((*chosen).clone())
+    }
+
+    /// Returns this list's held bind buffers to its owning host's spare pools,
+    /// appending any rejected or oldest-evicted buffers to caller-owned `evicted`
+    /// (declared outside every mutex) so they drop strictly off-lock even on unwind.
+    ///
+    /// Only called from [`HostList::clear`] after all GPU submissions of the
+    /// list have completed.
+    fn recycle_into(&self, evicted: &mut RecycledBindBuffers<R>) {
+        let constants = self
+            .card_constants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((buffer, _, _)) = constants {
+            // `ensure_card_constants` hands a reused slab out with state
+            // `(0, false)` (offset 0, not yet in constant-buffer read state).
+            // This relies on `HostList::clear` never running before the GPU has
+            // finished with the list's last submission (matching the invariant
+            // for scratch chunks in `give_chunks`), so nothing still reads the
+            // slab and its D3D12 resource state has decayed back to
+            // `D3D12_RESOURCE_STATE_COMMON`.
+            evicted.push_consts(self.spares.give_const_collecting(buffer));
+        }
+        let indirect = self
+            .indirect_args
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((buffer, cap)) = indirect {
+            // Every submission of the list has run, as for the constant slab.
+            evicted.push_indirect(self.spares.give_indirect_collecting(buffer, cap));
+        }
+    }
+
+    #[cfg(test)]
+    fn recycle(&self) -> RecycledBindBuffers<R> {
+        let mut evicted = RecycledBindBuffers::default();
+        self.recycle_into(&mut evicted);
+        evicted
+    }
+}
+
+/// Puts `buffer` (`size` bytes) back into `spare` within `most`, returning any
+/// rejected or evicted buffers so the caller drops them after releasing the
+/// pool mutex (and any outer mutex).
+fn give_spare_collecting<T>(
+    spare: &Mutex<Spare<T>>,
+    buffer: T,
+    size: u64,
+    most: u64,
+) -> SpareExcess<T> {
+    let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+    spare.give_bounded(buffer, size, most)
+}
+
+/// Puts `buffer` (`size` bytes) back into `spare` within `most`, dropping any
+/// rejected or evicted buffers outside the lock.
+#[cfg(test)]
+fn give_spare<T>(spare: &Mutex<Spare<T>>, buffer: T, size: u64, most: u64) {
+    let excess = give_spare_collecting(spare, buffer, size, most);
+    drop(excess);
+}
+
+/// Empties `spare` and drops every kept buffer outside the lock.
+fn drain_spare<T>(spare: &Mutex<Spare<T>>) {
+    let drained = {
+        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+        spare.drain_all()
+    };
+    drop(drained);
+}
+
+/// Takes an exact-size buffer from `spare`, or creates one via `create` after
+/// releasing the `spare` mutex.
+fn take_exact_or_create<T>(
+    spare: &Mutex<Spare<T>>,
+    size: u64,
+    create: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let pooled = spare.lock().unwrap_or_else(|e| e.into_inner()).take(size);
+    match pooled {
+        Some(buffer) => Some(buffer),
+        None => create(),
+    }
+}
+
+/// Takes the smallest buffer of at least `needed` bytes from `spare`, or
+/// creates one via `create` after releasing the `spare` mutex.
+fn take_at_least_or_create<T>(
+    spare: &Mutex<Spare<T>>,
+    needed: u64,
+    create: impl FnOnce() -> Option<(T, u64)>,
+) -> Option<(T, u64)> {
+    let pooled = spare
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_at_least(needed);
+    match pooled {
+        Some(found) => Some(found),
+        None => create(),
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Probe whose `Drop` asserts that the spare-pool mutex is NOT held.
+    struct OffLockDropProbe {
+        id: u32,
+        pool: Arc<Mutex<Spare<OffLockDropProbe>>>,
+        dropped_ids: Arc<Mutex<Vec<u32>>>,
+        lock_was_free: Arc<AtomicBool>,
+    }
+
+    impl Drop for OffLockDropProbe {
+        fn drop(&mut self) {
+            if self.pool.try_lock().is_err() {
+                self.lock_was_free.store(false, Ordering::SeqCst);
+            }
+            self.dropped_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.id);
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DropEvent {
+        Buffer { owner: u32, id: u32 },
+        Device { owner: u32 },
+    }
+
+    struct TestBufferInner {
+        owner: u32,
+        id: u32,
+        drops: Arc<AtomicUsize>,
+        spares_to_check: Option<Arc<BindSpares<TestBuffer>>>,
+        outer_locks_to_check: Vec<Arc<Mutex<()>>>,
+        drop_saw_lock_held: Option<Arc<AtomicBool>>,
+        events: Option<Arc<Mutex<Vec<DropEvent>>>>,
+    }
+
+    impl Drop for TestBufferInner {
+        fn drop(&mut self) {
+            if let Some(flag) = &self.drop_saw_lock_held {
+                if let Some(spares) = &self.spares_to_check
+                    && (matches!(spares.const_spare.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+                        || matches!(
+                            spares.indirect_spare.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ))
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if self
+                    .outer_locks_to_check
+                    .iter()
+                    .any(|outer| matches!(outer.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            if let Some(events) = &self.events {
+                events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(DropEvent::Buffer {
+                        owner: self.owner,
+                        id: self.id,
+                    });
+            }
+        }
+    }
+
+    /// Safe refcounted resource stand-in for `ID3D12Resource` in unit tests
+    /// (models COM AddRef/Release lifetime with zero `unsafe`).
+    #[derive(Clone)]
+    struct TestBuffer(Arc<TestBufferInner>);
+
+    impl TestBuffer {
+        fn new(
+            owner: u32,
+            id: u32,
+            drops: Arc<AtomicUsize>,
+            spares_to_check: Option<Arc<BindSpares<TestBuffer>>>,
+            drop_saw_lock_held: Option<Arc<AtomicBool>>,
+            events: Option<Arc<Mutex<Vec<DropEvent>>>>,
+        ) -> Self {
+            Self::with_outer_locks(
+                owner,
+                id,
+                drops,
+                spares_to_check,
+                Vec::new(),
+                drop_saw_lock_held,
+                events,
+            )
+        }
+
+        fn with_outer_lock(
+            owner: u32,
+            id: u32,
+            drops: Arc<AtomicUsize>,
+            spares_to_check: Option<Arc<BindSpares<TestBuffer>>>,
+            outer_lock_to_check: Option<Arc<Mutex<()>>>,
+            drop_saw_lock_held: Option<Arc<AtomicBool>>,
+            events: Option<Arc<Mutex<Vec<DropEvent>>>>,
+        ) -> Self {
+            Self::with_outer_locks(
+                owner,
+                id,
+                drops,
+                spares_to_check,
+                outer_lock_to_check.into_iter().collect(),
+                drop_saw_lock_held,
+                events,
+            )
+        }
+
+        fn with_outer_locks(
+            owner: u32,
+            id: u32,
+            drops: Arc<AtomicUsize>,
+            spares_to_check: Option<Arc<BindSpares<TestBuffer>>>,
+            outer_locks_to_check: Vec<Arc<Mutex<()>>>,
+            drop_saw_lock_held: Option<Arc<AtomicBool>>,
+            events: Option<Arc<Mutex<Vec<DropEvent>>>>,
+        ) -> Self {
+            Self(Arc::new(TestBufferInner {
+                owner,
+                id,
+                drops,
+                spares_to_check,
+                outer_locks_to_check,
+                drop_saw_lock_held,
+                events,
+            }))
+        }
+
+        fn owner(&self) -> u32 {
+            self.0.owner
+        }
+
+        fn id(&self) -> u32 {
+            self.0.id
+        }
+    }
+
+    struct DeviceDropGuard {
+        owner: u32,
+        events: Arc<Mutex<Vec<DropEvent>>>,
+    }
+
+    impl Drop for DeviceDropGuard {
+        fn drop(&mut self) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(DropEvent::Device { owner: self.owner });
+        }
+    }
+
+    /// Mirrors `Host`: owns per-device `Arc<BindSpares<TestBuffer>>` and drains
+    /// ONLY its own pools in `Drop` before its device field drops.
+    struct TestHostOwner {
+        owner: u32,
+        _device: DeviceDropGuard,
+        bind_spares: Arc<BindSpares<TestBuffer>>,
+    }
+
+    impl TestHostOwner {
+        fn new(owner: u32, events: Arc<Mutex<Vec<DropEvent>>>) -> Self {
+            Self {
+                owner,
+                _device: DeviceDropGuard { owner, events },
+                bind_spares: Arc::new(BindSpares::new()),
+            }
+        }
+
+        fn make_list(&self) -> ListBindBuffers<TestBuffer> {
+            ListBindBuffers::new(Arc::clone(&self.bind_spares))
+        }
+    }
+
+    impl Drop for TestHostOwner {
+        fn drop(&mut self) {
+            self.bind_spares.drain();
+        }
+    }
+
+    #[test]
+    fn take_at_least_selects_smallest_fit_and_prefers_recent_on_tie() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give_bounded(1, 64, 1024).rejected.is_none());
+        assert!(spare.give_bounded(2, 256, 1024).rejected.is_none());
+        assert!(spare.give_bounded(3, 128, 1024).rejected.is_none());
+        assert!(spare.give_bounded(4, 128, 1024).rejected.is_none());
+        assert_eq!(spare.total_bytes(), 64 + 256 + 128 + 128);
+        assert_eq!(spare.len(), 4);
+
+        // Smallest fit >= 100 is 128; on tie, prefer most recently returned (4).
+        assert_eq!(spare.take_at_least(100), Some((4, 128)));
+        assert_eq!(spare.total_bytes(), 64 + 256 + 128);
+        assert_eq!(spare.take_at_least(100), Some((3, 128)));
+        assert_eq!(spare.total_bytes(), 64 + 256);
+        assert_eq!(spare.take_at_least(100), Some((2, 256)));
+        assert_eq!(spare.total_bytes(), 64);
+        assert_eq!(spare.take_at_least(100), None);
+        assert_eq!(spare.take(64), Some(1));
+        assert_eq!(spare.total_bytes(), 0);
+        assert_eq!(spare.len(), 0);
+    }
+
+    #[test]
+    fn card_constants_32_mib_cap_enforces_limit_evicts_oldest_and_rejects_oversize() {
+        assert_eq!(CARD_CONSTANTS_SIZE, 1 << 20);
+        assert_eq!(CONST_SPARE_MOST, 32 << 20);
+
+        let mut spare: Spare<u32> = Spare::new();
+        for id in 0..32u32 {
+            let excess = spare.give_bounded(id, CARD_CONSTANTS_SIZE, CONST_SPARE_MOST);
+            assert!(excess.rejected.is_none());
+            assert!(excess.evicted.is_empty());
+        }
+        assert_eq!(spare.total_bytes(), CONST_SPARE_MOST);
+        assert_eq!(spare.len(), 32);
+
+        // 33rd 1 MiB buffer evicts oldest (0) and keeps total_bytes == 32 MiB.
+        let excess = spare.give_bounded(32, CARD_CONSTANTS_SIZE, CONST_SPARE_MOST);
+        assert!(excess.rejected.is_none());
+        assert_eq!(excess.evicted, vec![0]);
+        assert_eq!(spare.total_bytes(), CONST_SPARE_MOST);
+        assert_eq!(spare.len(), 32);
+
+        // Buffer larger than the 32 MiB cap is rejected without evicting existing items.
+        let oversize = spare.give_bounded(99, CONST_SPARE_MOST + 1, CONST_SPARE_MOST);
+        assert_eq!(oversize.rejected, Some(99));
+        assert!(oversize.evicted.is_empty());
+        assert_eq!(spare.total_bytes(), CONST_SPARE_MOST);
+        assert_eq!(spare.len(), 32);
+
+        // Zero-size and overflow-size buffers are rejected cleanly.
+        assert_eq!(spare.give_bounded(100, 0, CONST_SPARE_MOST).rejected, Some(100));
+        assert_eq!(spare.give_bounded(101, u64::MAX, CONST_SPARE_MOST).rejected, Some(101));
+        assert_eq!(spare.total_bytes(), CONST_SPARE_MOST);
+        assert_eq!(spare.len(), 32);
+    }
+
+    #[test]
+    fn indirect_scratch_64_mib_cap_enforces_limit_evicts_oldest_and_rejects_oversize() {
+        assert_eq!(INDIRECT_SPARE_MOST, 64 << 20);
+
+        let mut spare: Spare<u32> = Spare::new();
+        // Fill 64 MiB with 4 x 16 MiB buffers.
+        for id in 0..4u32 {
+            let excess = spare.give_bounded(id, 16 << 20, INDIRECT_SPARE_MOST);
+            assert!(excess.rejected.is_none());
+            assert!(excess.evicted.is_empty());
+        }
+        assert_eq!(spare.total_bytes(), INDIRECT_SPARE_MOST);
+
+        // Adding a 24 MiB buffer evicts the two oldest 16 MiB buffers (32 MiB freed -> 56 MiB total).
+        let excess = spare.give_bounded(4, 24 << 20, INDIRECT_SPARE_MOST);
+        assert!(excess.rejected.is_none());
+        assert_eq!(excess.evicted, vec![0, 1]);
+        assert_eq!(spare.total_bytes(), (16 + 16 + 24) << 20);
+        assert_eq!(spare.len(), 3);
+
+        // Oversized buffer (> 64 MiB) is rejected without touching kept entries.
+        let oversize = spare.give_bounded(5, INDIRECT_SPARE_MOST + (64 << 10), INDIRECT_SPARE_MOST);
+        assert_eq!(oversize.rejected, Some(5));
+        assert!(oversize.evicted.is_empty());
+        assert_eq!(spare.total_bytes(), (16 + 16 + 24) << 20);
+        assert_eq!(spare.len(), 3);
+    }
+
+    #[test]
+    fn give_spare_and_drain_spare_drop_outside_pool_mutex() {
+        let pool: Arc<Mutex<Spare<OffLockDropProbe>>> = Arc::new(Mutex::new(Spare::new()));
+        let dropped_ids = Arc::new(Mutex::new(Vec::new()));
+        let lock_was_free = Arc::new(AtomicBool::new(true));
+
+        let make_probe = |id| OffLockDropProbe {
+            id,
+            pool: Arc::clone(&pool),
+            dropped_ids: Arc::clone(&dropped_ids),
+            lock_was_free: Arc::clone(&lock_was_free),
+        };
+
+        // Fill 2 x 16 MiB within a 32 MiB cap.
+        give_spare(&pool, make_probe(1), 16 << 20, CONST_SPARE_MOST);
+        give_spare(&pool, make_probe(2), 16 << 20, CONST_SPARE_MOST);
+        assert!(dropped_ids.lock().unwrap().is_empty());
+
+        // Eviction path: 3rd 16 MiB evicts probe 1 and drops it off-lock.
+        give_spare(&pool, make_probe(3), 16 << 20, CONST_SPARE_MOST);
+        assert_eq!(*dropped_ids.lock().unwrap(), vec![1]);
+        assert!(
+            lock_was_free.load(Ordering::SeqCst),
+            "evicted buffer dropped while pool mutex was held"
+        );
+
+        // > cap rejection path: drops probe 4 off-lock without evicting 2 or 3.
+        give_spare(&pool, make_probe(4), CONST_SPARE_MOST + 1, CONST_SPARE_MOST);
+        assert_eq!(*dropped_ids.lock().unwrap(), vec![1, 4]);
+        assert!(
+            lock_was_free.load(Ordering::SeqCst),
+            "oversized buffer dropped while pool mutex was held"
+        );
+        assert_eq!(pool.lock().unwrap().total_bytes(), CONST_SPARE_MOST);
+
+        // Device teardown / drain path: drains probes 2 and 3 off-lock and resets accounting.
+        drain_spare(&pool);
+        assert_eq!(*dropped_ids.lock().unwrap(), vec![1, 4, 2, 3]);
+        assert!(
+            lock_was_free.load(Ordering::SeqCst),
+            "drained buffers dropped while pool mutex was held"
+        );
+        let guard = pool.lock().unwrap();
+        assert_eq!(guard.total_bytes(), 0);
+        assert_eq!(guard.len(), 0);
+    }
+
+    #[test]
+    fn take_or_create_releases_pool_mutex_before_creation_callback() {
+        let pool: Mutex<Spare<u32>> = Mutex::new(Spare::new());
+
+        let exact = take_exact_or_create(&pool, CARD_CONSTANTS_SIZE, || {
+            assert!(
+                pool.try_lock().is_ok(),
+                "const_spare mutex must not be held during D3D12 buffer creation"
+            );
+            Some(11)
+        });
+        assert_eq!(exact, Some(11));
+
+        let least = take_at_least_or_create(&pool, 64 << 10, || {
+            assert!(
+                pool.try_lock().is_ok(),
+                "indirect_spare mutex must not be held during D3D12 buffer creation"
+            );
+            Some((22, 64 << 10))
+        });
+        assert_eq!(least, Some((22, 64 << 10)));
+    }
+
+    #[test]
+    fn list_bind_buffers_recycle_on_clear_and_drop_without_clear_does_not() {
+        let spares = Arc::new(BindSpares::<TestBuffer>::new());
+        let const_drops = Arc::new(AtomicUsize::new(0));
+        let indirect_drops = Arc::new(AtomicUsize::new(0));
+        let drop_saw_lock_held = Arc::new(AtomicBool::new(false));
+
+        // 1. List A populates both bind buffers, then recycles via clear() after GPU completion.
+        let list_a = ListBindBuffers::new(Arc::clone(&spares));
+        let const_buf = TestBuffer::new(
+            1,
+            10,
+            Arc::clone(&const_drops),
+            Some(Arc::clone(&spares)),
+            Some(Arc::clone(&drop_saw_lock_held)),
+            None,
+        );
+        *list_a.card_constants.lock().unwrap() = Some((const_buf, 4096, true));
+
+        let ind_buf = TestBuffer::new(
+            1,
+            20,
+            Arc::clone(&indirect_drops),
+            Some(Arc::clone(&spares)),
+            Some(Arc::clone(&drop_saw_lock_held)),
+            None,
+        );
+        *list_a.indirect_args.lock().unwrap() = Some((Arc::new(ind_buf), 256 << 10));
+
+        assert!(list_a.recycle().is_empty());
+        assert!(list_a.card_constants.lock().unwrap().is_none());
+        assert!(list_a.indirect_args.lock().unwrap().is_none());
+        assert_eq!(spares.const_spare.lock().unwrap().total_bytes(), CARD_CONSTANTS_SIZE);
+        assert_eq!(spares.indirect_spare.lock().unwrap().total_bytes(), 256 << 10);
+        assert_eq!(const_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(indirect_drops.load(Ordering::SeqCst), 0);
+
+        // 2. List B reuses both buffers from the same host's spare pools without calling `make`,
+        //    and resets card_constants to (used = 0, readable = false).
+        let list_b = ListBindBuffers::new(Arc::clone(&spares));
+        let const_made = AtomicUsize::new(0);
+        assert!(list_b
+            .ensure_card_constants(|_| {
+                const_made.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .is_some());
+        assert_eq!(const_made.load(Ordering::SeqCst), 0);
+        {
+            let guard = list_b.card_constants.lock().unwrap();
+            let (buf, used, readable) = guard.as_ref().expect("reused card_constants");
+            assert_eq!((buf.owner(), buf.id()), (1, 10));
+            assert_eq!((*used, *readable), (0, false));
+        }
+
+        let ind_made = AtomicUsize::new(0);
+        let mut kept_b: Vec<TestBuffer> = Vec::new();
+        let reused_ind = list_b
+            .acquire_indirect_scratch(
+                128 << 10,
+                |old| kept_b.push(old.clone()),
+                |_| {
+                    ind_made.fetch_add(1, Ordering::SeqCst);
+                    None
+                },
+            )
+            .expect("reused indirect_scratch");
+        assert_eq!(ind_made.load(Ordering::SeqCst), 0);
+        assert_eq!((reused_ind.owner(), reused_ind.id()), (1, 20));
+        assert!(kept_b.is_empty());
+        drop(reused_ind);
+
+        // 3. Growing indirect_scratch mid-list creates a larger buffer off-lock
+        //    and retains the old 256 KiB buffer in `kept_b` (modeling `HostList::keep`)
+        //    instead of recycling it while earlier commands in list_b may still use it.
+        let grown_drops = Arc::new(AtomicUsize::new(0));
+        let grown_buf = list_b
+            .acquire_indirect_scratch(
+                300 << 10,
+                |old| kept_b.push(old.clone()),
+                |alloc| {
+                    assert_eq!(alloc, 512 << 10);
+                    assert!(
+                        list_b.indirect_args.try_lock().is_ok(),
+                        "ListBindBuffers::indirect_args must not be held during resource creation"
+                    );
+                    assert!(
+                        spares.indirect_spare.try_lock().is_ok(),
+                        "BindSpares::indirect_spare must not be held during resource creation"
+                    );
+                    Some(TestBuffer::new(
+                        1,
+                        21,
+                        Arc::clone(&grown_drops),
+                        Some(Arc::clone(&spares)),
+                        Some(Arc::clone(&drop_saw_lock_held)),
+                        None,
+                    ))
+                },
+            )
+            .expect("grown indirect_scratch");
+        assert_eq!((grown_buf.owner(), grown_buf.id()), (1, 21));
+        drop(grown_buf);
+        assert_eq!(kept_b.len(), 1);
+        assert_eq!((kept_b[0].owner(), kept_b[0].id()), (1, 20));
+        assert_eq!(
+            spares.indirect_spare.lock().unwrap().len(),
+            0,
+            "mid-list replaced indirect buffer must NOT be returned to spare pool before clear"
+        );
+        assert_eq!(
+            indirect_drops.load(Ordering::SeqCst),
+            0,
+            "mid-list replaced indirect buffer must stay alive until clear"
+        );
+
+        // Clearing list_b after GPU completion releases old kept buffer and returns
+        // the active 512 KiB indirect buffer + 1 MiB constants buffer to the pools.
+        kept_b.clear();
+        assert!(list_b.recycle().is_empty());
+        assert_eq!(indirect_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(grown_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(spares.indirect_spare.lock().unwrap().total_bytes(), 512 << 10);
+        assert_eq!(spares.const_spare.lock().unwrap().total_bytes(), CARD_CONSTANTS_SIZE);
+
+        // 4. Dropping a list WITHOUT calling clear()/recycle() (e.g. skipped recycle
+        //    or unsubmitted/aborted drop) MUST drop its buffers directly and NEVER
+        //    return them to the spare pools.
+        let un_const_drops = Arc::new(AtomicUsize::new(0));
+        let un_ind_drops = Arc::new(AtomicUsize::new(0));
+        {
+            let list_c = ListBindBuffers::new(Arc::clone(&spares));
+            *list_c.card_constants.lock().unwrap() = Some((
+                TestBuffer::new(1, 30, Arc::clone(&un_const_drops), None, None, None),
+                256,
+                true,
+            ));
+            *list_c.indirect_args.lock().unwrap() = Some((
+                Arc::new(TestBuffer::new(1, 31, Arc::clone(&un_ind_drops), None, None, None)),
+                64 << 10,
+            ));
+            // Drop list_c directly without calling recycle().
+        }
+        assert_eq!(un_const_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(un_ind_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(spares.const_spare.lock().unwrap().len(), 1);
+        assert_eq!(spares.indirect_spare.lock().unwrap().len(), 1);
+
+        // 5. Fence-gated retirement via a local retirement queue (`drain_ready_in_place`,
+        //    zero global state mutation) keeps a retired list's buffers alive and
+        //    un-recycled before fence completion, then drops them directly once the
+        //    fence advances without returning them to the spare pools.
+        let fenced_drops = Arc::new(AtomicUsize::new(0));
+        let mut local_retired: Vec<(u64, ListBindBuffers<TestBuffer>)> = Vec::new();
+        let mut keep_scratch = Vec::new();
+        let mut done_scratch = Vec::new();
+        {
+            let list_d = ListBindBuffers::new(Arc::clone(&spares));
+            *list_d.card_constants.lock().unwrap() = Some((
+                TestBuffer::new(1, 40, Arc::clone(&fenced_drops), None, None, None),
+                512,
+                true,
+            ));
+            *list_d.indirect_args.lock().unwrap() = Some((
+                Arc::new(TestBuffer::new(1, 41, Arc::clone(&fenced_drops), None, None, None)),
+                128 << 10,
+            ));
+            local_retired.push((11, list_d));
+        }
+        drain_ready_in_place(&mut local_retired, &mut keep_scratch, &mut done_scratch, |(at, _)| {
+            *at <= 10
+        });
+        assert!(done_scratch.is_empty());
+        assert_eq!(
+            fenced_drops.load(Ordering::SeqCst),
+            0,
+            "in-flight retired list must keep its buffers alive before fence completion"
+        );
+        drain_ready_in_place(&mut local_retired, &mut keep_scratch, &mut done_scratch, |(at, _)| {
+            *at <= 11
+        });
+        assert_eq!(done_scratch.len(), 1);
+        done_scratch.clear();
+        assert_eq!(fenced_drops.load(Ordering::SeqCst), 2);
+        // Retired drop must NEVER recycle buffers into `spares`.
+        assert_eq!(spares.const_spare.lock().unwrap().len(), 1);
+        assert_eq!(spares.indirect_spare.lock().unwrap().len(), 1);
+
+        spares.drain();
+        assert_eq!(const_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(grown_drops.load(Ordering::SeqCst), 1);
+        assert!(!drop_saw_lock_held.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn independent_host_bind_spares_isolate_pools_and_drop_drains_only_owner() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let drop_saw_lock_held = Arc::new(AtomicBool::new(false));
+        let drops_a = Arc::new(AtomicUsize::new(0));
+        let drops_b = Arc::new(AtomicUsize::new(0));
+
+        let host_a = TestHostOwner::new(1, Arc::clone(&events));
+        let host_b = TestHostOwner::new(2, Arc::clone(&events));
+        let spares_a = Arc::clone(&host_a.bind_spares);
+        let spares_b = Arc::clone(&host_b.bind_spares);
+
+        // 1. Host A allocates both bind buffers and recycles them into Host A's pools.
+        let list_a1 = host_a.make_list();
+        assert!(list_a1
+            .ensure_card_constants(|_| {
+                Some(TestBuffer::new(
+                    host_a.owner,
+                    101,
+                    Arc::clone(&drops_a),
+                    Some(Arc::clone(&spares_a)),
+                    Some(Arc::clone(&drop_saw_lock_held)),
+                    Some(Arc::clone(&events)),
+                ))
+            })
+            .is_some());
+        let ind_a1 = list_a1
+            .acquire_indirect_scratch(
+                256 << 10,
+                |_| {},
+                |_| {
+                    Some(TestBuffer::new(
+                        host_a.owner,
+                        102,
+                        Arc::clone(&drops_a),
+                        Some(Arc::clone(&spares_a)),
+                        Some(Arc::clone(&drop_saw_lock_held)),
+                        Some(Arc::clone(&events)),
+                    ))
+                },
+            )
+            .expect("host A indirect buffer");
+        assert_eq!((ind_a1.owner(), ind_a1.id()), (1, 102));
+        drop(ind_a1);
+        assert!(list_a1.recycle().is_empty());
+        assert_eq!(spares_a.const_spare.lock().unwrap().total_bytes(), CARD_CONSTANTS_SIZE);
+        assert_eq!(spares_a.indirect_spare.lock().unwrap().total_bytes(), 256 << 10);
+
+        // 2. Host B allocates while Host A has matching pooled buffers ready:
+        //    Host B MUST allocate its own buffers and NEVER receive Host A's resources.
+        let list_b1 = host_b.make_list();
+        let made_b_const = AtomicUsize::new(0);
+        let made_b_ind = AtomicUsize::new(0);
+        assert!(list_b1
+            .ensure_card_constants(|_| {
+                made_b_const.fetch_add(1, Ordering::SeqCst);
+                Some(TestBuffer::new(
+                    host_b.owner,
+                    201,
+                    Arc::clone(&drops_b),
+                    Some(Arc::clone(&spares_b)),
+                    Some(Arc::clone(&drop_saw_lock_held)),
+                    Some(Arc::clone(&events)),
+                ))
+            })
+            .is_some());
+        assert_eq!(
+            made_b_const.load(Ordering::SeqCst),
+            1,
+            "Host B must allocate its own card_constants instead of taking Host A's spare"
+        );
+        {
+            let guard = list_b1.card_constants.lock().unwrap();
+            let (buf, _, _) = guard.as_ref().expect("host B card_constants");
+            assert_eq!((buf.owner(), buf.id()), (2, 201));
+        }
+
+        let ind_b1 = list_b1
+            .acquire_indirect_scratch(
+                128 << 10,
+                |_| {},
+                |_| {
+                    made_b_ind.fetch_add(1, Ordering::SeqCst);
+                    Some(TestBuffer::new(
+                        host_b.owner,
+                        202,
+                        Arc::clone(&drops_b),
+                        Some(Arc::clone(&spares_b)),
+                        Some(Arc::clone(&drop_saw_lock_held)),
+                        Some(Arc::clone(&events)),
+                    ))
+                },
+            )
+            .expect("host B indirect buffer");
+        assert_eq!(
+            made_b_ind.load(Ordering::SeqCst),
+            1,
+            "Host B must allocate its own indirect_args instead of taking Host A's spare"
+        );
+        assert_eq!((ind_b1.owner(), ind_b1.id()), (2, 202));
+        drop(ind_b1);
+        assert!(list_b1.recycle().is_empty());
+
+        assert_eq!(spares_b.const_spare.lock().unwrap().total_bytes(), CARD_CONSTANTS_SIZE);
+        assert_eq!(spares_b.indirect_spare.lock().unwrap().total_bytes(), 128 << 10);
+        assert_eq!(spares_a.const_spare.lock().unwrap().len(), 1);
+        assert_eq!(spares_a.indirect_spare.lock().unwrap().len(), 1);
+
+        // 3. Dropping Host B drains ONLY Host B's pools off-lock before Host B's device drops,
+        //    leaving Host A's pooled buffers intact and still reusable by Host A's lists.
+        drop(list_b1);
+        drop(host_b);
+        assert_eq!(drops_b.load(Ordering::SeqCst), 2);
+        assert_eq!(drops_a.load(Ordering::SeqCst), 0);
+        assert_eq!(spares_b.const_spare.lock().unwrap().len(), 0);
+        assert_eq!(spares_b.indirect_spare.lock().unwrap().len(), 0);
+        assert_eq!(spares_a.const_spare.lock().unwrap().total_bytes(), CARD_CONSTANTS_SIZE);
+        assert_eq!(spares_a.indirect_spare.lock().unwrap().total_bytes(), 256 << 10);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                DropEvent::Buffer { owner: 2, id: 201 },
+                DropEvent::Buffer { owner: 2, id: 202 },
+                DropEvent::Device { owner: 2 },
+            ],
+            "Host B must drain its pooled buffers before its device drops"
+        );
+
+        // 4. Host A still reuses its own pooled buffers after Host B dropped.
+        let list_a2 = host_a.make_list();
+        assert!(list_a2.ensure_card_constants(|_| None).is_some());
+        {
+            let guard = list_a2.card_constants.lock().unwrap();
+            let (buf, _, _) = guard.as_ref().expect("host A reused card_constants");
+            assert_eq!((buf.owner(), buf.id()), (1, 101));
+        }
+        let ind_a2 = list_a2
+            .acquire_indirect_scratch(128 << 10, |_| {}, |_| None)
+            .expect("host A reused indirect_args");
+        assert_eq!((ind_a2.owner(), ind_a2.id()), (1, 102));
+        drop(ind_a2);
+        assert!(list_a2.recycle().is_empty());
+
+        // 5. Dropping Host A drains Host A's pools off-lock before Host A's device drops.
+        drop(list_a1);
+        drop(list_a2);
+        drop(host_a);
+        assert_eq!(drops_a.load(Ordering::SeqCst), 2);
+        assert!(!drop_saw_lock_held.load(Ordering::SeqCst));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                DropEvent::Buffer { owner: 2, id: 201 },
+                DropEvent::Buffer { owner: 2, id: 202 },
+                DropEvent::Device { owner: 2 },
+                DropEvent::Buffer { owner: 1, id: 101 },
+                DropEvent::Buffer { owner: 1, id: 102 },
+                DropEvent::Device { owner: 1 },
+            ],
+            "Host A must drain its pooled buffers before its device drops"
+        );
+
+        // 6. Standalone mock HostLists also own distinct per-list BindSpares instances.
+        let (mock_a, _) = pix_test_support::mock_host_list();
+        let (mock_b, _) = pix_test_support::mock_host_list();
+        assert!(
+            !Arc::ptr_eq(&mock_a.bind_buffers.spares, &mock_b.bind_buffers.spares),
+            "standalone mock HostLists must not share a global spare pool"
+        );
+    }
+
+    #[test]
+    fn recycle_defers_evicted_buffer_drops_until_after_outer_mutex_release() {
+        let spares = Arc::new(BindSpares::<TestBuffer>::new());
+        let outer_state = Arc::new(Mutex::new(()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drop_saw_lock_held = Arc::new(AtomicBool::new(false));
+        let dropped_events = Arc::new(Mutex::new(Vec::new()));
+
+        let make_buf = |id| {
+            TestBuffer::with_outer_lock(
+                1,
+                id,
+                Arc::clone(&drops),
+                Some(Arc::clone(&spares)),
+                Some(Arc::clone(&outer_state)),
+                Some(Arc::clone(&drop_saw_lock_held)),
+                Some(Arc::clone(&dropped_events)),
+            )
+        };
+
+        // Positive control: a buffer dropped while `outer_state` is locked MUST trip the probe.
+        {
+            let probe_flag = Arc::new(AtomicBool::new(false));
+            let probe_drops = Arc::new(AtomicUsize::new(0));
+            let _guard = outer_state.lock().unwrap();
+            assert!(outer_state.try_lock().is_err());
+            drop(TestBuffer::with_outer_lock(
+                1,
+                999,
+                Arc::clone(&probe_drops),
+                None,
+                Some(Arc::clone(&outer_state)),
+                Some(Arc::clone(&probe_flag)),
+                None,
+            ));
+            assert_eq!(probe_drops.load(Ordering::SeqCst), 1);
+            assert!(
+                probe_flag.load(Ordering::SeqCst),
+                "positive control must detect drops while outer_state is locked"
+            );
+        }
+
+        // Fill `const_spare` to its 32 MiB cap (32 x 1 MiB) and `indirect_spare`
+        // to its 64 MiB cap (4 x 16 MiB).
+        for id in 0..32u32 {
+            let list = ListBindBuffers::new(Arc::clone(&spares));
+            *list.card_constants.lock().unwrap() = Some((make_buf(id), 256, true));
+            assert!(list.recycle().is_empty());
+        }
+        for id in 100..104u32 {
+            let list = ListBindBuffers::new(Arc::clone(&spares));
+            *list.indirect_args.lock().unwrap() = Some((Arc::new(make_buf(id)), 16 << 20));
+            assert!(list.recycle().is_empty());
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 1. Evicting from both full pools while holding `outer_state` (mirroring
+        //    `List::state` in `list.rs::reset`) MUST NOT drop any buffer until
+        //    after `outer_state` is released.
+        let list_evict = ListBindBuffers::new(Arc::clone(&spares));
+        *list_evict.card_constants.lock().unwrap() = Some((make_buf(32), 512, true));
+        *list_evict.indirect_args.lock().unwrap() = Some((Arc::new(make_buf(104)), 24 << 20));
+
+        let evicted = {
+            let _guard = outer_state.lock().unwrap();
+            assert!(outer_state.try_lock().is_err());
+            let evicted = list_evict.recycle();
+            assert_eq!(
+                evicted.len(),
+                3,
+                "expected 1 const_spare + 2 indirect_spare evicted buffers"
+            );
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "evicted surplus buffers must not drop while outer_state mutex is held"
+            );
+            evicted
+        };
+        assert!(outer_state.try_lock().is_ok());
+        drop(evicted);
+
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        assert!(
+            !drop_saw_lock_held.load(Ordering::SeqCst),
+            "evicted surplus buffers must drop strictly after outer_state and pool locks release"
+        );
+        assert_eq!(
+            *dropped_events.lock().unwrap(),
+            vec![
+                DropEvent::Buffer { owner: 1, id: 0 },
+                DropEvent::Buffer { owner: 1, id: 100 },
+                DropEvent::Buffer { owner: 1, id: 101 },
+            ]
+        );
+
+        // 2. Oversized (> 64 MiB) rejected indirect buffer is likewise deferred
+        //    past `outer_state` release.
+        let list_oversize = ListBindBuffers::new(Arc::clone(&spares));
+        *list_oversize.indirect_args.lock().unwrap() =
+            Some((Arc::new(make_buf(200)), INDIRECT_SPARE_MOST + (64 << 10)));
+
+        let rejected = {
+            let _guard = outer_state.lock().unwrap();
+            let rejected = list_oversize.recycle();
+            assert_eq!(rejected.len(), 1);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                3,
+                "rejected oversize buffer must not drop while outer_state mutex is held"
+            );
+            rejected
+        };
+        drop(rejected);
+
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        assert!(
+            !drop_saw_lock_held.load(Ordering::SeqCst),
+            "rejected oversize buffer must drop strictly after outer_state and pool locks release"
+        );
+
+        spares.drain();
+        assert!(!drop_saw_lock_held.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn recycle_accumulator_defers_33rd_eviction_past_two_nested_outer_locks() {
+        let spares = Arc::new(BindSpares::<TestBuffer>::new());
+        let outer_releasing = Arc::new(Mutex::new(()));
+        let inner_held = Arc::new(Mutex::new(()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drop_saw_lock_held = Arc::new(AtomicBool::new(false));
+        let dropped_events = Arc::new(Mutex::new(Vec::new()));
+
+        let make_buf = |id| {
+            TestBuffer::with_outer_locks(
+                1,
+                id,
+                Arc::clone(&drops),
+                Some(Arc::clone(&spares)),
+                vec![Arc::clone(&outer_releasing), Arc::clone(&inner_held)],
+                Some(Arc::clone(&drop_saw_lock_held)),
+                Some(Arc::clone(&dropped_events)),
+            )
+        };
+
+        // Positive controls: dropping while either outer lock is held trips the probe.
+        for lock_to_hold in [&outer_releasing, &inner_held] {
+            let probe_flag = Arc::new(AtomicBool::new(false));
+            let probe_drops = Arc::new(AtomicUsize::new(0));
+            let _guard = lock_to_hold.lock().unwrap();
+            drop(TestBuffer::with_outer_locks(
+                1,
+                999,
+                Arc::clone(&probe_drops),
+                None,
+                vec![Arc::clone(&outer_releasing), Arc::clone(&inner_held)],
+                Some(Arc::clone(&probe_flag)),
+                None,
+            ));
+            assert_eq!(probe_drops.load(Ordering::SeqCst), 1);
+            assert!(
+                probe_flag.load(Ordering::SeqCst),
+                "positive control must detect drop while either outer mutex is held"
+            );
+        }
+
+        // Accumulator mirrors `release_held` / `release_held_at_present_inner`:
+        // declared before both outer locks, extended while both locks are held
+        // (`Queue::held` inside `queue::RELEASING`), and dropped strictly after both unlock.
+        let mut evicted = RecycledBindBuffers::default();
+        {
+            let outer_guard = outer_releasing.lock().unwrap();
+            for id in 0..33u32 {
+                let inner_guard = inner_held.lock().unwrap();
+                let list = ListBindBuffers::new(Arc::clone(&spares));
+                *list.card_constants.lock().unwrap() = Some((make_buf(id), 256, true));
+                list.recycle_into(&mut evicted);
+                drop(inner_guard);
+                // Even after the 33rd list evicts the 1st buffer, it stays alive
+                // while `outer_releasing` remains locked.
+                assert_eq!(drops.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(evicted.len(), 1, "33rd card_constants list must evict the oldest pooled buffer");
+            drop(outer_guard);
+        }
+        assert!(outer_releasing.try_lock().is_ok());
+        assert!(inner_held.try_lock().is_ok());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        drop(evicted);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            !drop_saw_lock_held.load(Ordering::SeqCst),
+            "evicted buffer must drop strictly after both outer mutexes release"
+        );
+        assert_eq!(*dropped_events.lock().unwrap(), vec![DropEvent::Buffer { owner: 1, id: 0 }]);
+
+        spares.drain();
+        assert!(!drop_saw_lock_held.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn recycle_accumulator_defers_eviction_on_unwind_past_two_nested_outer_locks() {
+        // Positive control: an inner local accumulator inside the outer lock
+        // drops on unwind BEFORE the outer lock unlocks (detected via WouldBlock).
+        {
+            let spares = Arc::new(BindSpares::<TestBuffer>::new());
+            let bad_outer = Arc::new(Mutex::new(()));
+            let bad_inner = Arc::new(Mutex::new(()));
+            let bad_drops = Arc::new(AtomicUsize::new(0));
+            let bad_saw_lock_held = Arc::new(AtomicBool::new(false));
+            let make_bad = |id| {
+                TestBuffer::with_outer_locks(
+                    1,
+                    id,
+                    Arc::clone(&bad_drops),
+                    Some(Arc::clone(&spares)),
+                    vec![Arc::clone(&bad_outer), Arc::clone(&bad_inner)],
+                    Some(Arc::clone(&bad_saw_lock_held)),
+                    None,
+                )
+            };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _outer = bad_outer.lock().unwrap();
+                let mut local_evicted = RecycledBindBuffers::default();
+                let _inner = bad_inner.lock().unwrap();
+                for id in 0..33u32 {
+                    let list = ListBindBuffers::new(Arc::clone(&spares));
+                    *list.card_constants.lock().unwrap() = Some((make_bad(id), 256, true));
+                    list.recycle_into(&mut local_evicted);
+                }
+                assert_eq!(local_evicted.len(), 1);
+                panic!("simulated on_pix panic while inner and outer locks are held");
+            }));
+            assert!(res.is_err());
+            assert!(bad_outer.is_poisoned());
+            assert!(bad_inner.is_poisoned());
+            assert_eq!(bad_drops.load(Ordering::SeqCst), 1);
+            assert!(
+                bad_saw_lock_held.load(Ordering::SeqCst),
+                "positive control must detect unwind drop of local accumulator before outer lock releases"
+            );
+            spares.drain();
+        }
+
+        // Fix check: caller-owned `&mut RecycledBindBuffers` declared BEFORE both
+        // outer mutex guards keeps evicted buffers alive past inner & outer unwinds
+        // and drops them strictly after both mutexes have released.
+        let spares = Arc::new(BindSpares::<TestBuffer>::new());
+        let outer_releasing = Arc::new(Mutex::new(()));
+        let inner_held = Arc::new(Mutex::new(()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let drop_saw_lock_held = Arc::new(AtomicBool::new(false));
+        let dropped_events = Arc::new(Mutex::new(Vec::new()));
+
+        let make_buf = |id| {
+            TestBuffer::with_outer_locks(
+                1,
+                id,
+                Arc::clone(&drops),
+                Some(Arc::clone(&spares)),
+                vec![Arc::clone(&outer_releasing), Arc::clone(&inner_held)],
+                Some(Arc::clone(&drop_saw_lock_held)),
+                Some(Arc::clone(&dropped_events)),
+            )
+        };
+
+        fn drain_and_panic(
+            spares: &Arc<BindSpares<TestBuffer>>,
+            inner_held: &Mutex<()>,
+            evicted: &mut RecycledBindBuffers<TestBuffer>,
+            make_buf: &impl Fn(u32) -> TestBuffer,
+            drops: &AtomicUsize,
+        ) {
+            let _inner_guard = inner_held.lock().unwrap();
+            for id in 0..33u32 {
+                let list = ListBindBuffers::new(Arc::clone(spares));
+                *list.card_constants.lock().unwrap() = Some((make_buf(id), 256, true));
+                list.recycle_into(evicted);
+                assert_eq!(drops.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(evicted.len(), 1);
+            panic!("simulated on_pix panic after 33rd eviction inside nested locks");
+        }
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Mirrors `release_held` / `release_held_at_present_inner`: declared
+            // strictly BEFORE `outer_releasing`, threaded by `&mut` into `drain_held_with`.
+            let mut evicted = RecycledBindBuffers::default();
+            let _outer_guard = outer_releasing.lock().unwrap();
+            drain_and_panic(&spares, &inner_held, &mut evicted, &make_buf, &drops);
+        }));
+        assert!(res.is_err());
+        assert!(outer_releasing.is_poisoned());
+        assert!(inner_held.is_poisoned());
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "evicted buffer must drop as unwind leaves outer frame past both mutexes"
+        );
+        assert!(
+            !drop_saw_lock_held.load(Ordering::SeqCst),
+            "evicted buffer must not observe either outer mutex or spare mutex held on unwind"
+        );
+        assert_eq!(
+            *dropped_events.lock().unwrap(),
+            vec![DropEvent::Buffer { owner: 1, id: 0 }]
+        );
+
+        spares.drain();
+        assert!(!drop_saw_lock_held.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn acquire_indirect_scratch_never_clones_resource_under_mutex() {
+        struct CloneLockProbe {
+            id: u32,
+            spares: Arc<BindSpares<CloneLockProbe>>,
+            active_list: Arc<Mutex<std::sync::Weak<ListBindBuffers<CloneLockProbe>>>>,
+            clones: Arc<AtomicUsize>,
+            clone_saw_lock_held: Arc<AtomicBool>,
+        }
+
+        impl Clone for CloneLockProbe {
+            fn clone(&self) -> Self {
+                self.clones.fetch_add(1, Ordering::SeqCst);
+                if self.spares.indirect_spare.try_lock().is_err() {
+                    self.clone_saw_lock_held.store(true, Ordering::SeqCst);
+                }
+                if let Some(list) = self.active_list.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
+                    && list.indirect_args.try_lock().is_err()
+                {
+                    self.clone_saw_lock_held.store(true, Ordering::SeqCst);
+                }
+                Self {
+                    id: self.id,
+                    spares: Arc::clone(&self.spares),
+                    active_list: Arc::clone(&self.active_list),
+                    clones: Arc::clone(&self.clones),
+                    clone_saw_lock_held: Arc::clone(&self.clone_saw_lock_held),
+                }
+            }
+        }
+
+        let spares = Arc::new(BindSpares::<CloneLockProbe>::new());
+        let list_a = Arc::new(ListBindBuffers::new(Arc::clone(&spares)));
+        let active_list = Arc::new(Mutex::new(Arc::downgrade(&list_a)));
+        let clones = Arc::new(AtomicUsize::new(0));
+        let clone_saw_lock_held = Arc::new(AtomicBool::new(false));
+
+        let make_probe = |id| CloneLockProbe {
+            id,
+            spares: Arc::clone(&spares),
+            active_list: Arc::clone(&active_list),
+            clones: Arc::clone(&clones),
+            clone_saw_lock_held: Arc::clone(&clone_saw_lock_held),
+        };
+
+        // Positive control A: cloning a probe while `list_a.indirect_args` is locked trips the detector.
+        {
+            let ctrl_flag = Arc::new(AtomicBool::new(false));
+            let ctrl_probe = CloneLockProbe {
+                id: 99,
+                spares: Arc::clone(&spares),
+                active_list: Arc::clone(&active_list),
+                clones: Arc::new(AtomicUsize::new(0)),
+                clone_saw_lock_held: Arc::clone(&ctrl_flag),
+            };
+            let _guard = list_a.indirect_args.lock().unwrap();
+            let _ = ctrl_probe.clone();
+            assert!(
+                ctrl_flag.load(Ordering::SeqCst),
+                "positive control must detect Clone::clone under list_a.indirect_args mutex"
+            );
+        }
+
+        // 1. Cold miss (creation path).
+        let first = list_a
+            .acquire_indirect_scratch(64 << 10, |_| {}, |_| Some(make_probe(1)))
+            .expect("cold indirect buffer");
+        assert_eq!(first.id, 1);
+        assert_eq!(clones.load(Ordering::SeqCst), 1);
+        assert!(!clone_saw_lock_held.load(Ordering::SeqCst));
+        drop(first);
+
+        // 2. Fast-path hit (existing buffer satisfies `needed`).
+        let hit = list_a
+            .acquire_indirect_scratch(32 << 10, |_| {}, |_| panic!("unexpected make on fast hit"))
+            .expect("fast-path indirect buffer");
+        assert_eq!(hit.id, 1);
+        assert_eq!(clones.load(Ordering::SeqCst), 2);
+        assert!(!clone_saw_lock_held.load(Ordering::SeqCst));
+        drop(hit);
+
+        // 3. Growth path (replaces smaller buffer, calls `keep` off-lock).
+        let mut kept = Vec::new();
+        let grown = list_a
+            .acquire_indirect_scratch(
+                256 << 10,
+                |old| kept.push(old.clone()),
+                |_| Some(make_probe(2)),
+            )
+            .expect("grown indirect buffer");
+        assert_eq!(grown.id, 2);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, 1);
+        assert_eq!(clones.load(Ordering::SeqCst), 4);
+        assert!(!clone_saw_lock_held.load(Ordering::SeqCst));
+        drop(grown);
+        kept.clear();
+
+        // 4. Recycle into `indirect_spare` and reuse on `list_b` without cloning under `list_b.indirect_args` or `indirect_spare`.
+        assert!(list_a.recycle().is_empty());
+        let list_b = Arc::new(ListBindBuffers::new(Arc::clone(&spares)));
+        *active_list.lock().unwrap() = Arc::downgrade(&list_b);
+
+        // Positive control B: retargeted probe detects `list_b.indirect_args` lock before exercising `list_b`.
+        {
+            let ctrl_flag_b = Arc::new(AtomicBool::new(false));
+            let ctrl_probe_b = CloneLockProbe {
+                id: 98,
+                spares: Arc::clone(&spares),
+                active_list: Arc::clone(&active_list),
+                clones: Arc::new(AtomicUsize::new(0)),
+                clone_saw_lock_held: Arc::clone(&ctrl_flag_b),
+            };
+            let _guard_b = list_b.indirect_args.lock().unwrap();
+            let _ = ctrl_probe_b.clone();
+            assert!(
+                ctrl_flag_b.load(Ordering::SeqCst),
+                "positive control must detect Clone::clone under list_b.indirect_args mutex"
+            );
+        }
+
+        let reused = list_b
+            .acquire_indirect_scratch(128 << 10, |_| {}, |_| panic!("unexpected make on spare hit"))
+            .expect("reused indirect buffer");
+        assert_eq!(reused.id, 2);
+        assert_eq!(clones.load(Ordering::SeqCst), 5);
+        assert!(!clone_saw_lock_held.load(Ordering::SeqCst));
+        drop(reused);
+        assert!(list_b.recycle().is_empty());
+        spares.drain();
+    }
+
+    #[test]
+    fn bind_spare_pools_track_hits_misses_and_cap_overflow_evictions() {
+        let spares = Arc::new(BindSpares::<TestBuffer>::new());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let next_id = AtomicUsize::new(1);
+        let make_buf = || {
+            let id = next_id.fetch_add(1, Ordering::Relaxed) as u32;
+            TestBuffer::new(1, id, Arc::clone(&drops), None, None, None)
+        };
+
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(spares.stats_snapshot(), BindSpareStats::default());
+
+        // 1. Constant-slab pool: failed make miss, cold miss, intra-list reuse, and pool hit.
+        let list_a = ListBindBuffers::new(Arc::clone(&spares));
+        assert!(list_a.ensure_card_constants(|_| None).is_none());
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(
+            spares.stats_snapshot(),
+            BindSpareStats {
+                const_slab: PoolCounterSnapshot { hits: 0, misses: 1, evictions: 0 },
+                indirect: PoolCounterSnapshot::default(),
+            }
+        );
+
+        assert!(list_a.ensure_card_constants(|sz| {
+            assert_eq!(sz, CARD_CONSTANTS_SIZE);
+            Some(make_buf())
+        }).is_some());
+        // Intra-list reuse must not touch the shared pool counters.
+        assert!(list_a.ensure_card_constants(|_| panic!("unexpected make on intra-list constant hit")).is_some());
+        {
+            let mut guard = list_a.card_constants.lock().unwrap();
+            let (_, used, readable) = guard.as_mut().expect("card_constants");
+            *used = 4096;
+            *readable = true;
+        }
+        assert!(list_a.recycle().is_empty());
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(
+            spares.stats_snapshot(),
+            BindSpareStats {
+                const_slab: PoolCounterSnapshot { hits: 0, misses: 2, evictions: 0 },
+                indirect: PoolCounterSnapshot::default(),
+            }
+        );
+
+        let list_b = ListBindBuffers::new(Arc::clone(&spares));
+        assert!(list_b.ensure_card_constants(|_| panic!("unexpected make on constant pool hit")).is_some());
+        {
+            let guard = list_b.card_constants.lock().unwrap();
+            let (buf, used, readable) = guard.as_ref().expect("reused card_constants");
+            assert_eq!(buf.id(), 1);
+            assert_eq!((*used, *readable), (0, false));
+        }
+        assert!(list_b.recycle().is_empty());
+        assert_eq!(spares.const_spare.lock().unwrap().len(), 1);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(
+            spares.stats_snapshot(),
+            BindSpareStats {
+                const_slab: PoolCounterSnapshot { hits: 1, misses: 2, evictions: 0 },
+                indirect: PoolCounterSnapshot::default(),
+            }
+        );
+
+        // Fill remaining 31 x 1 MiB slots up to the 32 MiB cap, then overflow twice.
+        for _ in 0..31 {
+            let list = ListBindBuffers::new(Arc::clone(&spares));
+            *list.card_constants.lock().unwrap() = Some((make_buf(), 256, true));
+            assert!(list.recycle().is_empty());
+        }
+        assert_eq!(spares.const_spare.lock().unwrap().total_bytes(), CONST_SPARE_MOST);
+
+        for expected_evictions in 1..=2u64 {
+            let list = ListBindBuffers::new(Arc::clone(&spares));
+            *list.card_constants.lock().unwrap() = Some((make_buf(), 256, true));
+            let evicted = list.recycle();
+            assert_eq!(evicted.len(), 1);
+            drop(evicted);
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(
+                spares.stats_snapshot().const_slab,
+                PoolCounterSnapshot {
+                    hits: 1,
+                    misses: 2,
+                    evictions: expected_evictions,
+                }
+            );
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = expected_evictions;
+        }
+
+        // 2. Indirect-buffer pool: failed miss, cold miss, intra-list fast hit,
+        //    size-mismatch miss, smallest-fit hit, cap-overflow evictions, and oversize reject.
+        #[cfg(feature = "diagnostics")]
+        let before_indirect = spares.stats_snapshot();
+
+        let ind_list_a = ListBindBuffers::new(Arc::clone(&spares));
+        assert!(ind_list_a.acquire_indirect_scratch(64 << 10, |_| {}, |_| None).is_none());
+        let first_ind = ind_list_a
+            .acquire_indirect_scratch(100 << 10, |_| {}, |alloc| {
+                assert_eq!(alloc, 128 << 10);
+                Some(make_buf())
+            })
+            .expect("cold indirect buffer");
+        let first_ind_id = first_ind.id();
+        drop(first_ind);
+        // Intra-list reuse must not touch pool hit/miss counters.
+        let fast_ind = ind_list_a
+            .acquire_indirect_scratch(64 << 10, |_| {}, |_| panic!("unexpected make on intra-list indirect hit"))
+            .expect("intra-list indirect buffer");
+        assert_eq!(fast_ind.id(), first_ind_id);
+        drop(fast_ind);
+        assert!(ind_list_a.recycle().is_empty());
+
+        // Size-mismatch miss when requesting larger than the pooled 128 KiB buffer.
+        let ind_list_b = ListBindBuffers::new(Arc::clone(&spares));
+        let larger_ind = ind_list_b
+            .acquire_indirect_scratch(256 << 10, |_| {}, |alloc| {
+                assert_eq!(alloc, 256 << 10);
+                Some(make_buf())
+            })
+            .expect("larger indirect buffer");
+        let larger_ind_id = larger_ind.id();
+        drop(larger_ind);
+        assert!(ind_list_b.recycle().is_empty());
+        assert_eq!(spares.indirect_spare.lock().unwrap().len(), 2);
+
+        // Smallest-fit pool hit picks the 128 KiB buffer rather than 256 KiB.
+        let ind_list_c = ListBindBuffers::new(Arc::clone(&spares));
+        let reused_small = ind_list_c
+            .acquire_indirect_scratch(100 << 10, |_| {}, |_| panic!("unexpected make on smallest-fit hit"))
+            .expect("smallest-fit indirect hit");
+        assert_eq!(reused_small.id(), first_ind_id);
+        drop(reused_small);
+        // Also take out the remaining 256 KiB buffer and drop both lists without recycle
+        // so indirect_spare starts empty for exact 4 x 16 MiB cap testing.
+        let ind_list_d = ListBindBuffers::new(Arc::clone(&spares));
+        let reused_large = ind_list_d
+            .acquire_indirect_scratch(200 << 10, |_| {}, |_| panic!("unexpected make on 256 KiB hit"))
+            .expect("256 KiB indirect hit");
+        assert_eq!(reused_large.id(), larger_ind_id);
+        drop(reused_large);
+        drop(ind_list_c);
+        drop(ind_list_d);
+        assert_eq!(spares.indirect_spare.lock().unwrap().len(), 0);
+
+        #[cfg(feature = "diagnostics")]
+        {
+            let mid = spares.stats_snapshot();
+            assert_eq!(
+                mid.const_slab,
+                before_indirect.const_slab,
+                "indirect pool operations must not alter const_slab counters"
+            );
+            assert_eq!(
+                mid.indirect,
+                PoolCounterSnapshot { hits: 2, misses: 3, evictions: 0 }
+            );
+        }
+
+        // Fill 4 x 16 MiB up to the 64 MiB indirect cap.
+        for _ in 0..4 {
+            let list = ListBindBuffers::new(Arc::clone(&spares));
+            *list.indirect_args.lock().unwrap() = Some((Arc::new(make_buf()), 16 << 20));
+            assert!(list.recycle().is_empty());
+        }
+        assert_eq!(spares.indirect_spare.lock().unwrap().total_bytes(), INDIRECT_SPARE_MOST);
+
+        // Returning a 24 MiB buffer evicts the 2 oldest 16 MiB entries.
+        let list_evict = ListBindBuffers::new(Arc::clone(&spares));
+        *list_evict.indirect_args.lock().unwrap() = Some((Arc::new(make_buf()), 24 << 20));
+        let evicted = list_evict.recycle();
+        assert_eq!(evicted.len(), 2);
+        drop(evicted);
+
+        // Returning an oversized (> 64 MiB) buffer rejects it immediately as a cap-overflow eviction.
+        let list_oversize = ListBindBuffers::new(Arc::clone(&spares));
+        *list_oversize.indirect_args.lock().unwrap() =
+            Some((Arc::new(make_buf()), INDIRECT_SPARE_MOST + (64 << 10)));
+        let rejected = list_oversize.recycle();
+        assert_eq!(rejected.len(), 1);
+        drop(rejected);
+
+        #[cfg(feature = "diagnostics")]
+        let before_drain = spares.stats_snapshot();
+
+        // Draining on teardown clears pooled entries without counting them as evictions.
+        spares.drain();
+        assert_eq!(spares.const_spare.lock().unwrap().len(), 0);
+        assert_eq!(spares.indirect_spare.lock().unwrap().len(), 0);
+
+        #[cfg(feature = "diagnostics")]
+        {
+            let after_drain = spares.stats_snapshot();
+            assert_eq!(after_drain, before_drain, "drain() must not increment eviction counters");
+            assert_eq!(
+                after_drain.const_slab,
+                PoolCounterSnapshot { hits: 1, misses: 2, evictions: 2 }
+            );
+            assert_eq!(
+                after_drain.indirect,
+                PoolCounterSnapshot { hits: 2, misses: 3, evictions: 3 }
+            );
+            let delta = after_drain.since(before_indirect);
+            assert_eq!(delta.const_slab, PoolCounterSnapshot::default());
+            assert_eq!(delta.indirect, PoolCounterSnapshot { hits: 2, misses: 3, evictions: 3 });
+
+            spares.reset_stats();
+            assert_eq!(spares.stats_snapshot(), BindSpareStats::default());
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn bind_spares_line_reports_activity_and_omits_when_zero() {
+        assert_eq!(bind_spares_line(BindSpareStats::default()), None);
+
+        let const_evict_only = BindSpareStats {
+            const_slab: PoolCounterSnapshot { hits: 0, misses: 0, evictions: 1 },
+            indirect: PoolCounterSnapshot::default(),
+        };
+        assert_eq!(
+            bind_spares_line(const_evict_only).as_deref(),
+            Some("  bind buffer pools since the last line: const slab 0 hits, 0 misses, 1 evictions; indirect 0 hits, 0 misses, 0 evictions")
+        );
+
+        let indirect_hit_only = BindSpareStats {
+            const_slab: PoolCounterSnapshot::default(),
+            indirect: PoolCounterSnapshot { hits: 4, misses: 0, evictions: 0 },
+        };
+        assert_eq!(
+            bind_spares_line(indirect_hit_only).as_deref(),
+            Some("  bind buffer pools since the last line: const slab 0 hits, 0 misses, 0 evictions; indirect 4 hits, 0 misses, 0 evictions")
+        );
+
+        let both = BindSpareStats {
+            const_slab: PoolCounterSnapshot { hits: 12, misses: 3, evictions: 1 },
+            indirect: PoolCounterSnapshot { hits: 7, misses: 2, evictions: 4 },
+        };
+        assert_eq!(
+            bind_spares_line(both).as_deref(),
+            Some("  bind buffer pools since the last line: const slab 12 hits, 3 misses, 1 evictions; indirect 7 hits, 2 misses, 4 evictions")
+        );
+
+        let earlier_higher = BindSpareStats {
+            const_slab: PoolCounterSnapshot { hits: 20, misses: 5, evictions: 2 },
+            indirect: PoolCounterSnapshot { hits: 10, misses: 4, evictions: 5 },
+        };
+        assert_eq!(bind_spares_line(both.since(earlier_higher)), None);
     }
 }
 
@@ -12562,7 +14625,7 @@ impl Host {
     }
 
     /// A new list, closed and on no allocator, as one given back is
-    /// ([`HostList::release`]): [`HostList::reset`] opens it.
+    /// ([`HostList::release_collecting`]): [`HostList::reset`] opens it.
     #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
         self.counted_list(false)
@@ -12691,8 +14754,7 @@ impl Host {
                 behind_ready: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
-                indirect_args: Mutex::default(),
-                constants_buffer: OnceLock::new(),
+                bind_buffers: ListBindBuffers::new(std::sync::Arc::clone(&self.bind_spares)),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
@@ -15726,17 +17788,31 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+    pub(crate) fn execute_late(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        evicted: &mut RecycledBindBuffers,
+    ) {
         if order.is_empty() {
-            crate::list::recycle(lists, &order);
+            crate::list::recycle_into(lists, &order, evicted);
             return;
         }
-        self.send_late(queue, |submitted| self.execute_late_locked(submitted, lists, order, queue, after));
+        self.send_late(queue, evicted, |submitted, evicted| {
+            self.execute_late_locked(submitted, evicted, lists, order, queue, after)
+        });
     }
 
     /// Keep a split submission atomic. Frame generation may submit again,
     /// so report the total only once the submission lock has been released.
-    fn send_late(&self, queue: usize, send: impl FnOnce(&mut LockedSubmission<'_>) -> usize) {
+    fn send_late(
+        &self,
+        queue: usize,
+        evicted: &mut RecycledBindBuffers,
+        send: impl FnOnce(&mut LockedSubmission<'_>, &mut RecycledBindBuffers) -> usize,
+    ) {
         let prep = SubmissionPrep::new(std::time::Instant::now());
         // Zones of their own, each ended before the next: the stages of the
         // submissions `send` makes are not inside them.
@@ -15750,7 +17826,7 @@ impl Host {
             let _tracy = larp_tracy::zone_fine!("send_late: the submission lock");
             self.lock_submission(prep)
         };
-        let n_lists = send(&mut submitted);
+        let n_lists = send(&mut submitted, evicted);
         if n_lists == 0 {
             submitted.prep.end_empty();
         }
@@ -15766,13 +17842,14 @@ impl Host {
     fn execute_late_locked(
         &self,
         submitted: &mut LockedSubmission<'_>,
+        evicted: &mut RecycledBindBuffers,
         lists: Vec<crate::list::Detached>,
         order: Vec<usize>,
         queue: usize,
         after: [u64; 2],
     ) -> usize {
         if order.is_empty() {
-            crate::list::recycle(lists, &order);
+            crate::list::recycle_into(lists, &order, evicted);
             return 0;
         }
         // The profiler's zones of what is done here around the submission.
@@ -15788,14 +17865,14 @@ impl Host {
                 // runs only after the prior execution's GPU fence completes.
                 self.submit_duplicate_runs(submitted, &runs, false, after, None);
                 drop(runs);
-                crate::list::recycle(lists, &order);
+                crate::list::recycle_into(lists, &order, evicted);
                 return n_lists;
             }
             self.submit_locked(submitted, &runs, true, false, queue, after, None)
         };
         let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
-            crate::list::recycle(lists, &order);
+            crate::list::recycle_into(lists, &order, evicted);
             return 0;
         };
         let most = {
@@ -17418,19 +19495,23 @@ impl HostList {
     /// with nothing of its last recording kept. Only after the list's last
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
-    pub(crate) fn reset(&self) {
+    ///
+    /// Appends any surplus bind buffers evicted from [`BindSpares`] into
+    /// caller-owned `evicted` so callers holding an outer mutex drop them
+    /// strictly off-lock even on unwind.
+    pub(crate) fn reset(&self, evicted: &mut RecycledBindBuffers) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
-            self.clear();
+            self.clear(evicted);
         }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
-    /// [`HostList::reset`] for a list given back ([`HostList::release`]) or
+    /// [`HostList::reset`] for a list given back ([`HostList::release_collecting`]) or
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
@@ -17441,15 +19522,22 @@ impl HostList {
 
     /// Once the list's last submission finished, with the list closed: what
     /// it kept for its commands goes, as at [`HostList::reset`], and its
-    /// recording, its prelude's and its list behind's give their
+    /// recording, both preludes and its list behind give their
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
-    pub(crate) fn release(&self) {
-        self.clear();
+    pub(crate) fn release_collecting(&self, evicted: &mut RecycledBindBuffers) {
+        self.clear(evicted);
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None, None];
     }
 
-    /// Whether the list was given back ([`HostList::release`]) and not
+    #[cfg(test)]
+    pub(crate) fn release(&self) {
+        let mut evicted = RecycledBindBuffers::default();
+        self.release_collecting(&mut evicted);
+        drop(evicted);
+    }
+
+    /// Whether the list was given back ([`HostList::release_collecting`]) and not
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
@@ -17482,7 +19570,7 @@ impl HostList {
 
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
-    fn clear(&self) {
+    fn clear(&self, evicted: &mut RecycledBindBuffers) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.pending_barriers.clear();
@@ -17513,6 +19601,11 @@ impl HostList {
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         self.rr.clear();
+        // Every submission of the list has finished (the same GPU-done
+        // invariant as `give_chunks` below), so returning the constant slab to
+        // `BindSpares` here is safe even though the next list receives it with
+        // state `(0, false)`.
+        self.bind_buffers.recycle_into(evicted);
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -18484,30 +20577,41 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
         let room = len.checked_next_multiple_of(256)?;
-        if room > SIZE {
-            return None;
-        }
-        if self.constants_buffer.get().is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            let _ = self.constants_buffer.set(buffer);
-        }
-        let buffer = self.constants_buffer.get()?;
         let end = address.checked_add(len)?;
-        let (at, readable) = {
-            let mut recording = self.recording();
-            let (at, readable) = recording.card_constants;
-            let used = at.checked_add(room).filter(|&used| used <= SIZE)?;
-            recording.card_constants = (used, true);
-            recording.card_reads.push((std::ptr::from_ref(shadow) as usize, address as usize, end as usize));
-            (at, readable)
+        let (buffer, at, readable) = {
+            let mut c = self
+                .bind_buffers
+                .card_constants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if c.is_none() {
+                drop(c);
+                self.bind_buffers.ensure_card_constants(|size| {
+                    let buffer = host.uav_buffer(Pool::Bind, size)?;
+                    name(&buffer, || "list constants on the card".into());
+                    Some(buffer)
+                })?;
+                c = self
+                    .bind_buffers
+                    .card_constants
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            let (buffer, used, readable) = c.as_mut()?;
+            if used.checked_add(room).is_none_or(|end| end > CARD_CONSTANTS_SIZE) {
+                return None;
+            }
+            let at = *used;
+            *used += room;
+            let was_readable = *readable;
+            *readable = true;
+            (buffer.clone(), at, was_readable)
         };
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes.
@@ -18518,17 +20622,20 @@ impl HostList {
         // them (checked above).
         unsafe {
             if readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                self.list.ResourceBarrier(&[transition(&buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
             self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
         }
-        Some((buffer.clone(), at))
+        self.recording()
+            .card_reads
+            .push((std::ptr::from_ref(shadow) as usize, address as usize, end as usize));
+        Some((buffer, at))
     }
 
     /// [`copy_late`], at a title buffer copy the submission's plan takes to
@@ -19037,40 +21144,29 @@ impl HostList {
 
     /// A device-local unordered-access buffer of at least `size` bytes for
     /// clamped indirect arguments, reused across executions and resets of the
-    /// list. Smaller buffers replaced mid-list stay alive until
-    /// [`HostList::reset`].
+    /// list (and across lists of the same [`Host`] via [`BindSpares`]). Smaller
+    /// buffers replaced mid-list stay alive until [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        let needed = size.max(64 << 10);
-        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
-        {
-            return Some(buffer.clone());
-        }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        self.bind_buffers.acquire_indirect_scratch(
+            size,
+            |old_buf| self.keep(old_buf),
+            |alloc| {
+                // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
+                // of it before the execution it is for fetches there.
+                let host = host()?;
+                let buffer = crate::heaps::buffer(
+                    &host.device,
+                    crate::heaps::Kind::Card,
+                    Pool::Bind,
+                    alloc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+                .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+                name(&buffer, || format!("indirect arguments {alloc:#x}"));
+                Some(buffer)
+            },
         )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
-        drop(slot);
-        if let Some((old_buf, _)) = old {
-            self.keep(&old_buf);
-        }
-        Some(buffer)
     }
 
     /// A place of `size` bytes in the list's indirect scratch buffer
@@ -21585,6 +23681,10 @@ struct Meter {
     /// The drains' totals the last logged line printed from ([`drain_line`]).
     #[cfg(feature = "diagnostics")]
     drains_at_line: crate::texevents::DrainStats,
+    /// The bind-buffer spare pool totals the last logged line printed from
+    /// ([`bind_spares_line`]).
+    #[cfg(feature = "diagnostics")]
+    bind_spares_at_line: BindSpareStats,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -21604,6 +23704,8 @@ impl Meter {
             intervals: Vec::new(),
             #[cfg(feature = "diagnostics")]
             drains_at_line: crate::texevents::drain_totals(),
+            #[cfg(feature = "diagnostics")]
+            bind_spares_at_line: bind_spare_totals(),
             caption: None,
             plots: Plots::new(),
         }
@@ -21990,6 +24092,14 @@ impl Meter {
             let drains = crate::texevents::drain_totals();
             #[cfg(feature = "diagnostics")]
             if let Some(line) = drain_line(drains.since(std::mem::replace(&mut self.drains_at_line, drains))) {
+                tracing::info!("{line}");
+            }
+            #[cfg(feature = "diagnostics")]
+            let bind_spares = bind_spare_totals();
+            #[cfg(feature = "diagnostics")]
+            if let Some(line) = bind_spares_line(
+                bind_spares.since(std::mem::replace(&mut self.bind_spares_at_line, bind_spares)),
+            ) {
                 tracing::info!("{line}");
             }
             crate::list::record_priority_line();
@@ -25524,6 +27634,9 @@ impl Host {
                 );
             }
         }
+        // Declared before `presenter` so any evicted bind buffers drop strictly
+        // after `self.presenter` unlocks.
+        let mut evicted_bind_buffers = RecycledBindBuffers::default();
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
@@ -25728,7 +27841,7 @@ impl Host {
                 Some(i) => &p.ahead[i].0,
                 None => &p.copy,
             };
-            copy.reset();
+            copy.reset(&mut evicted_bind_buffers);
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
@@ -29867,7 +31980,9 @@ mod lazy_touch_and_submit_tests {
             assert!(both.textures[&key].bracket && !both.textures[&key].write);
         }
         // It goes with the recording.
-        converts.clear();
+        let mut evicted = RecycledBindBuffers::default();
+        converts.clear(&mut evicted);
+        drop(evicted);
         assert_eq!(used(&converts), None);
         converts.uses(std::ptr::null(), &texture, COMPUTE_READ);
         assert_eq!(used(&converts), Some((false, false)));
@@ -30765,8 +32880,7 @@ pub(crate) mod pix_test_support {
             behind_ready: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
-            indirect_args: Mutex::default(),
-            constants_buffer: OnceLock::new(),
+            bind_buffers: ListBindBuffers::new(std::sync::Arc::new(BindSpares::new())),
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
@@ -30846,7 +32960,9 @@ pub(crate) mod pix_test_support {
         assert!(host_list.untouched());
         assert!(!host_list.skippable_after_steps());
 
-        host_list.clear();
+        let mut evicted = RecycledBindBuffers::default();
+        host_list.clear(&mut evicted);
+        drop(evicted);
         assert!(host_list.skippable_after_steps());
 
         // Occlusion query activity guards `skippable_after_steps()` without altering
@@ -30865,7 +32981,9 @@ pub(crate) mod pix_test_support {
         host_list.rr.note_gbuffer(crate::rr::gbuffer::candidate_for_test([64, 64]), 1, host_list.id());
         assert!(host_list.untouched());
         assert!(!host_list.skippable_after_steps());
-        host_list.clear();
+        let mut evicted = RecycledBindBuffers::default();
+        host_list.clear(&mut evicted);
+        drop(evicted);
         assert!(host_list.skippable_after_steps());
     }
 
@@ -30962,7 +33080,9 @@ pub(crate) mod pix_test_support {
         assert_eq!(root3_refs.load(Ordering::Relaxed), 2);
 
         // Reset releases all held refs and clears first-bind state.
-        host_list.clear();
+        let mut evicted = RecycledBindBuffers::default();
+        host_list.clear(&mut evicted);
+        drop(evicted);
         assert_eq!(pso1_refs.load(Ordering::Relaxed), 1);
         assert_eq!(root1_refs.load(Ordering::Relaxed), 1);
         assert_eq!(pso2_refs.load(Ordering::Relaxed), 1);

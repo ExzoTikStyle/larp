@@ -1482,6 +1482,9 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
 /// The copies read back.
 fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]>)]) -> usize {
     let Some(host) = crate::host::host() else { return 0 };
+    // Declared before `saver` so any evicted bind buffers drop strictly after
+    // `SAVER` unlocks.
+    let mut evicted_bind_buffers = crate::host::RecycledBindBuffers::default();
     let mut saver = lock(&SAVER);
     if saver.is_none() {
         let list = host.new_closed_list().ok();
@@ -1514,7 +1517,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             }
         }
         let into = own.as_ref().unwrap_or(&s.staging);
-        s.list.reset();
+        s.list.reset(&mut evicted_bind_buffers);
         let mut at = Vec::with_capacity(end - i);
         let mut offset = 0u64;
         for r in &reads[i..end] {

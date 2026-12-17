@@ -487,6 +487,8 @@ fn another_lists_pass_is_read_as_the_lists_submitted_ahead_leave_it() {
 #[test]
 #[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
 fn a_pass_not_submitted_ahead_of_the_dispatch_feeds_no_guides() {
+    // Drop evicted buffers after Alone releases the test lock, even on unwind.
+    let mut evicted = crate::host::RecycledBindBuffers::default();
     let alone = Alone::new();
     alone.active();
     let host = crate::host::host().expect("D3D12 host with enhanced barriers");
@@ -504,7 +506,7 @@ fn a_pass_not_submitted_ahead_of_the_dispatch_feeds_no_guides() {
         "positive control"
     );
     abandoned.close();
-    abandoned.reset();
+    abandoned.reset(&mut evicted);
     abandoned.close();
     let dropped = title_list(host);
     draw_gbuffer(&dropped, &targets, first, 0, [READABLE; 3]);

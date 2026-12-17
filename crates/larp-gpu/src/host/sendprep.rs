@@ -349,12 +349,17 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>], min_weight: u64) -> bool 
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
-    host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue));
+    let mut evicted = super::RecycledBindBuffers::default();
+    host.send_late(queue, &mut evicted, |submitted, evicted| {
+        execute_locked(host, submitted, evicted, lists, queue)
+    });
+    drop(evicted);
 }
 
 fn execute_locked(
     host: &super::Host,
     submitted: &mut super::LockedSubmission<'_>,
+    evicted: &mut super::RecycledBindBuffers,
     lists: &[This],
     queue: usize,
 ) -> usize {
@@ -364,7 +369,7 @@ fn execute_locked(
         || !worth_planning(super::in_flight_lists())
     {
         let (taken, order) = crate::list::detach(lists);
-        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
     let threshold = min_weight();
     // Collect each title list's host views once: the weight pre-check and
@@ -376,7 +381,7 @@ fn execute_locked(
     if !reaches_min_weight(&hosts, threshold) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
-        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
     let (written, by_copy) = {
         let line = super::line();
@@ -396,7 +401,7 @@ fn execute_locked(
         super::SubmissionPrep::end_empty,
         |submitted, range| {
             let (taken, order) = crate::list::detach(&lists[range]);
-            host.execute_late_locked(submitted, taken, order, queue, [0; 2])
+            host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2])
         },
     )
 }

@@ -253,6 +253,18 @@ mod recording {
         pub(super) fn get_mut(&mut self) -> &mut crate::draw::State {
             self.value.get_mut()
         }
+
+        #[cfg(test)]
+        pub(super) fn is_busy(&self) -> bool {
+            #[cfg(debug_assertions)]
+            {
+                self.busy.load(Ordering::Relaxed)
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                self.busy.get()
+            }
+        }
     }
 }
 
@@ -421,36 +433,39 @@ fn recording_state_throughput() {
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, marking the draw state dirty unless `reset` is skipping
-/// a redundant clear on a recycled spare.
+/// a redundant clear on a recycled spare. Releases `List::state` before
+/// returning `f`'s output so deferred drops (such as evicted spare bind
+/// buffers) execute strictly off-lock.
 #[inline]
-fn with_state_on(
+fn with_state_on<R>(
     this: This,
     list: &crate::host::HostList,
     mark_used: bool,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
-) {
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
+) -> R {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    state.with(|state| {
+    let out = state.with(|state| {
         if mark_used {
             state.mark_used();
         }
-        f(list, state);
+        f(list, state)
     });
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+    out
 }
 
 #[inline]
-fn with_state_raw(
+fn with_state_raw<R>(
     this: This,
     mark_used: bool,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
-) {
-    let Some(list) = host_list(this) else { return };
-    with_state_on(this, list, mark_used, f);
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
+) -> Option<R> {
+    let list = host_list(this)?;
+    Some(with_state_on(this, list, mark_used, f))
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
@@ -463,7 +478,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 // external upscalers drain them before binding and recording.
 #[inline]
 fn set_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_raw(this, true, f);
+    let _ = with_state_raw(this, true, f);
 }
 
 #[inline]
@@ -616,7 +631,7 @@ struct Idle(crate::host::HostList, u64);
 // nobody until it is taken out again.
 unsafe impl Send for Idle {}
 
-/// Host lists that have run, given back (`crate::host::HostList::release`:
+/// Host lists that have run, given back (`crate::host::HostList::release_collecting`:
 /// closed, holding no allocator): the host side of a list a queue held, or
 /// of a part of a list cut at a wait, is taken from the title's list at its
 /// submission, and the title's list needs another. Each was made new and
@@ -831,6 +846,19 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let mut evicted = crate::host::RecycledBindBuffers::default();
+    recycle_into(lists, ran, &mut evicted);
+    drop(evicted);
+}
+
+/// [`recycle`] collecting evicted bind buffers into caller-owned `evicted`
+/// (declared strictly outside any outer mutex) so COM resources drop off-lock
+/// even on unwind.
+pub(crate) fn recycle_into(
+    lists: Vec<Detached>,
+    ran: &[usize],
+    evicted: &mut crate::host::RecycledBindBuffers,
+) {
     let keep_all = keep_command_memory();
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
@@ -854,7 +882,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
-            host.release();
+            host.release_collecting(evicted);
             let bytes = host.scratch_kept();
             to_idle.push((host, bytes));
             projected += 1;
@@ -907,7 +935,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
-        host.release();
+        host.release_collecting(evicted);
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
@@ -1551,14 +1579,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.cut_units = 0;
         list.kind
     };
+    let mut evicted = crate::host::RecycledBindBuffers::default();
     with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         state.flush_scratch(host);
-        host.reset();
+        host.reset(&mut evicted);
         host.rr.records_for(kind);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
+    drop(evicted);
     S_OK
 }
 
@@ -5016,6 +5046,68 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+
+    #[test]
+    fn with_state_raw_drops_returned_value_after_releasing_list_state_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct StateLockDropProbe<'a> {
+            state: &'a super::recording::State,
+            drops: &'a AtomicUsize,
+            saw_lock_free: &'a AtomicBool,
+        }
+
+        impl Drop for StateLockDropProbe<'_> {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                if !self.state.is_busy() {
+                    self.saw_lock_free.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let (host, _) = mock_host_list();
+        let list = test_list(host);
+        let this: This = std::ptr::from_ref::<List>(&*list).cast();
+
+        let inner_drops = AtomicUsize::new(0);
+        let inner_saw_free = AtomicBool::new(false);
+        let returned_drops = AtomicUsize::new(0);
+        let returned_saw_free = AtomicBool::new(false);
+
+        let deferred = with_state_raw(this, false, |_host, _state| {
+            // Positive control: `List::state` IS held inside the closure, so a
+            // value dropped before `with_state_raw` returns sees it busy.
+            assert!(list.state.is_busy());
+            drop(StateLockDropProbe {
+                state: &list.state,
+                drops: &inner_drops,
+                saw_lock_free: &inner_saw_free,
+            });
+            assert_eq!(inner_drops.load(Ordering::SeqCst), 1);
+            assert!(
+                !inner_saw_free.load(Ordering::SeqCst),
+                "positive control: dropping inside with_state_raw must observe List::state locked"
+            );
+            StateLockDropProbe {
+                state: &list.state,
+                drops: &returned_drops,
+                saw_lock_free: &returned_saw_free,
+            }
+        });
+        assert!(deferred.is_some());
+        assert_eq!(
+            returned_drops.load(Ordering::SeqCst),
+            0,
+            "returned deferred-drop value must stay alive until caller drops it"
+        );
+        drop(deferred);
+        assert_eq!(returned_drops.load(Ordering::SeqCst), 1);
+        assert!(
+            returned_saw_free.load(Ordering::SeqCst),
+            "returned value (e.g. evicted bind buffers from reset) must drop strictly after List::state unlocks"
+        );
     }
 }
 

@@ -484,6 +484,7 @@ mod mock_host {
                 nvidia_driver: false,
                 uma: Some(false),
                 cache_coherent_uma: false,
+                bind_spares: Arc::new(BindSpares::new()),
                 ahead_owner: None,
             });
             let submitted_ptr = (&raw const host.submitted) as usize;
