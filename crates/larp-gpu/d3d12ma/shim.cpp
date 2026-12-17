@@ -289,6 +289,42 @@ extern "C" HRESULT larp_d3d12ma_attach(D3D12MA::Allocation* piece, ID3D12Resourc
     return hr;
 }
 
+// GetPrivateData gives the caller one reference. Query before publishing the
+// resource, so maintenance never queries a driver under the handles' lock.
+extern "C" D3D12MA::Allocation* larp_d3d12ma_location(ID3D12Resource* texture, UINT64* heap, UINT64* bytes) noexcept {
+    D3D12MA::Allocation* piece = nullptr;
+    UINT size = sizeof(piece);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &piece)) || !piece) return nullptr;
+    *heap = reinterpret_cast<UINT64>(piece->GetHeap());
+    *bytes = piece->GetSize();
+    return piece;
+}
+
+extern "C" BOOL larp_d3d12ma_leaving(D3D12MA::Allocation* piece) noexcept {
+    return piece && piece->LarpLeaving();
+}
+
+// State per pool: revision, bytes pending return, heaps draining, heap count,
+// occupied bytes. Each pool reports pending and occupied under the same lock.
+extern "C" void larp_d3d12ma_state(Heaps* heaps, UINT64* state) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        UINT64* s = state + 5 * i;
+        heaps->pools[i]->LarpState(s, s + 1, s + 2, s + 3, s + 4);
+    }
+}
+
+// Each row belongs to the requested pool. The caller caches it with the
+// revision and occupancy threshold and retries a raced scan on the next look.
+extern "C" BOOL larp_d3d12ma_sparse(Heaps* heaps, UINT32 pool, UINT64 revision, UINT64 most,
+                                   UINT64* pairs, UINT64 capacity, UINT64* count) noexcept {
+    return (pool == 0 || pool == 2) && most <= 1000 &&
+        heaps->pools[pool]->LarpSparse(revision, most, pairs, capacity, count);
+}
+
+extern "C" BOOL larp_d3d12ma_drain(Heaps* heaps, UINT32 pool, UINT64 heap, UINT64 taken) noexcept {
+    return (pool == 0 || pool == 2) && heaps->pools[pool]->LarpDrain(heap, taken);
+}
+
 // A piece no texture took.
 extern "C" void larp_d3d12ma_let_go(D3D12MA::Allocation* piece) {
     piece->Release();

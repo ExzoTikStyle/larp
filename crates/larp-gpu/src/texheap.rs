@@ -88,6 +88,14 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_attach(piece: *mut c_void, texture: *mut c_void) -> HRESULT;
     fn larp_d3d12ma_let_go(piece: *mut c_void);
+    fn larp_d3d12ma_location(texture: *mut c_void, heap: *mut u64, bytes: *mut u64) -> *mut c_void;
+    fn larp_d3d12ma_leaving(piece: *mut c_void) -> i32;
+    fn larp_d3d12ma_state(heaps: *mut c_void, state: *mut u64);
+    fn larp_d3d12ma_sparse(
+        heaps: *mut c_void, pool: u32, revision: u64, most: u64,
+        pairs: *mut u64, capacity: u64, count: *mut u64,
+    ) -> i32;
+    fn larp_d3d12ma_drain(heaps: *mut c_void, pool: u32, heap: u64, taken: u64) -> i32;
 }
 
 /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
@@ -121,6 +129,168 @@ static MAKE_FAILURE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// The heap size of the pools now.
 pub(crate) fn block() -> u64 {
     CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A mip's piece. The texture holds its own reference until GPU retirement.
+pub(crate) struct Placement {
+    piece: windows::core::IUnknown,
+    heap: u64,
+    bytes: u64,
+}
+
+impl Placement {
+    /// A reference-counted test piece for drop tests only. Never pass it to the allocator.
+    #[cfg(test)]
+    pub(crate) fn test_piece(piece: windows::core::IUnknown) -> Self {
+        Self { piece, heap: 0, bytes: 0 }
+    }
+
+    /// Takes a reference to the private piece of a newly made mip.
+    pub(crate) fn of(texture: &ID3D12Resource) -> Option<Self> {
+        let (mut heap, mut bytes) = (0, 0);
+        // SAFETY: the live placed texture owns PIECE. GetPrivateData adds a
+        // reference for us, and the shim writes the heap id and allocation size.
+        let piece = unsafe { larp_d3d12ma_location(texture.as_raw(), &mut heap, &mut bytes) };
+        if piece.is_null() {
+            crate::cardmem::Refusal::Driver.record(1);
+            return None;
+        }
+        // SAFETY: the shim returns one owned reference to an IUnknown allocation.
+        Some(Self { piece: unsafe { windows::core::IUnknown::from_raw(piece) }, heap, bytes })
+    }
+
+    /// Numeric identity for matching a heap snapshot. Zero means unavailable.
+    pub(crate) fn heap(&self) -> u64 {
+        self.heap
+    }
+
+    /// Bytes occupied by this allocation in the pool's heap snapshot.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Credits a pooled piece exactly until Free, including any lingering owners.
+    pub(crate) fn leaving(&self) -> bool {
+        // SAFETY: self owns the allocation returned by the shim. Lock order
+        // is MIPS then block vector. The allocator never calls back into MIPS.
+        unsafe { larp_d3d12ma_leaving(self.piece.as_raw()) != 0 }
+    }
+}
+
+/// A nonempty texture heap. Its id is compared only, never dereferenced.
+#[derive(Clone, Copy)]
+pub(crate) struct Block {
+    /// Index in the allocator's fixed pool array.
+    pub(crate) pool: usize,
+    /// Identity of the live heap.
+    pub(crate) heap: u64,
+    /// Bytes occupied at this revision.
+    pub(crate) taken: u64,
+}
+
+#[derive(Default)]
+struct SparsePool {
+    blocks: Vec<[u64; 2]>,
+    revision: Option<u64>,
+    last_sparse_most: u64,
+}
+
+impl SparsePool {
+    fn refresh(&mut self, revision: u64, most: u64, scan: impl FnOnce(&mut Vec<[u64; 2]>) -> bool) -> bool {
+        if self.revision == Some(revision) && self.last_sparse_most == most {
+            return false;
+        }
+        self.last_sparse_most = most;
+        self.revision = scan(&mut self.blocks).then_some(revision);
+        if self.revision.is_none() {
+            self.blocks.clear();
+        }
+        true
+    }
+}
+
+/// The last sparse snapshot per D3D12MA pool, owned by the mip store.
+#[derive(Default)]
+pub(crate) struct Sparse {
+    pools: [SparsePool; 3],
+}
+
+type PoolState = [[u64; 5]; 3];
+
+fn pool_state(allocator: &Allocator) -> PoolState {
+    let mut state = PoolState::default();
+    // SAFETY: the allocator is live and state has five u64s for each of its three pools.
+    unsafe { larp_d3d12ma_state(allocator.0, state.as_mut_ptr().cast()) };
+    state
+}
+
+/// Pool bytes and effective use after pending returns. Dedicated heaps
+/// have no reusable space. Each pool reports pending and occupied together,
+/// so a piece cannot be both pending and free, even during retirement.
+pub(crate) fn sweep_bytes() -> Option<[u64; 2]> {
+    let allocator = ALLOCATOR.get()?;
+    let mut totals = [0; 2];
+    let size = block();
+    for [_, pending, _, count, taken] in pool_state(allocator) {
+        totals[0] += count.saturating_mul(size);
+        totals[1] += sweep_taken(taken, pending);
+    }
+    Some(totals)
+}
+
+/// Use still owed by a pool after the pieces waiting for retirement return.
+pub(crate) fn sweep_taken(taken: u64, pending: u64) -> u64 {
+    taken.saturating_sub(pending)
+}
+
+impl Sparse {
+    /// Reuse unchanged pools. Count whole blocks already draining against
+    /// the device deficit, even though their pieces are still allocated.
+    pub(crate) fn refresh(&mut self, most: u64) -> Option<(u64, bool)> {
+        Some(self.refresh_in(ALLOCATOR.get()?, most, block()))
+    }
+
+    fn refresh_in(&mut self, allocator: &Allocator, most: u64, size: u64) -> (u64, bool) {
+        let state = pool_state(allocator);
+        let mut draining = 0;
+        let mut changed = false;
+        for i in [0, 2] {
+            let [revision, _, marked, capacity, _] = state[i];
+            draining += marked;
+            changed |= self.pools[i].refresh(revision, most, |blocks| {
+                let Ok(cap) = usize::try_from(capacity) else { return false };
+                blocks.clear();
+                if blocks.try_reserve(cap).is_err() {
+                    return false;
+                }
+                blocks.resize(cap, [0; 2]);
+                let mut count = 0;
+                // SAFETY: two u64s per block, checked by the shim under the pool lock.
+                let ok = unsafe {
+                    larp_d3d12ma_sparse(
+                        allocator.0, i as u32, revision, most, blocks.as_mut_ptr().cast(), capacity, &mut count,
+                    )
+                };
+                blocks.truncate(usize::try_from(count).unwrap_or(cap));
+                ok != 0
+            });
+        }
+        (draining.saturating_mul(size), changed)
+    }
+
+    /// Nonempty heaps with their pool identities, excluding targets and drains.
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = Block> + '_ {
+        self.pools.iter().enumerate().flat_map(|(pool, snapshot)| {
+            snapshot.blocks.iter().map(move |&[heap, taken]| Block { pool, heap, taken })
+        })
+    }
+}
+
+/// Marks the block only if it still holds exactly the selected bytes.
+pub(crate) fn drain(b: Block) -> bool {
+    let Some(allocator) = ALLOCATOR.get() else { return false };
+    // SAFETY: allocator lives for the run. The shim compares the id without dereferencing it.
+    unsafe { larp_d3d12ma_drain(allocator.0, b.pool as u32, b.heap, b.taken) != 0 }
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -341,6 +511,7 @@ pub(crate) fn texture(
         )
     };
     if made.is_err() || texture.is_null() {
+        crate::cardmem::Refusal::Driver.record(1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -352,7 +523,7 @@ pub(crate) fn texture(
         return None;
     }
     match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        1 => crate::cardmem::Refusal::NoFit.record(1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
         _ => {}
     }
@@ -567,7 +738,7 @@ fn piece_for(
         return None;
     };
     match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        1 => crate::cardmem::Refusal::NoFit.record(1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
         _ => {}
     }
@@ -915,6 +1086,61 @@ mod spare_tests {
         );
         drop(again);
     }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn sparse_drain_tracks_actual_returns_and_reuses_marked_heaps_last() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: local device and allocator outputs outlive all placements below.
+        let (device, allocator) = unsafe {
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                eprintln!("no D3D12 device, skipping sparse drain");
+                return;
+            }
+            let device = device.expect("created device");
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).expect("device adapter");
+            let mut raw = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), TEST_BLOCK, &mut raw).ok().expect("allocator");
+            larp_d3d12ma_set_keep_empty(raw, 1);
+            (device, Allocator(raw))
+        };
+        let desc = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE);
+        // SAFETY: device and allocator live until after all textures are dropped.
+        let place = || unsafe { place_texture(allocator.0, &device, &desc) };
+        let (first, b, third) = (place(), place(), place());
+        let a = Placement::of(&first).expect("first piece");
+        let c = Placement::of(&third).expect("third piece");
+        assert_ne!(a.heap(), 0);
+        assert_eq!(a.heap(), Placement::of(&b).expect("second piece").heap());
+        assert_ne!(a.heap(), c.heap());
+        let mut sparse = Sparse::default();
+        assert_eq!(sparse.refresh_in(&allocator, 500, TEST_BLOCK), (0, true));
+        assert_eq!(c.bytes(), 4 << 20);
+        assert_eq!(sparse.blocks().map(|b| (b.heap, b.taken)).collect::<Vec<_>>(), [(c.heap(), c.bytes())]);
+        assert_eq!(sparse.refresh_in(&allocator, 500, TEST_BLOCK), (0, false));
+        drop(b);
+        assert_eq!(sparse.refresh_in(&allocator, 500, TEST_BLOCK), (0, true));
+        assert_eq!(sparse.blocks().count(), 2);
+        // SAFETY: a owns the matching piece in pool zero. A stale size must be rejected.
+        unsafe {
+            assert_eq!(larp_d3d12ma_drain(allocator.0, 0, a.heap(), TEST_BLOCK), 0);
+            assert_ne!(larp_d3d12ma_drain(allocator.0, 0, a.heap(), TEST_BLOCK / 2), 0);
+        }
+        let d = place();
+        assert_eq!(Placement::of(&d).expect("fourth piece").heap(), c.heap(), "the unmarked heap has room");
+        let held = first.clone();
+        assert!(a.leaving() && a.leaving());
+        drop((first, a));
+        assert_eq!(&pool_state(&allocator)[0][1..], &[TEST_BLOCK / 2, 1, 2, 3 * TEST_BLOCK / 2]);
+        drop(held);
+        assert_eq!(&pool_state(&allocator)[0][1..], &[0, 0, 2, TEST_BLOCK]);
+        keep_empty_in(allocator.0, 0);
+        assert_eq!(heaps_and_empty(allocator.0), [1, 0]);
+        drop((third, c, d));
+        keep_empty_in(allocator.0, 0);
+        assert_eq!(heaps_and_empty(allocator.0), [0, 0]);
+    }
 }
 
 #[cfg(test)]
@@ -1024,6 +1250,29 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn sparse_pool_rescans_only_after_mutation_or_threshold_change() {
+        let mut pool = SparsePool::default();
+        let scans = Cell::new(0);
+        for (revision, most, expected) in [(7, 500, 1), (7, 500, 1), (8, 500, 2), (8, 750, 3)] {
+            pool.refresh(revision, most, |blocks| {
+                scans.set(scans.get() + 1);
+                blocks.clear();
+                blocks.push([revision, 64]);
+                true
+            });
+            assert_eq!(scans.get(), expected);
+            assert_eq!(pool.blocks, [[revision, 64]]);
+        }
+        pool.refresh(9, 750, |_| false);
+        assert!(pool.blocks.is_empty(), "a failed scan must not publish stale ids");
+        pool.refresh(9, 750, |blocks| {
+            blocks.push([19, 32]);
+            true
+        });
+        assert_eq!(pool.blocks, [[19, 32]]);
+    }
 
     #[test]
     fn a_failed_make_rests_before_the_next_try() {

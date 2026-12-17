@@ -1420,7 +1420,7 @@ const KEPT_DROPPED: usize = 2;
 const KEPT_DROPPED_BYTES: usize = 3;
 /// Textures placed in a heap made past the target (no room in the heaps
 /// there were), and textures larger than a heap, given one of their own.
-pub(crate) const PAST_TARGET: usize = 4;
+const PAST_TARGET: usize = 4;
 pub(crate) const OWN_HEAP: usize = 5;
 /// Streamed textures placed; those of them placed on 4 KiB, and the bytes
 /// that took less than the default alignment would have
@@ -1432,7 +1432,35 @@ pub(crate) const PLACED_SMALL_SAVED: usize = 8;
 /// and their bytes ([`KeptDrop`]).
 const KEPT_CEILING: usize = 9;
 const KEPT_CEILING_BYTES: usize = 10;
-const COUNTS: usize = 11;
+const DRAIN_REJECTED: usize = 11;
+const DRIVER_REFUSED: usize = 12;
+const COUNTS: usize = 13;
+
+/// A failed attempt, separate from a skipped candidate or a cache hit.
+#[derive(Clone, Copy)]
+pub(crate) enum Refusal {
+    /// A placement needed growth after finding no space in existing heaps.
+    NoFit,
+    /// The heap no longer matched its snapshot.
+    Rejected,
+    /// The host refused the texture or its placement metadata.
+    Driver,
+}
+
+impl Refusal {
+    fn index(self) -> usize {
+        match self {
+            Self::NoFit => PAST_TARGET,
+            Self::Rejected => DRAIN_REJECTED,
+            Self::Driver => DRIVER_REFUSED,
+        }
+    }
+
+    /// Records refusals of this kind for the next memory line.
+    pub(crate) fn record(self, count: u64) {
+        add(self.index(), count);
+    }
+}
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -1566,7 +1594,8 @@ fn since_line(c: &[u64; COUNTS]) -> String {
     format!(
         "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
          kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
-         of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB",
+         of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB; {} heap drains rejected, \
+         {} host texture requests refused",
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
@@ -1578,6 +1607,8 @@ fn since_line(c: &[u64; COUNTS]) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[DRAIN_REJECTED],
+        c[DRIVER_REFUSED],
     )
 }
 
@@ -1628,14 +1659,15 @@ mod tests {
         assert_eq!((s.local.system, s.local.budget, s.local.used), (12 * GB, 8 * GB, 6 * GB));
         assert_eq!((s.non_local_budget, s.non_local_used), (10 * GB, 9 * GB));
         assert_eq!(s.local.target(), 7936 * MB);
-        let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB];
+        let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15];
         assert_eq!(
             format_budget_line(s, "cache 0", "; heaps", counts, [3, 1, 2]),
             "; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
              by class: cache 0 (what no pool names is with the required); heaps; since the last line: \
              4 of 17 looks over the target, 5 kept textures dropped for it (6 MB) and 12 for the kept side's \
              ceiling (13 MB), 7 textures placed in a heap made past the target, 8 given a heap of their own; \
-             of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; staging placed: 3 card-mapped, \
+             of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; 14 heap drains rejected, \
+             15 host texture requests refused; staging placed: 3 card-mapped, \
              1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB"
         );
     }
@@ -1917,6 +1949,17 @@ mod tests {
         word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
         assert_eq!(publish_room(&word, Some(ROOM_UNIT)), 0);
         assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    #[test]
+    fn compaction_refusals_do_not_inflate_no_room() {
+        let mut counts = [0; COUNTS];
+        for (reason, n) in [(Refusal::Rejected, 2), (Refusal::Driver, 3), (Refusal::NoFit, 1)] {
+            counts[reason.index()] += n;
+        }
+        assert_eq!(counts[PAST_TARGET], 1);
+        assert_eq!(counts[DRAIN_REJECTED], 2);
+        assert_eq!(counts[DRIVER_REFUSED], 3);
     }
 
     /// A kept texture dropped for the card's target and those dropped for

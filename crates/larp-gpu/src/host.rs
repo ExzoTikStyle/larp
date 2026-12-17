@@ -26,6 +26,7 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
+use crate::texevents::TextureLock;
 
 pub(crate) mod sendprep;
 
@@ -3547,8 +3548,12 @@ thread_local! {
         const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+fn lock_submitted(submitted: &Mutex<[u64; 2]>) -> TextureLock<'_, [u64; 2]> {
+    TextureLock::new(submitted.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 struct LockedSubmission<'a> {
-    submitted: std::sync::MutexGuard<'a, [u64; 2]>,
+    submitted: TextureLock<'a, [u64; 2]>,
     prep: SubmissionPrep,
 }
 
@@ -4611,10 +4616,11 @@ impl Host {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }
-        let Ok(_lock) = self.submitted.try_lock() else {
+        let Ok(lock) = self.submitted.try_lock() else {
             EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
             return;
         };
+        let _lock = TextureLock::new(lock);
         // The copy queue waiting for graphics here can form a cycle. Leave
         // writes staged until normal submission if any older reader is live.
         let prior = started();
@@ -11539,7 +11545,7 @@ pub(crate) fn settle_now(why: usize) {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = lock_submitted(&host.submitted);
     drop(locking);
     host.settle(&mut submitted, why);
 }
@@ -15761,7 +15767,7 @@ impl Host {
         // Order: submitted, graphics turn, line. Publish a real flight before
         // another submit can pass us. The relay cannot land it until the mark
         // below, even when an earlier flight or later compute finishes first.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = lock_submitted(&self.submitted);
         let number = active.advance_started();
         submitted[graphics] += 1;
         let mark = submitted[graphics];
@@ -15818,7 +15824,7 @@ impl Host {
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = lock_submitted(&self.submitted);
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -15954,7 +15960,7 @@ impl Host {
     /// would.
     #[cfg(test)]
     pub(crate) fn let_replaced_pools_go_at(&self, now: u64) {
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = lock_submitted(&self.submitted);
         self.let_replaced_pools_go(&mut submitted, now, &mut Vec::new());
     }
 
@@ -15963,7 +15969,7 @@ impl Host {
         crate::copystat::submission_begins();
         #[cfg(feature = "diagnostics")]
         let waiting = std::time::Instant::now();
-        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let submitted = lock_submitted(&self.submitted);
         #[cfg(feature = "diagnostics")]
         let prep = prep.acquired(waiting, std::time::Instant::now());
         LockedSubmission { submitted, prep }
@@ -15982,7 +15988,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
-    ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+    ) -> Option<(TextureLock<'a, [u64; 2]>, Sent)> {
         let _zones = crate::submitzones::submission();
         let prep = SubmissionPrep::new(std::time::Instant::now());
         crate::submitzones::to(crate::submitzones::Place::Sweep);
@@ -23076,6 +23082,12 @@ pub(crate) fn test_retirement_lock() -> std::sync::MutexGuard<'static, ()> {
     execute_own_retirement_tests::LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Isolates tests of texture retirement from other users of the submission counters.
+#[cfg(test)]
+pub(crate) fn test_retirement_state(started: u64, finished: u64) -> impl Drop {
+    execute_own_retirement_tests::StateGuard::enter(started, finished)
+}
+
 #[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
@@ -23086,6 +23098,30 @@ mod execute_own_retirement_tests {
     use super::*;
 
     pub(super) static LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn placement_survives_both_bury_and_idle_retirement_under_submitted() {
+        let _state = StateGuard::enter(1, 0);
+        let submitted = Arc::new(Mutex::new([0; 2]));
+        let (in_flight, flight_refs) = crate::texevents::Hosted::counted_mip();
+        drop(in_flight);
+        assert_eq!(flight_refs(), [2, 1], "all owners must survive the outstanding submission");
+
+        let guard = lock_submitted(&submitted);
+        test_finish_submission(1);
+        let (send, unlocked) = std::sync::mpsc::channel();
+        let lock = submitted.clone();
+        RETIRE_ENTRY_HOOK.set(Some(Box::new(move || {
+            let _ = send.send(lock.try_lock().is_ok());
+        })));
+        let (idle, idle_refs) = crate::texevents::Hosted::counted_mip();
+        drop(idle);
+        let locked = (flight_refs(), idle_refs());
+        drop(guard);
+        assert_eq!(unlocked.try_recv(), Ok(true), "retirement must start after unlocking submitted");
+        assert_eq!(locked, ([2, 1], [2, 1]), "neither path may release owners under submitted");
+        assert_eq!((flight_refs(), idle_refs()), ([0, 0], [0, 0]));
+    }
 
     pub(super) struct StateGuard {
         _lock: std::sync::MutexGuard<'static, ()>,

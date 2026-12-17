@@ -441,7 +441,7 @@ mod preparing_tests {
         for counts in [[1, 2], [1, 0], [0, 2], [0, 0]] {
             let lock = Mutex::new([0; 2]);
             let mut submission = LockedSubmission {
-                submitted: lock.lock().unwrap(),
+                submitted: super::super::lock_submitted(&lock),
                 prep: SubmissionPrep::new(called).acquired(at(2), at(5)),
             };
             // lock_submission already began the first interval. Only the

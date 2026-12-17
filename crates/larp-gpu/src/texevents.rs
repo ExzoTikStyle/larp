@@ -453,6 +453,10 @@ pub(crate) struct Hosted {
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
     sent: AtomicU64,
+    /// A mip's piece, queried once before publication, outside the store lock.
+    placement: OnceLock<crate::texheap::Placement>,
+    #[cfg(test)]
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// Copies into it queued and not drained yet.
     queued: std::sync::atomic::AtomicU32,
     /// Its entry left the registry (released, or replaced by a later event
@@ -480,7 +484,8 @@ pub(crate) struct Hosted {
     #[cfg(feature = "diagnostics")]
     present: std::sync::atomic::AtomicU32,
 }
-// SAFETY: D3D12 resources are free-threaded.
+// SAFETY: D3D12 resources and D3D12MA allocation references are free-threaded.
+// The block vector lock serializes changes to a placement's pending state.
 unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
@@ -619,13 +624,13 @@ impl Hosted {
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
-        Some(Hosted::described(desc, shape.desc, kind))
+        Some(Self::described(desc, shape.desc, kind))
     }
 
     /// Of the host description `desc` made from the title's `title`, by
     /// `kind`: not made yet, and no host asked.
-    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
-        Hosted {
+    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Self {
+        Self {
             desc,
             title,
             made: OnceLock::new(),
@@ -634,6 +639,9 @@ impl Hosted {
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
+            placement: OnceLock::new(),
+            #[cfg(test)]
+            on_drop: None,
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
@@ -668,6 +676,27 @@ impl Hosted {
     #[cfg(test)]
     pub(crate) fn test_resource(&self) -> Option<ID3D12Resource> {
         self.made.get()?.as_ref().map(|(tex, _)| tex.clone())
+    }
+
+    /// A mip made ahead and a probe of its resource and allocation reference counts.
+    #[cfg(test)]
+    pub(crate) fn counted_mip() -> (Arc<Self>, impl Fn() -> [u32; 2]) {
+        use crate::pieces::test_support::counted_resource;
+
+        let (texture, resources) = counted_resource();
+        let (piece, allocations) = counted_resource();
+        let hosted = Self::with_test_texture(texture.clone(), 1);
+        assert!(hosted.ahead.set(Some((texture, 1))).is_ok());
+        assert!(hosted.placement.set(crate::texheap::Placement::test_piece(piece.into())).is_ok());
+        (hosted, move || [resources.load(Relaxed), allocations.load(Relaxed)])
+    }
+
+    /// An unmade mip that reports when its last owner lets go, without a device.
+    #[cfg(test)]
+    pub(crate) fn with_drop_probe(probe: impl FnOnce() + Send + Sync + 'static) -> Arc<Self> {
+        let mut hosted = Self::described(Default::default(), [0; 14], MIP_HANDLE);
+        hosted.on_drop = Some(Box::new(probe));
+        Arc::new(hosted)
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -827,6 +856,11 @@ impl Hosted {
                  footprints were worked out from (said once; counted)"
             );
         }
+        if self.kind == MIP_HANDLE
+            && let Some(placement) = crate::texheap::Placement::of(&texture)
+        {
+            let _ = self.placement.set(placement);
+        }
         Some((texture, bytes))
     }
 
@@ -846,6 +880,11 @@ impl Hosted {
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
         self.made.get()?.as_ref().map(|(texture, _)| texture)
+    }
+
+    /// The placement of a made mip texture, without a driver query.
+    pub(crate) fn placement(&self) -> Option<&crate::texheap::Placement> {
+        self.placement.get()
     }
 
     /// Its bytes on the card, if it was made.
@@ -1057,18 +1096,112 @@ pub(crate) fn view_age_line() {
     );
 }
 
+// A make ahead leaves two resource references. Release both before the
+// allocation reference, even if publication stopped before setting made.
+#[derive(Default)]
+struct TextureOwners {
+    made: Option<ID3D12Resource>,
+    ahead: Option<ID3D12Resource>,
+    placement: Option<crate::texheap::Placement>,
+}
+
+// Retirement may drop inline on an idle card. Conversely, a synchronous
+// submission can bury an earlier retirement while it still holds submitted.
+// In both cases the last lock on this thread must go before COM Release.
+struct Retiring(TextureOwners);
+
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        if TEXTURE_LOCKS.get() != 0 {
+            let owners = std::mem::take(&mut self.0);
+            AFTER_UNLOCK.with_borrow_mut(|queue| queue.push(AfterUnlock::Release(owners)));
+        }
+    }
+}
+
+enum AfterUnlock {
+    Retire(TextureOwners),
+    Release(TextureOwners),
+}
+
+thread_local! {
+    static TEXTURE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AFTER_UNLOCK: std::cell::RefCell<Vec<AfterUnlock>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps texture retirement outside nested submission, mip and registry locks.
+pub(crate) struct TextureLock<'a, T> {
+    // Field order unlocks the mutex before draining, including on unwind.
+    guard: std::sync::MutexGuard<'a, T>,
+    _unlock: TextureUnlock,
+}
+
+impl<'a, T> TextureLock<'a, T> {
+    /// Tracks a lock already acquired by the caller, preserving its lock order.
+    pub(crate) fn new(guard: std::sync::MutexGuard<'a, T>) -> Self {
+        TEXTURE_LOCKS.set(TEXTURE_LOCKS.get() + 1);
+        Self { guard, _unlock: TextureUnlock }
+    }
+}
+
+impl<T> std::ops::Deref for TextureLock<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for TextureLock<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+struct TextureUnlock;
+
+impl Drop for TextureUnlock {
+    fn drop(&mut self) {
+        let remaining = TEXTURE_LOCKS.get() - 1;
+        TEXTURE_LOCKS.set(remaining);
+        if remaining == 0 {
+            // Take the batch first: a release may re-enter the registry.
+            for action in AFTER_UNLOCK.take() {
+                match action {
+                    AfterUnlock::Retire(owners) => crate::host::retire(Retiring(owners)),
+                    AfterUnlock::Release(owners) => drop(owners),
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Hosted {
     fn drop(&mut self) {
-        // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
-        ALIVE[0].fetch_sub(1, Relaxed);
-        ALIVE[1].fetch_sub(bytes, Relaxed);
-        let by = &ALIVE_BY[size_class(bytes)];
-        by[0].fetch_sub(1, Relaxed);
-        by[1].fetch_sub(bytes, Relaxed);
-        RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        #[cfg(test)]
+        if let Some(probe) = self.on_drop.take() {
+            probe();
+        }
+        let made = self.made.take().flatten().map(|(texture, bytes)| {
+            ALIVE[0].fetch_sub(1, Relaxed);
+            ALIVE[1].fetch_sub(bytes, Relaxed);
+            let by = &ALIVE_BY[size_class(bytes)];
+            by[0].fetch_sub(1, Relaxed);
+            by[1].fetch_sub(bytes, Relaxed);
+            RETIRED[self.kind].fetch_add(1, Relaxed);
+            texture
+        });
+        let ahead = self.ahead.take().flatten().map(|(texture, _)| texture);
+        let placement = self.placement.take();
+        let owners = TextureOwners { made, ahead, placement };
+        if owners.made.is_none() && owners.ahead.is_none() && owners.placement.is_none() {
+            return;
+        }
+        if TEXTURE_LOCKS.get() == 0 {
+            crate::host::retire(Retiring(owners));
+        } else {
+            AFTER_UNLOCK.with_borrow_mut(|queue| queue.push(AfterUnlock::Retire(owners)));
+        }
     }
 }
 
@@ -1184,7 +1317,7 @@ impl Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = TextureLock::new(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()));
     f(g.get_or_insert_with(Registry::default))
 }
 
@@ -6403,6 +6536,49 @@ mod landing_tests {
 
     fn shows(handle: u64, hosted: &Arc<Hosted>) {
         handle_shows(handle, KEY, 0, handle_shape(&KEY, 0).expect("a plain texture has a layout"), hosted.clone());
+    }
+
+    #[test]
+    fn placement_survives_registry_removal_until_unlock() {
+        let _state = crate::host::test_retirement_state(0, 0);
+        let handle = handle(0x50);
+        let (shown, shown_refs) = Hosted::counted_mip();
+        let (waiting, waiting_refs) = Hosted::counted_mip();
+        shows(handle, &shown);
+        shows(handle, &waiting);
+        drop((shown, waiting));
+        let locked = with_registry(|r| {
+            r.remove_entry(handle);
+            (shown_refs(), waiting_refs())
+        });
+        assert_eq!(locked, ([2, 1], [2, 1]), "made, ahead and placement must survive REGISTRY");
+        assert_eq!((shown_refs(), waiting_refs()), ([0, 0], [0, 0]));
+    }
+
+    #[test]
+    fn placement_survives_replacement_before_publication_of_made() {
+        use crate::pieces::test_support::counted_resource;
+
+        let _state = crate::host::test_retirement_state(0, 0);
+        let handle = handle(0x51);
+        let (ahead, resources) = counted_resource();
+        let (piece, allocations) = counted_resource();
+        let refs = || [resources.load(Relaxed), allocations.load(Relaxed)];
+        let old = Hosted::never_made();
+        assert!(old.ahead.set(Some((ahead, 1))).is_ok());
+        assert!(old.placement.set(crate::texheap::Placement::test_piece(piece.into())).is_ok());
+        shows(handle, &old);
+        drop(old);
+        let next = Hosted::never_made();
+        shows(handle, &next);
+        let submitted = Mutex::new([0u64; 2]);
+        let guard = TextureLock::new(submitted.lock().unwrap());
+        handle_sent_batch(&[(handle, &next)]);
+        let locked = refs();
+        drop(guard);
+        handle_released(handle);
+        assert_eq!(locked, [1, 1], "an unpublished make still owns a resource and its allocation");
+        assert_eq!(refs(), [0, 0]);
     }
 
     /// The whole-level view of the handle's texture.

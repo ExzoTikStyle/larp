@@ -20,6 +20,15 @@ The same holds in the allocator's default pools, which the layer does not use: a
 
 `Pool` has three public functions that call the block vector's: `GetEmptyBlockCount`, `GetOldestEmptySince` and `ReleaseOldestEmptyBlock`. They are declared in `D3D12MemAlloc.h` with a `larp:` note.
 
+## Texture pressure maintenance
+
+The block vector counts pending placed bytes from `Allocation::LarpLeaving` until
+`Free`, including GPU retirement. Its revision changes on allocation, return and
+drain selection under the existing lock. `Pool::LarpState`, `LarpSparse` and
+`LarpDrain` expose copied counts and heap identities. A block selected for draining
+is tried after other blocks, before growing. Emptying or reusing it clears the mark.
+The existing empty block release policy still applies.
+
 ## Keeping empty blocks is a switch
 
 `Allocator::LarpSetKeepEmptyBlocks` (per allocator, off by default; `larp_d3d12ma_set_keep_empty` in `shim.cpp`) turns the behaviour above on. The layer turns it on for an Intel adapter only. Off, `BlockVector::Free` is upstream's: at most one completely empty block, the others deleted as they empty or when the budget is exceeded.

@@ -154,7 +154,8 @@
 //! (`crate::cardmem`): they may hold what the target leaves, up to
 //! `kept_limit`. Far below the target only this ceiling applies, and the
 //! host textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
+//! growing. Above budget the sweep first tries to empty the thinnest heaps
+//! held entirely by the cache. The rest goes least recently kept first until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
@@ -233,7 +234,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
-use crate::texevents::{Hosted, Shape};
+use crate::texevents::{Hosted, Shape, TextureLock};
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -511,8 +512,19 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     // Before the lock: the worker pool that makes textures ahead is started by
     // the run's first call here, not under the locks at its first texture.
     ahead_thread();
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    with_locked_mips(MIPS.lock().unwrap_or_else(|e| e.into_inner()), f)
+}
+
+// Both handle changes and submissions can evict the last owner of a texture.
+// Hosted::drop can enter host retirement and release COM objects.
+fn with_locked_mips<R>(guard: std::sync::MutexGuard<'_, Option<Mips>>, f: impl FnOnce(&mut Mips) -> R) -> R {
+    let mut guard = TextureLock::new(guard);
+    let mips = guard.get_or_insert_with(Mips::default);
+    let result = f(mips);
+    let deferred = std::mem::take(&mut mips.store.deferred);
+    drop(guard);
+    drop(deferred);
+    result
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -1713,11 +1725,13 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 // ---------------------------------------------------------------------------
 // Kept textures (module comment).
 
-/// Frames after a drop when its bytes are taken to be free space of the
-/// heaps by the allocator's own count: the slots that showed the texture keep it for up to
+/// Fallback for untracked pieces. Frames until the allocator is assumed
+/// to count the drop as free. A slot can keep the texture for up to
 /// `crate::texevents`' two frames of linger, and its memory goes when the
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
+
+mod maintenance;
 
 /// A texture of the store.
 struct Stored {
@@ -1738,12 +1752,15 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
+    /// Keep removed textures alive until `with_locked_mips` releases MIPS.
+    deferred: Vec<Arc<Hosted>>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
-    /// Bytes dropped that the system may count still: submissions started
-    /// and the frame at the drop, the bytes.
+    sweep: maintenance::Sweep,
+    /// Fallback for non-pooled drops. Pooled pieces are counted by the
+    /// allocator through actual destruction, never in both places.
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
@@ -1811,7 +1828,10 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let entry = Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes };
+        if let Some(replaced) = self.by_name.insert(name, entry) {
+            self.deferred.push(replaced.hosted);
+        }
         true
     }
 
@@ -1825,7 +1845,9 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(removed) = self.by_name.remove(&name) {
+                self.deferred.push(removed.hosted);
+            }
             return;
         };
         self.tick += 1;
@@ -1858,7 +1880,7 @@ impl Store {
         };
         let heap_bytes = || {
             let _zone = larp_tracy::zone_fine!("mips: check texture heap usage");
-            crate::texheap::bytes()
+            crate::texheap::sweep_bytes()
         };
         self.trim_with_pressure(
             frame,
@@ -1939,10 +1961,12 @@ impl Store {
         if asked == 0 {
             return;
         }
-        // Queued work can create the first texture after this submission's check.
-        let [heaps, taken] = heap_bytes().unwrap_or([0, 0]);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let free = heaps.saturating_sub(taken).saturating_add(going);
+        // Snapshot before the block pass. Each new drop is credited once
+        // here, even if its whole heap disappears before the next DXGI look.
+        let [heaps, taken] = heap_bytes().unwrap_or_default();
+        let asked = self.going.iter().fold(asked, |left, g| left.saturating_sub(g.2));
+        let dropped = self.compact(frame, f);
+        let free = heaps.saturating_sub(taken).saturating_add(dropped);
         self.trim_for_pressure(Room { free, asked }, drop_oldest);
     }
 
@@ -1963,7 +1987,7 @@ impl Store {
     fn trim_to_limit(&mut self, mut drop_oldest: impl FnMut(&mut Self, crate::cardmem::KeptDrop) -> Option<u64>) {
         while let Some(why) = drop_reason(self.limit, self.kept_bytes, None) {
             let Some(bytes) = drop_oldest(self, why) else { break };
-            // A fresh look counts these drops through going. Between looks
+            // A fresh look counts pending drops in the pools or going. Between looks
             // they reduce the cached deficit directly.
             self.pressure_need = self.pressure_need.saturating_sub(bytes);
         }
@@ -1985,13 +2009,21 @@ impl Store {
     /// The least recently kept texture leaves the store (counted, for
     /// `why`): its bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let (&since, _) = self.kept.first_key_value()?;
+        self.drop_kept(frame, since, why)
+    }
+
+    fn drop_kept(&mut self, frame: u64, since: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        if !s.hosted.placement().is_some_and(crate::texheap::Placement::leaving) {
+            self.going.push_back((crate::host::started(), frame, s.bytes));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::kept_dropped(why, s.bytes);
+        self.deferred.push(s.hosted);
         Some(s.bytes)
     }
 }
@@ -2317,6 +2349,37 @@ mod kept_cap_tests {
     const SMALL_RAM: MemoryHeadroom = MemoryHeadroom { total_ram: 16 * GIB, ..HEALTHY };
     const CARD: crate::cardmem::Figures = crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 7 * GIB };
     const ENTRY: u64 = 16 * MIB;
+
+    #[test]
+    fn sweep_pending_survives_completed_frames_until_the_piece_is_returned() {
+        let mut store = Store::default();
+        for index in 1..=4 {
+            keep_texture(&mut store, index, 400 * MIB);
+        }
+        assert_eq!(crate::texheap::sweep_taken(300 * MIB, 400 * MIB), 0);
+        let card = crate::cardmem::Figures { used: 7824 * MIB, ..CARD };
+        // 7824 + 512 reserve - 7936 target = 400 MiB. The fence has
+        // passed, but the texture still has another owner for two looks.
+        for (frame, pending, free) in [(1, 0, 0), (61, 400, 0), (121, 500, 0), (181, 0, 400)] {
+            store.trim_with(
+                frame,
+                || (Some(card), Some(2 * GIB), frame),
+                || frame,
+                || Some([2 * GIB, crate::texheap::sweep_taken(2 * GIB - free * MIB, pending * MIB)]),
+                |s, _| drop_bytes(s, frame, 400 * MIB),
+            );
+            assert_eq!(store.kept_bytes, 1200 * MIB, "frame {frame}");
+            assert_eq!(store.pressure_need, 0);
+        }
+        store.trim_with(
+            241,
+            || (Some(card), Some(2 * GIB), 241),
+            || 241,
+            || Some([2 * GIB, crate::texheap::sweep_taken(2 * GIB, 350 * MIB)]),
+            |s, _| drop_bytes(s, 241, 400 * MIB),
+        );
+        assert_eq!(store.kept_bytes, 800 * MIB, "50 MiB still missing");
+    }
 
     #[test]
     fn frozen_card_recovery_cancels_the_cached_deficit() {
@@ -2763,10 +2826,75 @@ mod kept_cap_tests {
 
 #[cfg(test)]
 mod kept_drop_tests {
-    use super::{Room, drop_reason};
+    use super::{Arc, Hosted, Mips, Mutex, Name, Room, Stored, drop_reason};
     use crate::cardmem::KeptDrop;
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn placement_survives_registry_release_under_mips() {
+        let _state = crate::host::test_retirement_state(0, 0);
+        let handle = super::HANDLE | 0xfff2 << 24 | 1;
+        let key = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let shape = crate::texevents::handle_shape(&key, 0).expect("a plain texture has a layout");
+        let (hosted, refs) = Hosted::counted_mip();
+        crate::texevents::handle_shows(handle, key, 0, shape, hosted);
+        let mips = Mutex::new(None);
+        let locked = super::with_locked_mips(mips.lock().unwrap(), |_| {
+            crate::texevents::handle_released(handle);
+            refs()
+        });
+        assert_eq!(locked, [2, 1], "releasing REGISTRY must not release the owners under MIPS");
+        assert_eq!(refs(), [0, 0]);
+    }
+
+    #[test]
+    fn eviction_releases_the_last_hosted_reference_after_unlocking_mips() {
+        let mips = Arc::new(Mutex::new(None));
+        let lock = Arc::downgrade(&mips);
+        let (send, dropped) = std::sync::mpsc::channel();
+        let hosted = Hosted::with_drop_probe(move || {
+            let unlocked = lock.upgrade().is_some_and(|mips| mips.try_lock().is_ok());
+            let _ = send.send(unlocked);
+        });
+        super::trim_store_for_submission(&mips, &Default::default(), None, || 0, || 0, |store| {
+            let name = Name { path: 0, index: 1, first: 0 };
+            store.kept.insert(1, name);
+            store.kept_bytes = MB;
+            let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, hashes: None };
+            store.by_name.insert(name, entry);
+            assert_eq!(store.drop_oldest(0, KeptDrop::Target), Some(MB));
+        });
+        assert_eq!(dropped.try_recv(), Ok(true), "Hosted must drop after unlocking and before returning");
+    }
+
+    #[test]
+    fn commit_pressure_trim_releases_evicted_hosted_references_after_unlocking_mips() {
+        let mips = Arc::new(Mutex::new(Some(Mips::default())));
+        let lock = Arc::downgrade(&mips);
+        let (send, dropped) = std::sync::mpsc::channel();
+        let hosted = Hosted::with_drop_probe(move || {
+            let unlocked = lock.upgrade().is_some_and(|mips| mips.try_lock().is_ok());
+            let _ = send.send(unlocked);
+        });
+        {
+            let mut guard = mips.lock().unwrap();
+            let store = &mut guard.as_mut().unwrap().store;
+            store.limit = 16 * MB;
+            store.ceiling = 16 * MB;
+            let name = Name { path: 0, index: 2, first: 0 };
+            store.kept.insert(1, name);
+            store.kept_bytes = MB;
+            let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, hashes: None };
+            store.by_name.insert(name, entry);
+        }
+        super::trim_kept_in(&mips, crate::commit_pressure::CommitPressure::Critical, 1);
+        assert_eq!(
+            dropped.try_recv(),
+            Ok(true),
+            "trim_kept_in must drop evicted Hosted references after unlocking MIPS"
+        );
+    }
 
     /// A drop over the kept side's own ceiling is the ceiling's, also at a
     /// look at the card where the heaps are short (the ceiling goes first):
@@ -2806,18 +2934,22 @@ pub(crate) fn kept_bytes() -> u64 {
 /// and none is made.
 ///
 /// Lock order: takes the handles' lock ([`MIPS`]) as [`release`] does,
-/// and the caller holds no lock: the textures dropped are let go under it
-/// as at any trim.
+/// and the caller holds no lock. Evicted owners are released after unlocking.
 pub(crate) fn trim_kept(pressure: crate::commit_pressure::CommitPressure) {
     trim_kept_in(&MIPS, pressure, crate::frame::current());
 }
 
 fn trim_kept_in(mips: &Mutex<Option<Mips>>, pressure: crate::commit_pressure::CommitPressure, frame: u64) {
-    let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = mips.as_mut() {
+    let mut guard = TextureLock::new(mips.lock().unwrap_or_else(|e| e.into_inner()));
+    let deferred = if let Some(m) = guard.as_mut() {
         let _zone = larp_tracy::zone!("mips: trim kept textures for commit pressure");
         m.store.trim_for_commit_pressure(pressure, frame);
-    }
+        std::mem::take(&mut m.store.deferred)
+    } else {
+        Vec::new()
+    };
+    drop(guard);
+    drop(deferred);
 }
 
 /// Replaces the process-wide mip store with `textures` kept under `ceiling`,
@@ -2900,30 +3032,32 @@ fn trim_store_for_submission(
     card_look: impl FnOnce() -> u64,
     trim: impl FnOnce(&mut Store),
 ) {
-    let mut mips = {
+    let guard = {
         let _wait = larp_tracy::zone_fine!("mips: acquire store for submission");
         mips.lock().unwrap_or_else(|e| e.into_inner())
     };
-    // Both the frame and the card reading can advance while waiting for MIPS.
-    let checked = frame() + 1;
-    let store = &mut mips.get_or_insert_with(Mips::default).store;
-    let card_changed = store.card_look != card_look();
-    if card_changed {
-        store.looked = None;
-    }
-    if let Some(reading) = sample {
-        store.update_headroom(reading);
-    }
-    // A competing submission may have trimmed with the previous reading.
-    let previous = trimmed.frame.load(Relaxed);
-    if previous < checked || sample.is_some() || card_changed {
-        let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
-        trim(store);
-        // The budget query itself can refresh the card. Remember precisely
-        // the look it returned, never a later one published during the trim.
-        trimmed.card_look.store(store.card_look, Relaxed);
-        trimmed.frame.store(previous.max(checked), Relaxed);
-    }
+    with_locked_mips(guard, |mips| {
+        // Both the frame and the card reading can advance while waiting for MIPS.
+        let checked = frame() + 1;
+        let store = &mut mips.store;
+        let card_changed = store.card_look != card_look();
+        if card_changed {
+            store.looked = None;
+        }
+        if let Some(reading) = sample {
+            store.update_headroom(reading);
+        }
+        // A competing submission may have trimmed with the previous reading.
+        let previous = trimmed.frame.load(Relaxed);
+        if previous < checked || sample.is_some() || card_changed {
+            let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
+            trim(store);
+            // The budget query itself can refresh the card. Remember precisely
+            // the look it returned, never a later one published during the trim.
+            trimmed.card_look.store(store.card_look, Relaxed);
+            trimmed.frame.store(previous.max(checked), Relaxed);
+        }
+    });
 }
 
 #[test]
