@@ -62,3 +62,27 @@ pub(crate) fn adapter_name(host: &Host) -> String {
         .trim_end_matches('\0')
         .to_owned()
 }
+
+/// Serializes tests that observe or mutate the process-global relay line
+/// (`super::LINE`), including mock submissions in `host::safe_stamp_tests`
+/// and queue/fence wait tests in `list::wait_tests` whose `queue::signal` /
+/// `release_held` paths route through `host::late_signal`.
+///
+/// Lock order: acquire `host::test_retirement_lock()` (`StateGuard`) or
+/// `queue::TEST_LOCK` (`QUEUE_TESTS`) before `line_test_lock()`. Never
+/// acquire another test lock while holding `line_test_lock()`.
+static LINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquires the process-wide relay-line test lock, recovering from poison.
+///
+/// Callers that also hold `host::test_retirement_lock()` (`StateGuard`) or
+/// `queue::TEST_LOCK` must acquire those before calling this function.
+pub(crate) fn line_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    LINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Non-blocking check for tests verifying mutual exclusion on `LINE_TEST_LOCK`.
+pub(crate) fn try_line_test_lock()
+-> std::sync::TryLockResult<std::sync::MutexGuard<'static, ()>> {
+    LINE_TEST_LOCK.try_lock()
+}

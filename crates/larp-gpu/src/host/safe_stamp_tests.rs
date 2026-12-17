@@ -4,7 +4,9 @@ use std::sync::Arc;
 use super::execute_own_retirement_tests::{FlagOnDrop, StateGuard, wait_for_flag};
 use super::*;
 
-struct LineGuard;
+struct LineGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
 
 impl LineGuard {
     fn clear() {
@@ -17,11 +19,17 @@ impl LineGuard {
         g.poke = false;
         g.landed.clear();
         g.in_hand.clear();
+        in_flight_changed(0);
+        in_air_changed(&[], &[]);
     }
 
+    /// Acquires `wait_test_support::line_test_lock()` and resets `LINE`.
+    ///
+    /// Lock order: call after `StateGuard::enter(...)`.
     fn enter() -> Self {
+        let lock = super::wait_test_support::line_test_lock();
         Self::clear();
-        Self
+        Self { _lock: lock }
     }
 }
 
@@ -1153,4 +1161,40 @@ fn late_compute_waits_for_fg_flight_while_execute_is_paused() {
     assert_eq!(land_ready(&host), 2);
     assert_window_idle();
     host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn line_guard_holds_shared_line_test_lock_and_clears_line_on_drop() {
+    let _state = StateGuard::enter(90, 90);
+    {
+        let _line = LineGuard::enter();
+        assert!(
+            matches!(
+                super::wait_test_support::try_line_test_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "LineGuard must hold the shared line_test_lock while active"
+        );
+        let host = mock_host::MockHostGuard::new();
+        compute_flight(&host);
+        {
+            let mut g = line();
+            g.lists = 1;
+            g.settling = true;
+            in_flight_changed(1);
+        }
+        host.assert_no_unexpected_calls();
+    }
+
+    let _line_lock = super::wait_test_support::line_test_lock();
+    let g = line();
+    assert!(
+        g.line.is_empty(),
+        "LineGuard::drop must clear pending flights before releasing the lock"
+    );
+    assert!(
+        !g.settling,
+        "LineGuard::drop must clear settling before releasing the lock"
+    );
+    assert_eq!(in_flight_lists(), 0, "LineGuard::drop must reset IN_FLIGHT_LISTS");
 }

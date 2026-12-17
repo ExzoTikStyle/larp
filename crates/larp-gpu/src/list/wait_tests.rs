@@ -13,7 +13,7 @@ use super::{
     ALLOCATOR_IIDS, LIST_FUNCTIONS, LIST_IIDS, List, NEWER_LIST_FUNCTIONS, Object, PAGEABLE_IIDS,
     S_OK, This, Written, close, create_allocator, defer_write, new_list,
 };
-use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
+use crate::host::wait_test_support::{QueueGate, adapter_name, line_test_lock, queue_state};
 use crate::host::{Host, host, late};
 use crate::queue::{
     Plane, Releaser, TEST_LOCK as QUEUE_TESTS, release_held, release_held_at_present_with,
@@ -24,6 +24,21 @@ const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
 const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
 const EQUAL: u32 = D3D12_COMPARISON_FUNC_EQUAL.0 as u32;
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct WaitTestGuard {
+    // Dropped in field order: release line_test_lock before QUEUE_TESTS.
+    _line: std::sync::MutexGuard<'static, ()>,
+    _queue: std::sync::MutexGuard<'static, ()>,
+}
+
+impl WaitTestGuard {
+    fn enter() -> Self {
+        // Lock order: QUEUE_TESTS before line_test_lock (see host::wait_test_support).
+        let queue = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let line = line_test_lock();
+        Self { _line: line, _queue: queue }
+    }
+}
 
 struct GuestObject(This);
 
@@ -303,7 +318,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let Some(host) = host() else {
         println!("skipping: no D3D12 device with enhanced barriers");
         return;
@@ -366,7 +381,7 @@ fn wait32_mask_on_guest_queues() {
 
 #[test]
 fn present_x_keeps_other_fence_waits() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let observed = [(COMPUTE_KIND, "different kinds"), (DIRECT, "same kind")].map(|(consumer_kind, case)| {
         let producer = fence();
         let done = fence();
@@ -406,7 +421,7 @@ fn present_x_keeps_other_fence_waits() {
 
 #[test]
 fn present_x_overrides_only_its_own_wait() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let producer = fence();
     let presenting_done = fence();
     let consumer_done = fence();
@@ -444,7 +459,7 @@ fn present_x_overrides_only_its_own_wait() {
 
 #[test]
 fn present_x_late_pass_runs_ready_producer_first() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let gate = fence();
     let ready = fence();
     let consumer = queue(DIRECT);
@@ -473,7 +488,7 @@ fn present_x_late_pass_runs_ready_producer_first() {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers"]
 fn present_x_keeps_other_address_wait() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let Some(host) = host() else {
         println!("skipping: no D3D12 device with enhanced barriers");
         return;
