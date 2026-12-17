@@ -338,31 +338,70 @@ pub(crate) fn refused() {
 /// The private data under which a placed resource holds its heap ([`hold`]).
 // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+const HEAP_PTR_SIZE: u32 = size_of::<*mut std::ffi::c_void>() as u32;
 
 /// Whether host resource `resource` was placed in a pool's heap ([`hold`]):
 /// its memory is other members' too, so what it held before the title took
 /// it into use again is not what it was left with.
 pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
-    let mut size = 0u32;
-    // SAFETY: a plain query on a live object; no data is asked for, only its size.
-    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
-    held(&asked, size)
+    pooled_with(
+        |size, data| {
+            // SAFETY: a plain query on a live object; `data` is either `None`
+            // for a size-only probe or points to a `HEAP_PTR_SIZE`-byte slot
+            // matching `*size`.
+            unsafe { resource.GetPrivateData(&KEY, size, data) }
+        },
+        |raw| {
+            // SAFETY: `heap_of_with` only invokes `release` when `GetPrivateData`
+            // succeeded with `size == HEAP_PTR_SIZE` and a non-null interface
+            // pointer from `hold`, so the host added a reference that ends here.
+            drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+        },
+    )
 }
 
 /// The address of the heap `resource` was made to hold ([`hold`]), if any:
 /// to compare with heaps held meanwhile ([`replaced_due`]).
 pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
+    heap_of_with(
+        |size, data| {
+            // SAFETY: a plain query on a live object, into a place of the size
+            // given for the one pointer `hold` keeps there.
+            unsafe { resource.GetPrivateData(&KEY, size, data) }
+        },
+        |raw| {
+            // SAFETY: `heap_of_with` only invokes `release` when `GetPrivateData`
+            // succeeded with `size == HEAP_PTR_SIZE` and a non-null interface
+            // pointer from `hold`, so the host added a reference that ends here.
+            drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+        },
+    )
+}
+
+fn pooled_with(
+    mut query: impl FnMut(&mut u32, Option<*mut std::ffi::c_void>) -> windows::core::Result<()>,
+    release: impl FnOnce(*mut std::ffi::c_void),
+) -> bool {
+    let mut size = 0u32;
+    let asked = query(&mut size, None);
+    match size_probe(&asked, size) {
+        SizeProbe::Found => true,
+        SizeProbe::Missing => false,
+        SizeProbe::RetryBuffered => heap_of_with(query, release).is_some(),
+    }
+}
+
+fn heap_of_with(
+    mut query: impl FnMut(&mut u32, Option<*mut std::ffi::c_void>) -> windows::core::Result<()>,
+    release: impl FnOnce(*mut std::ffi::c_void),
+) -> Option<usize> {
     let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut size = size_of_val(&raw) as u32;
-    // SAFETY: a plain query on a live object, into a place of the size given
-    // for the one pointer `hold` keeps there.
-    unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.ok()?;
-    if raw.is_null() {
+    let mut size = HEAP_PTR_SIZE;
+    query(&mut size, Some((&raw mut raw).cast())).ok()?;
+    if size != HEAP_PTR_SIZE || raw.is_null() {
         return None;
     }
-    // SAFETY: the host took a reference for the caller with the pointer it
-    // gave; it ends here.
-    drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+    release(raw);
     Some(raw as usize)
 }
 
@@ -488,19 +527,52 @@ impl Ended {
     }
 }
 
-/// Whether a size query of private data ([`pooled`]) found some: the runtime
-/// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
-/// contract of a buffer too small) with a size is taken as found too, so the
-/// answer does not hang on which of the two a runtime gives.
-fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+/// Outcome of a null-buffer `GetPrivateData` size query in [`pooled`]:
+/// runtimes may answer with `S_OK` or `DXGI_ERROR_MORE_DATA` and the pointer
+/// size; runtimes that reject a null `pData` with `E_INVALIDARG` or return
+/// `DXGI_ERROR_MORE_DATA` without writing a size are retried with a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeProbe {
+    /// Entry exists with a pointer-sized payload (`S_OK` or `DXGI_ERROR_MORE_DATA`).
+    Found,
+    /// No pooled heap entry (`DXGI_ERROR_NOT_FOUND`, zero/mismatched size, or other error).
+    Missing,
+    /// The runtime rejected the null-buffer probe (`E_INVALIDARG`) or reported
+    /// `DXGI_ERROR_MORE_DATA` without writing the required size; confirm with a
+    /// pointer-sized buffer via [`heap_of_with`].
+    RetryBuffered,
+}
+
+fn size_probe(asked: &windows::core::Result<()>, size: u32) -> SizeProbe {
+    use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
-    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+    match asked {
+        Ok(()) if size == HEAP_PTR_SIZE => SizeProbe::Found,
+        Ok(()) => SizeProbe::Missing,
+        Err(e) if e.code() == DXGI_ERROR_MORE_DATA => {
+            if size == HEAP_PTR_SIZE {
+                SizeProbe::Found
+            } else if size == 0 {
+                SizeProbe::RetryBuffered
+            } else {
+                SizeProbe::Missing
+            }
+        }
+        Err(e) if e.code() == E_INVALIDARG => SizeProbe::RetryBuffered,
+        Err(_) => SizeProbe::Missing,
+    }
 }
 
 #[cfg(test)]
 mod held_tests {
-    use super::held;
+    use super::{HEAP_PTR_SIZE, heap_of_with, pooled_with};
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+
+    fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+        matches!(super::size_probe(asked, size), super::SizeProbe::Found)
+    }
 
     /// A size query that found data says so by either answer, with a size; none
     /// found (DXGI_ERROR_NOT_FOUND, or no size) is not held.
@@ -512,6 +584,251 @@ mod held_tests {
         assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 0));
         assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0));
         assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 8));
+        assert!(!held(&Err(E_INVALIDARG.into()), 0));
+        assert!(!held(&Ok(()), 4));
+        assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 16));
+    }
+
+    #[test]
+    fn pooled_falls_back_to_buffered_query_on_e_invalidarg() {
+        let fake_ptr = std::ptr::without_provenance_mut::<c_void>(0x1234_5678);
+
+        // Pooled case: null-buffer probe rejected with E_INVALIDARG, buffered retry succeeds.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |size, data| {
+                calls += 1;
+                match data {
+                    None => Err(E_INVALIDARG.into()),
+                    Some(ptr) => {
+                        assert!(*size >= HEAP_PTR_SIZE);
+                        *size = HEAP_PTR_SIZE;
+                        // SAFETY: caller provides a slot of at least `HEAP_PTR_SIZE` bytes matching `*size`.
+                        unsafe { ptr.cast::<*mut c_void>().write(fake_ptr) };
+                        Ok(())
+                    }
+                }
+            },
+            |raw| released.push(raw),
+        );
+        assert!(is_pooled);
+        assert_eq!(calls, 2);
+        assert_eq!(released, vec![fake_ptr]);
+
+        // Unpooled case: null-buffer probe rejected with E_INVALIDARG, buffered retry returns NOT_FOUND.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |size, data| {
+                calls += 1;
+                match data {
+                    None => Err(E_INVALIDARG.into()),
+                    Some(_) => {
+                        *size = 0;
+                        Err(DXGI_ERROR_NOT_FOUND.into())
+                    }
+                }
+            },
+            |raw| released.push(raw),
+        );
+        assert!(!is_pooled);
+        assert_eq!(calls, 2);
+        assert!(released.is_empty());
+
+        // Always-invalid case: E_INVALIDARG on both null and buffered calls.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |_size, _data| {
+                calls += 1;
+                Err(E_INVALIDARG.into())
+            },
+            |raw| released.push(raw),
+        );
+        assert!(!is_pooled);
+        assert_eq!(calls, 2);
+        assert!(released.is_empty());
+    }
+
+    #[test]
+    fn pooled_falls_back_when_more_data_omits_required_size() {
+        let fake_ptr = std::ptr::without_provenance_mut::<c_void>(0x8765_4321);
+
+        // Pooled case: null-buffer probe returns DXGI_ERROR_MORE_DATA without writing *size.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |size, data| {
+                calls += 1;
+                match data {
+                    None => {
+                        *size = 0;
+                        Err(DXGI_ERROR_MORE_DATA.into())
+                    }
+                    Some(ptr) => {
+                        assert!(*size >= HEAP_PTR_SIZE);
+                        *size = HEAP_PTR_SIZE;
+                        // SAFETY: caller provides a slot of at least `HEAP_PTR_SIZE` bytes matching `*size`.
+                        unsafe { ptr.cast::<*mut c_void>().write(fake_ptr) };
+                        Ok(())
+                    }
+                }
+            },
+            |raw| released.push(raw),
+        );
+        assert!(is_pooled);
+        assert_eq!(calls, 2);
+        assert_eq!(released, vec![fake_ptr]);
+
+        // Negative control: null-buffer probe returns DXGI_ERROR_MORE_DATA with size 0, retry returns NOT_FOUND.
+        let mut calls = 0usize;
+        let mut released = Vec::new();
+        let is_pooled = pooled_with(
+            |size, data| {
+                calls += 1;
+                match data {
+                    None => {
+                        *size = 0;
+                        Err(DXGI_ERROR_MORE_DATA.into())
+                    }
+                    Some(_) => Err(DXGI_ERROR_NOT_FOUND.into()),
+                }
+            },
+            |raw| released.push(raw),
+        );
+        assert!(!is_pooled);
+        assert_eq!(calls, 2);
+        assert!(released.is_empty());
+    }
+
+    #[test]
+    fn pooled_skips_buffered_retry_on_direct_answers() {
+        for (res, out_size, expected) in [
+            (Ok(()), HEAP_PTR_SIZE, true),
+            (Err(DXGI_ERROR_MORE_DATA.into()), HEAP_PTR_SIZE, true),
+            (Err(DXGI_ERROR_NOT_FOUND.into()), 0, false),
+            (Ok(()), 0, false),
+            (Ok(()), HEAP_PTR_SIZE / 2, false),
+            (Err(DXGI_ERROR_MORE_DATA.into()), HEAP_PTR_SIZE * 2, false),
+        ] {
+            let mut calls = 0usize;
+            let mut released = Vec::new();
+            let got = pooled_with(
+                |size, data| {
+                    calls += 1;
+                    assert!(data.is_none(), "unexpected buffered retry");
+                    *size = out_size;
+                    res.clone()
+                },
+                |raw| released.push(raw),
+            );
+            assert_eq!(got, expected);
+            assert_eq!(calls, 1);
+            assert!(released.is_empty());
+        }
+    }
+
+    #[test]
+    fn heap_of_rejects_mismatched_and_zero_sizes_without_releasing() {
+        let valid_ptr = std::ptr::without_provenance_mut::<c_void>(0x0000_0010_0000_1000);
+        let sentinel_ptr = std::ptr::without_provenance_mut::<c_void>(0xDEAD_BEEF_CAFE_BABE);
+
+        // Positive control: Ok(()) with exact HEAP_PTR_SIZE and non-null pointer.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                assert_eq!(*size, HEAP_PTR_SIZE);
+                let ptr = data.expect("buffered query expected");
+                *size = HEAP_PTR_SIZE;
+                // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot.
+                unsafe { ptr.cast::<*mut c_void>().write(valid_ptr) };
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, Some(valid_ptr as usize));
+        assert_eq!(released, vec![valid_ptr]);
+
+        // Truncated Ok(()): writes 4 bytes making raw non-null, reports size = HEAP_PTR_SIZE / 2.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                let ptr = data.expect("buffered query expected");
+                assert!(*size >= HEAP_PTR_SIZE / 2);
+                *size = HEAP_PTR_SIZE / 2;
+                // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot; writing 4 bytes fits.
+                unsafe { ptr.cast::<u32>().write(0x1234_5678) };
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, None);
+        assert!(released.is_empty());
+
+        // Zero-byte Ok(()): leaves non-null sentinel written while reporting size = 0.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                let ptr = data.expect("buffered query expected");
+                *size = 0;
+                // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot.
+                unsafe { ptr.cast::<*mut c_void>().write(sentinel_ptr) };
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, None);
+        assert!(released.is_empty());
+
+        // Oversized Ok(()): reports size = HEAP_PTR_SIZE * 2 with non-null sentinel.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                let ptr = data.expect("buffered query expected");
+                *size = HEAP_PTR_SIZE * 2;
+                // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot.
+                unsafe { ptr.cast::<*mut c_void>().write(sentinel_ptr) };
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, None);
+        assert!(released.is_empty());
+
+        // Null pointer with Ok(()) and exact size.
+        let mut released = Vec::new();
+        let got = heap_of_with(
+            |size, data| {
+                let _ = data.expect("buffered query expected");
+                *size = HEAP_PTR_SIZE;
+                Ok(())
+            },
+            |raw| released.push(raw),
+        );
+        assert_eq!(got, None);
+        assert!(released.is_empty());
+
+        // Error results (DXGI_ERROR_MORE_DATA, E_INVALIDARG, DXGI_ERROR_NOT_FOUND), even if buffer dirtied.
+        for (err, out_size) in [
+            (DXGI_ERROR_MORE_DATA, HEAP_PTR_SIZE * 2),
+            (E_INVALIDARG, 0),
+            (DXGI_ERROR_NOT_FOUND, 0),
+        ] {
+            let mut released = Vec::new();
+            let got = heap_of_with(
+                |size, data| {
+                    let ptr = data.expect("buffered query expected");
+                    *size = out_size;
+                    // SAFETY: caller provides a `HEAP_PTR_SIZE`-byte slot.
+                    unsafe { ptr.cast::<*mut c_void>().write(sentinel_ptr) };
+                    Err(err.into())
+                },
+                |raw| released.push(raw),
+            );
+            assert_eq!(got, None);
+            assert!(released.is_empty());
+        }
     }
 }
 
