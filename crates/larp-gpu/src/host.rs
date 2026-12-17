@@ -27911,7 +27911,7 @@ impl Host {
     pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
         static ZEROS: OnceLock<ID3D12Resource> = OnceLock::new();
         static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        crate::shadow::kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        crate::shadow::kept_once(&ZEROS, &FAILED, crate::frame::current, || {
             let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
             name(&zeros, || "zeros for copies' tails".to_owned());
             Some(zeros)

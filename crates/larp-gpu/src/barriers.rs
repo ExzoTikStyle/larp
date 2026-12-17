@@ -2014,16 +2014,25 @@ const ZERO_TEXELS: u64 = 8 << 20;
 
 /// [`ZERO_TEXELS`] bytes of zeros in the card's memory, the source of
 /// [`copy_zeros`]: a committed buffer as the system made it, which nothing
-/// writes. Made at the first call, for the run.
+/// writes. Kept for the run after the first successful allocation. A
+/// failed allocation can be retried in a later frame.
 fn zero_texels() -> Option<&'static ID3D12Resource> {
-    static ZEROS: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            let zeros = crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS)?;
-            crate::host::name(&zeros, || "zeros for the alias pool's textures".to_owned());
-            Some(zeros)
-        })
-        .as_ref()
+    static ZEROS: std::sync::OnceLock<ID3D12Resource> = std::sync::OnceLock::new();
+    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    zero_texels_with(&ZEROS, &FAILED, crate::frame::current, || {
+        let zeros = crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS)?;
+        crate::host::name(&zeros, || "zeros for the alias pool's textures".to_owned());
+        Some(zeros)
+    })
+}
+
+fn zero_texels_with<'a, T>(
+    zeros: &'a std::sync::OnceLock<T>,
+    failed: &std::sync::atomic::AtomicU64,
+    frame: impl FnMut() -> u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    crate::shadow::kept_once(zeros, failed, frame, make)
 }
 
 /// The boxes `[y, z, height, depth]` in which a subresource of `height`
@@ -4054,6 +4063,72 @@ mod tests {
             wait_for_the_memory(&mut entry);
             assert_eq!((entry.sync, entry.access[0]), ([waits, SYNC_COMPUTE_SHADING], ACCESS_NO_ACCESS));
         }
+    }
+
+    #[test]
+    fn zero_texels_retries_a_failed_allocation_next_frame() {
+        let zeros = std::sync::OnceLock::new();
+        let failed = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(zero_texels_with(&zeros, &failed, || 0, || None), None);
+        let retry = || panic!("retried in the same frame");
+        assert_eq!(zero_texels_with(&zeros, &failed, || 0, retry), None);
+        assert_eq!(zero_texels_with(&zeros, &failed, || 1, || Some(7)), Some(&7));
+    }
+
+    #[test]
+    fn zero_texels_reuses_the_buffer_without_reading_the_frame() {
+        let zeros = std::sync::OnceLock::new();
+        let failed = std::sync::atomic::AtomicU64::new(0);
+        let first = zero_texels_with(&zeros, &failed, || 5, || Some(7)).unwrap();
+        let frame = || panic!("read the frame");
+        let next = zero_texels_with(&zeros, &failed, frame, || panic!("allocated again")).unwrap();
+        assert!(std::ptr::eq(first, next));
+    }
+
+    #[test]
+    fn zero_texels_keeps_newer_failed_frame_across_overlapping_and_spanning_failures() {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let zeros = std::sync::OnceLock::new();
+        let failed = std::sync::atomic::AtomicU64::new(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let (zeros_ref, failed_ref) = (&zeros, &failed);
+        std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                let res = zero_texels_with(zeros_ref, failed_ref, || 10, || {
+                    entered_tx.send(()).expect("signal frame 10 entry");
+                    release_rx.recv_timeout(TIMEOUT).expect("wait for frame 11 failure");
+                    None
+                });
+                assert_eq!(res, None);
+            });
+            entered_rx.recv_timeout(TIMEOUT).expect("frame 10 worker entered make");
+            assert_eq!(zero_texels_with(&zeros, &failed, || 11, || None), None);
+            release_tx.send(()).expect("release frame 10 worker");
+            worker.join().expect("frame 10 worker completed");
+        });
+
+        assert_eq!(zero_texels_with(&zeros, &failed, || 11, || panic!("retried in frame 11")), None);
+        assert_eq!(zero_texels_with(&zeros, &failed, || 12, || Some(7)), Some(&7));
+
+        let zeros_span = std::sync::OnceLock::new();
+        let failed_span = std::sync::atomic::AtomicU64::new(0);
+        let frame = std::sync::atomic::AtomicU64::new(20);
+        let clock = || frame.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            zero_texels_with(&zeros_span, &failed_span, clock, || {
+                frame.store(21, std::sync::atomic::Ordering::Relaxed);
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            zero_texels_with(&zeros_span, &failed_span, clock, || panic!("retried in finish frame 21")),
+            None
+        );
+        frame.store(22, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(zero_texels_with(&zeros_span, &failed_span, clock, || Some(9)), Some(&9));
     }
 
     /// The boxes of a subresource cover each row of each slice once, none
