@@ -51,6 +51,11 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// the title changes it, and ends by itself should this thread stop.
 const RUMBLE_HOLD_MS: u32 = 2000;
 const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+/// A pad SDL listed but did not open is tried again after this, the wait
+/// doubling with each failure up to [`REOPEN_MAX`]: an open can fail while
+/// Windows is still setting a pad up, or while another program holds it.
+const REOPEN_FIRST: Duration = Duration::from_millis(500);
+const REOPEN_MAX: Duration = Duration::from_secs(8);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
@@ -398,6 +403,54 @@ impl Raw {
     }
 }
 
+// The reopen backoff is adapted from larp-more-better (`e605cbd`, after
+// larp-frontier), licensed under GPL-3.0-or-later.
+
+/// When a pad SDL did not open is tried again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Retry {
+    failures: u32,
+    at: Instant,
+}
+
+/// Pads SDL listed but did not open, each with its next try.
+#[derive(Default)]
+struct Refused(Vec<(u32, Retry)>);
+
+impl Refused {
+    /// Forgets the pads SDL no longer lists: one plugged in again starts afresh.
+    fn forget_unlisted(&mut self, listed: &[u32]) {
+        self.0.retain(|(id, _)| listed.contains(id));
+    }
+
+    /// Whether `id` failed to open and is not due another try at `now`.
+    fn waiting(&self, id: u32, now: Instant) -> bool {
+        self.0.iter().any(|&(refused, retry)| refused == id && now < retry.at)
+    }
+
+    /// Notes another failed open of `id`; returns how many in a row.
+    fn failed(&mut self, id: u32, now: Instant) -> u32 {
+        let failures = self
+            .0
+            .iter()
+            .find(|(refused, _)| *refused == id)
+            .map_or(1, |(_, retry)| retry.failures.saturating_add(1));
+        self.opened(id);
+        self.0.push((id, Retry { failures, at: now + reopen_wait(failures) }));
+        failures
+    }
+
+    fn opened(&mut self, id: u32) {
+        self.0.retain(|(refused, _)| *refused != id);
+    }
+}
+
+fn reopen_wait(failures: u32) -> Duration {
+    REOPEN_FIRST
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(REOPEN_MAX)
+}
+
 /// What the thread keeps across ticks.
 struct Thread<'a> {
     api: Api,
@@ -406,8 +459,8 @@ struct Thread<'a> {
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
-    /// Pads SDL did not open, not tried again while it lists them.
-    refused: Vec<u32>,
+    /// Pads SDL did not open, tried again with a growing wait while it lists them.
+    refused: Refused,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -427,7 +480,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         shared,
         pads: [const { None }; PADS],
         changes: [0; PADS],
-        refused: Vec::new(),
+        refused: Refused::default(),
         rumble_refused: false,
     };
     // The first poll sees the pads there are.
@@ -471,9 +524,10 @@ impl Thread<'_> {
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
         }
-        self.refused.retain(|id| listed.contains(id));
+        self.refused.forget_unlisted(&listed);
+        let now = Instant::now();
         for id in listed {
-            if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+            if self.refused.waiting(id, now) || self.pads.iter().flatten().any(|p| p.id == id) {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
@@ -482,14 +536,24 @@ impl Thread<'_> {
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
             if gamepad.is_null() {
-                tracing::warn!(
-                    id,
-                    "host pads: SDL did not open a pad, it is left out: {}",
-                    self.api.error()
-                );
-                self.refused.push(id);
+                let failures = self.refused.failed(id, now);
+                if failures == 1 {
+                    tracing::warn!(
+                        id,
+                        "host pads: SDL did not open a pad, trying again: {}",
+                        self.api.error()
+                    );
+                } else {
+                    tracing::debug!(
+                        id,
+                        failures,
+                        "host pads: SDL still does not open a pad: {}",
+                        self.api.error()
+                    );
+                }
                 continue;
             }
+            self.refused.opened(id);
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             // SAFETY: this thread owns the opened SDL gamepad.
@@ -638,6 +702,108 @@ mod tests {
     }
 
     #[test]
+    fn refused_pads_are_tried_again_with_a_growing_wait() {
+        let start = Instant::now();
+        let mut refused = Refused::default();
+        assert!(!refused.waiting(7, start));
+        assert_eq!(refused.failed(7, start), 1);
+        assert!(refused.waiting(7, start));
+        assert!(refused.waiting(7, start + REOPEN_FIRST - Duration::from_millis(1)));
+        assert!(!refused.waiting(7, start + REOPEN_FIRST));
+        assert!(!refused.waiting(8, start), "another pad is not held back");
+        let later = start + REOPEN_FIRST;
+        assert_eq!(refused.failed(7, later), 2);
+        assert!(refused.waiting(7, later + REOPEN_FIRST));
+        assert!(!refused.waiting(7, later + REOPEN_FIRST * 2));
+        refused.opened(7);
+        assert!(!refused.waiting(7, later));
+        // Unplugged and plugged in again, a pad starts afresh.
+        refused.failed(7, later);
+        refused.failed(7, later);
+        refused.forget_unlisted(&[8]);
+        assert!(!refused.waiting(7, later));
+        assert_eq!(refused.failed(7, later), 1);
+    }
+
+    #[test]
+    fn reopen_wait_doubles_up_to_its_cap() {
+        assert_eq!(reopen_wait(1), REOPEN_FIRST);
+        assert_eq!(reopen_wait(2), REOPEN_FIRST * 2);
+        assert_eq!(reopen_wait(3), REOPEN_FIRST * 4);
+        assert_eq!(reopen_wait(5), REOPEN_MAX);
+        assert_eq!(reopen_wait(u32::MAX), REOPEN_MAX);
+    }
+
+    #[test]
+    fn a_pad_sdl_did_not_open_is_opened_on_a_later_try() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+            static OPENS: Cell<u32> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
+            CONNECTED.with_borrow_mut(|ids| {
+                // SAFETY: the wrapper passes valid space for the count.
+                unsafe { *count = ids.len() as c_int };
+                ids.as_mut_ptr()
+            })
+        }
+        // The first open fails, as one does while Windows still sets a pad up.
+        unsafe extern "C" fn open(id: u32) -> Gamepad {
+            OPENS.set(OPENS.get() + 1);
+            if OPENS.get() == 1 {
+                std::ptr::null_mut()
+            } else {
+                std::ptr::without_provenance_mut(id as usize)
+            }
+        }
+        unsafe extern "C" fn connected(pad: Gamepad) -> bool {
+            CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
+        }
+        unsafe extern "C" fn gamepad_type(_: Gamepad) -> c_int { 3 }
+        unsafe extern "C" fn noop() {}
+        unsafe extern "C" fn version() -> c_int { 3_004_020 }
+        unsafe extern "C" fn hint(_: *const c_char, _: *const c_char) -> bool { true }
+        unsafe extern "C" fn init(_: u32) -> bool { true }
+        unsafe extern "C" fn text() -> *const c_char { std::ptr::null() }
+        // The test owns CONNECTED's storage; SDL's free must leave it intact.
+        unsafe extern "C" fn free(_: *mut c_void) {}
+        unsafe extern "C" fn events(_: bool) {}
+        unsafe extern "C" fn close(_: Gamepad) {}
+        unsafe extern "C" fn name(_: Gamepad) -> *const c_char { std::ptr::null() }
+        unsafe extern "C" fn button(_: Gamepad, _: c_int) -> bool { false }
+        unsafe extern "C" fn axis(_: Gamepad, _: c_int) -> i16 { 0 }
+        unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
+        let api = Api {
+            get_version: version, set_main_ready: noop, set_hint: hint, init,
+            quit: noop, get_error: text, free,
+            set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
+            update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
+            close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
+            get_gamepad_type: gamepad_type, get_gamepad_button: button,
+            get_gamepad_axis: axis, rumble_gamepad: rumble,
+        };
+        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+        let mut thread = Thread {
+            api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
+            refused: Refused::default(), rumble_refused: false,
+        };
+        CONNECTED.with_borrow_mut(|v| *v = vec![21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none(), "the first open failed");
+        // Keep this deterministic if a slow runner delays the next tick past 500ms.
+        thread.refused.0[0].1.at = Instant::now() + Duration::from_secs(60);
+        thread.tick();
+        assert_eq!(OPENS.get(), 1, "not tried again before its wait is over");
+        // The wait is over.
+        thread.refused.0[0].1.at = Instant::now();
+        thread.tick();
+        assert_eq!(OPENS.get(), 2);
+        assert!(lock(&shared.pads)[0].is_some(), "the pad is opened on the later try");
+        assert!(thread.refused.0.is_empty());
+    }
+
+    #[test]
     fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
         for kind in [7, 10] {
             assert_eq!(input_kind(kind), LastInput::NintendoPad);
@@ -700,7 +866,7 @@ mod tests {
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
         let mut thread = Thread {
             api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
-            refused: Vec::new(), rumble_refused: false,
+            refused: Refused::default(), rumble_refused: false,
         };
         let connect = |ids: &[u32]| CONNECTED.with_borrow_mut(|v| *v = ids.to_vec());
         connect(&[20, 21]); // Switch Pro alongside Xbox
