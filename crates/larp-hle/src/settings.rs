@@ -19,6 +19,7 @@
 //! (`larp_game::settings::When::Reset`).
 
 mod extra;
+mod bindings;
 mod file;
 mod look;
 mod menu;

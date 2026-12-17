@@ -149,6 +149,7 @@ fn control_rows() -> Vec<ControlRow> {
 #[derive(Clone, Copy, Debug)]
 struct Rebind {
     control_idx: usize,
+    grouped: bool,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
 }
@@ -415,7 +416,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
     {
-        if rb.wait_release {
+        if rb.wait_release && !(rb.grouped && raw_vks.contains(&0x1b)) {
             let _ = mouse::take_rebind_mouse_vk();
             if (held & CONFIRM) == 0 && raw_vks.is_empty() {
                 rb.wait_release = false;
@@ -428,19 +429,34 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         // if multiple keys are held at once, while still allowing standalone
         // Shift / Ctrl / Alt bindings.
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
-        let key_vk = mouse::take_rebind_mouse_vk()
+        let clicked = mouse::take_rebind_mouse_vk();
+        let key_vk = if rb.grouped { super::bindings::capture_key(raw_vks, clicked) } else { clicked
             .or_else(|| {
                 raw_vks
                     .iter()
                     .copied()
                     .find(|&vk| vk != 0x79 && !is_modifier(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79)) };
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
+            if rb.grouped {
+                if vk == 0x1b {
+                    s.menu.note = Some(super::look::text("bindings.cancelled").into());
+                } else {
+                    let name = mouse::vk_name(vk);
+                    s.menu.note = Some(match super::bindings::ROWS[rb.control_idx].apply(Some(&name)) {
+                        Ok(_) => super::look::text("bindings.saved").into(),
+                        Err(error) => error,
+                    });
+                }
+                s.menu.repeat = None;
+                show(s);
+                return true;
+            }
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
                 s.menu.note = Some(larp_core::i18n::text("controls.note.rebind_cancelled").to_owned());
@@ -607,6 +623,16 @@ pub(super) fn close(s: &mut State) {
         Instant::now(),
     ));
     overlay::hide();
+}
+
+pub(super) fn begin_binding(s: &mut State, row: usize) {
+    mouse::set_capturing_action_rebind();
+    s.menu.repeat = None;
+    s.menu.rebind = Some(Rebind { control_idx: row, grouped: true, wait_release: true });
+}
+
+pub(super) fn capturing_binding(s: &State, row: usize) -> bool {
+    s.menu.rebind.is_some_and(|r| r.grouped && r.control_idx == row)
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -936,6 +962,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 mouse::set_capturing_rebind(true);
                 s.menu.rebind = Some(Rebind {
                     control_idx,
+                    grouped: false,
                     wait_release: true,
                 });
                 s.menu.note = Some(larp_core::i18n::text("controls.note.press_key").to_owned());

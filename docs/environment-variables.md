@@ -49,7 +49,7 @@ A **switch word**: `1`, `on`, `true` and `yes` turn a switch on; `0`, `off`, `fa
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_CONTROLS` | `auto`, `mnk`, `direct`, `pad` | `auto` | `mnk` maps keyboard and mouse to gamepad controls; `direct` opts into direct keyboard and mouse action bindings; `pad` disables mouse capture; `auto` switches between the legacy keyboard mapping and gamepad. |
 | `LARP_SDL_PATH` | Folder containing `SDL3.dll` | Folder containing `larp.exe` | Sets where the optional SDL controller backend looks for its DLL. See the [controller guide](controls-and-input.md) for SDL and native DualSense support. |
 | `LARP_CONTROLS_INI` | `<path>` | unset (searched) | Explicit path tried first (surrounding spaces and quotes are dropped). The first readable file wins, including an empty one. If the explicit path is unset or unreadable, LarpCity searches the Larp root, `data\7952987A\` under that root, the folder containing `larp.exe`, the working directory, and the folder containing the title's active `settings.ini`. The last location follows `LARP_DATA_DIR`; duplicate folders are tried once. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |

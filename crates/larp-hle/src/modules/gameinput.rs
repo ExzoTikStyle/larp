@@ -26,15 +26,58 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+pub(crate) mod actions;
+mod connection;
 mod drop_pause;
 mod haptics;
 mod taps;
+mod pool;
 mod takeover;
 mod playstation;
 mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+
+/// # Safety
+/// `base` must be the mapped image identified by `hash`, before its threads start.
+pub unsafe fn install_actions(hash: &str, base: usize) -> Result<(), String> {
+    // SAFETY: startup supplies the mapped title image and its original hash.
+    unsafe { actions::install(hash, base)?; }
+    if mouse::direct_actions_active() {
+        // SAFETY: the direct-action installer accepted the identified image before title startup.
+        unsafe { connection::install(base)?; }
+    }
+    Ok(())
+}
+
+pub fn action_prompt_bindings() -> Vec<(u32, Vec<u32>)> { actions::prompt_bindings() }
+
+pub(crate) fn map_mouse_input(vk: Option<u8>, wheel: i32, norm: [f32; 2]) {
+    actions::map_mouse_input(vk, wheel, norm);
+}
+
+pub(crate) fn relative_look_counts(dx: f32, dy: f32) -> [f32; 2] {
+    if mouse::direct_actions_active() { actions::camera_motion(dx, dy) } else { [dx, dy] }
+}
+
+pub fn keyboard_prompts_active() -> bool {
+    mouse::direct_actions_active() && mouse::mnk_enabled()
+        && action_keyboard_prompt_device(last_input())
+}
+
+fn action_keyboard_prompt_device(last: Option<LastInput>) -> bool {
+    matches!(last, None | Some(LastInput::KeyboardMouse))
+}
+
+#[test]
+fn action_prompt_device_follows_last_input_without_timing_out() {
+    assert!(action_keyboard_prompt_device(None));
+    assert!(action_keyboard_prompt_device(Some(LastInput::KeyboardMouse)));
+    assert!(!action_keyboard_prompt_device(Some(LastInput::Pad)));
+    assert!(!action_keyboard_prompt_device(Some(LastInput::PlayStationPad)));
+    assert!(action_keyboard_prompt_device(Some(LastInput::KeyboardMouse)));
+}
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -403,7 +446,7 @@ impl PadActivity {
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
-            mouse::ControlsMode::Mnk => true,
+            mouse::ControlsMode::Mnk | mouse::ControlsMode::Direct => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
         }
@@ -441,7 +484,7 @@ fn a_late_pad_sample_cannot_shorten_an_active_burst() {
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
-    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    use mouse::ControlsMode::{Auto, Direct, Mnk, Pad};
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     assert!(!activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10));
@@ -449,6 +492,7 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.observe(0, &pressed, 100));
     assert!(!activity.maps_keys(Auto, true, 101));
     assert!(activity.maps_keys(Mnk, true, 101));
+    assert!(activity.maps_keys(Direct, true, 101));
     // Polling a held, unchanged packet renews its priority.
     assert!(!activity.observe(0, &pressed, 290_100));
     activity.observe(1, &pressed, 300_000);
@@ -590,6 +634,85 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
         right_x: or(pad.right_x, keys.right_x),
         right_y: or(pad.right_y, keys.right_y),
     }
+}
+
+fn with_puzzle_keys(pad: PadState, keys: &PadState, puzzle: bool) -> PadState {
+    let mut result = with_keys(pad, keys);
+    if puzzle {
+        if pad.left_x.hypot(pad.left_y) > 0.25 { (result.left_x, result.left_y) = (pad.left_x, pad.left_y); }
+        if pad.right_x.hypot(pad.right_y) > 0.25 { (result.right_x, result.right_y) = (pad.right_x, pad.right_y); }
+    }
+    result
+}
+
+fn apply_puzzle_sticks(pad: &mut PadState, stick: PadState, mode: mouse::PuzzleMode) {
+    if mode != mouse::PuzzleMode::None {
+        pad.left_x = stick.left_x;
+        pad.left_y = stick.left_y;
+        pad.right_x = stick.right_x;
+        pad.right_y = stick.right_y;
+    }
+}
+
+#[test]
+fn puzzle_mouse_sticks_do_not_discard_physical_buttons_or_triggers() {
+    let physical = PadState { buttons: A, right_trigger: 0.7, ..PadState::default() };
+    let mut keys = PadState { left_x: 1.0, right_y: 1.0, ..PadState::default() };
+    let stick = PadState { left_x: -0.5, left_y: 0.25, right_x: 0.5, right_y: 0.25, ..PadState::default() };
+    apply_puzzle_sticks(&mut keys, stick, mouse::PuzzleMode::Both);
+    let output = with_keys(physical, &keys);
+    assert_eq!(output, PadState { buttons: A, right_trigger: 0.7, ..stick });
+    apply_puzzle_sticks(&mut keys, PadState::default(), mouse::PuzzleMode::None);
+    assert_eq!(keys, stick);
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
+    let physical = PadState { right_x: -0.8, right_y: 0.4, ..physical };
+    let output = with_puzzle_keys(physical, &keys, true);
+    assert_eq!((output.right_x, output.right_y), (physical.right_x, physical.right_y));
+    assert_eq!((output.left_x, output.left_y), (stick.left_x, stick.left_y));
+    assert_eq!(with_puzzle_keys(physical, &keys, false), with_keys(physical, &keys));
+}
+
+#[test]
+fn mapped_right_trigger_preserves_other_controller_inputs() {
+    let physical = PadState {
+        buttons: A | LEFT_SHOULDER,
+        left_trigger: 0.7,
+        right_trigger: 0.3,
+        left_x: -0.4,
+        left_y: 0.5,
+        right_x: 0.6,
+        right_y: -0.2,
+    };
+    let mapped = PadState { right_trigger: 1.0, ..PadState::default() };
+    let combined = with_keys(physical, &mapped);
+    assert_eq!(combined, PadState { right_trigger: 1.0, ..physical });
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
+}
+
+#[test]
+fn mapped_controls_leave_unrelated_pad_inputs_and_release_back_to_physical_values() {
+    let physical = PadState {
+        buttons: A | B,
+        left_trigger: 0.4,
+        right_trigger: 0.6,
+        left_x: -0.5,
+        left_y: 0.7,
+        right_x: 0.2,
+        right_y: -0.3,
+    };
+    let mapped = PadState {
+        buttons: X,
+        right_trigger: 1.0,
+        left_x: 1.0,
+        ..PadState::default()
+    };
+    assert_eq!(with_keys(physical, &mapped), PadState {
+        buttons: A | B | X,
+        right_trigger: 1.0,
+        left_x: 1.0,
+        ..physical
+    });
+    assert_eq!(with_keys(physical, &PadState::default()), physical);
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
@@ -1036,11 +1159,133 @@ struct Slot {
     history: VecDeque<Ref>,
 }
 
+struct FishingReel {
+    started: u64,
+    until: u64,
+    direction: f32,
+    center: f32,
+    last_wheel: Option<u64>,
+    streak: u8,
+    rapid_started: Option<u64>,
+    rapid_angle: f32,
+    rapid_direction: f32,
+}
+
+impl Default for FishingReel {
+    fn default() -> Self {
+        Self { started: 0, until: 0, direction: 1.0, center: -3.0 * std::f32::consts::FRAC_PI_4, last_wheel: None, streak: 0, rapid_started: None, rapid_angle: 0.0, rapid_direction: 1.0 }
+    }
+}
+
+impl FishingReel {
+    fn sway_angle(&self, now: u64) -> f32 {
+        let phase = (now.saturating_sub(self.started) % 470_000) as f32 / 470_000.0;
+        self.center + self.direction * 0.35 * (phase * std::f32::consts::TAU).sin()
+    }
+
+    fn update(&mut self, active: bool, wheel: i32, now: u64) -> Option<(f32, f32)> {
+        if !active { *self = Self::default(); return None; }
+        if self.rapid_started.is_some_and(|start| now.saturating_sub(start) >= 300_000) {
+            self.center = self.rapid_angle + self.rapid_direction * std::f32::consts::TAU;
+            self.started = now;
+            self.rapid_started = None;
+        }
+        if wheel != 0 {
+            if now >= self.until { *self = Self::default(); self.started = now; }
+            let direction = if wheel < 0 { 1.0 } else { -1.0 };
+            if self.direction != direction || self.last_wheel.is_none_or(|last| now.saturating_sub(last) > 600_000) { self.streak = 0; }
+            self.direction = direction;
+            self.last_wheel = Some(now);
+            self.until = now.saturating_add(2_000_000);
+            if self.rapid_started.is_none() {
+                let notches = ((wheel.unsigned_abs().saturating_add(119) / 120).max(1)).min(3) as u8;
+                self.streak = self.streak.saturating_add(notches);
+                if self.streak >= 3 {
+                    self.rapid_angle = self.sway_angle(now);
+                    self.rapid_direction = direction;
+                    self.rapid_started = Some(now);
+                    self.streak = 0;
+                }
+            }
+        }
+        if now >= self.until { return None; }
+        let angle = if let Some(start) = self.rapid_started {
+            self.rapid_angle + self.rapid_direction * std::f32::consts::TAU * (now.saturating_sub(start) as f32 / 300_000.0)
+        } else { self.sway_angle(now) };
+        let (y, x) = angle.sin_cos();
+        Some((x, y))
+    }
+}
+
+#[cfg(test)]
+mod fishing_reel_tests {
+    use super::FishingReel;
+
+    #[test]
+    fn streak_resets_only_after_six_hundred_milliseconds() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_600_000);
+        assert_eq!(reel.streak, 2);
+        assert!(reel.rapid_started.is_none());
+        reel.update(true, -120, 2_200_001);
+        assert_eq!(reel.streak, 1);
+        assert!(reel.rapid_started.is_none());
+        reel.update(true, -120, 2_300_000);
+        reel.update(true, -120, 2_400_000);
+        assert_eq!(reel.rapid_started, Some(2_400_000));
+    }
+
+    #[test]
+    fn third_notch_completes_one_rotation_in_three_hundred_milliseconds() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_100_000);
+        let start = reel.update(true, -120, 1_200_000).unwrap();
+        assert_eq!(reel.rapid_started, Some(1_200_000));
+        let midpoint = reel.update(true, 0, 1_350_000).unwrap();
+        assert!((start.0 + midpoint.0).abs() < 0.0001 && (start.1 + midpoint.1).abs() < 0.0001);
+        let almost = reel.update(true, 0, 1_499_999).unwrap();
+        assert!(reel.rapid_started.is_some());
+        let end = reel.update(true, 0, 1_500_000).unwrap();
+        assert!(reel.rapid_started.is_none());
+        assert!((start.0 - end.0).abs() < 0.0001 && (start.1 - end.1).abs() < 0.0001);
+        assert!((almost.0 - end.0).abs() < 0.0001 && (almost.1 - end.1).abs() < 0.0001);
+    }
+
+    #[test]
+    fn scroll_refreshes_the_two_second_expiry_without_extending_it() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        assert_eq!(reel.until, 3_000_000);
+        reel.update(true, -120, 2_000_000);
+        assert_eq!(reel.until, 4_000_000);
+        assert!(reel.update(true, 0, 3_999_999).is_some());
+        assert_eq!(reel.update(true, 0, 4_000_000), None);
+    }
+
+    #[test]
+    fn leaving_fishing_clears_the_reel_state() {
+        let mut reel = FishingReel::default();
+        reel.update(true, -120, 1_000_000);
+        reel.update(true, -120, 1_100_000);
+        reel.update(true, -120, 1_200_000);
+        assert!(reel.rapid_started.is_some());
+        assert_eq!(reel.update(false, 0, 1_250_000), None);
+        assert!(reel.rapid_started.is_none());
+        assert_eq!(reel.streak, 0);
+        assert_eq!(reel.until, 0);
+        assert_eq!(reel.update(true, 0, 1_300_000), None);
+    }
+}
+
 struct State {
     mapped: bool,
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     taps: [taps::Taps; FALLBACK + 1],
+    puzzle: mouse::PuzzleStick,
+    fishing_reel: FishingReel,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1099,6 +1344,8 @@ impl Hub {
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 taps: Default::default(),
+                puzzle: Default::default(),
+                fishing_reel: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1257,8 +1504,36 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let direct = mouse::direct_actions_active();
+        if direct { actions::publish(&keys, mapped && mouse::mnk_enabled()); }
+        let typed = if mapped && direct {
+            let buttons = mouse::action_buttons();
+            let enabled = mouse::mnk_enabled();
+            let seat = if enabled { crate::vehicle::seat() } else { crate::vehicle::Seat::None };
+            let audio = enabled && actions::vehicle_audio_active();
+            let puzzle = if enabled && mouse::mouse_captured() { actions::puzzle_mode() } else { mouse::PuzzleMode::None };
+            let wheel_active = enabled && puzzle == mouse::PuzzleMode::None && !audio && (crate::mousehook::refresh_hud_state_cache().0 || actions::wheel_opening(&keys, buttons, enabled));
+            let radar = enabled && actions::radar_active() && mouse::mouse_captured();
+            let fishing = enabled && actions::fishing_active() && mouse::mouse_captured() && !wheel_active && !radar;
+            let motion = mouse::wheel_pad_motion(wheel_active || radar || fishing);
+            let mut pad = actions::direct_pad(&keys, buttons, seat, enabled, wheel_active, motion);
+            if let Some((x, y)) = self.fishing_reel.update(fishing, motion.2, now) {
+                pad.right_x = x;
+                pad.right_y = -y;
+            }
+            let stick = mouse::puzzle_pad(&mut self.puzzle, puzzle);
+            apply_puzzle_sticks(&mut pad, stick, puzzle);
+            if !audio && !wheel_active && !radar && seat != crate::vehicle::Seat::AircraftPilot && mouse::mouse_captured() && !crate::mapmouse::is_map_active()
+                && actions::fire(&keys, buttons, enabled) { pad.right_trigger = 1.0; }
+            pad
+        } else {
+            mouse::puzzle_pad(&mut self.puzzle, mouse::PuzzleMode::None);
+            self.fishing_reel.update(false, 0, now);
+            if mapped { fallback(&keys) } else { PadState::default() }
+        };
         let capture = mapped && mouse::mouse_captured();
+        let puzzle_active = capture && direct && (actions::puzzle_mode() != mouse::PuzzleMode::None || actions::pool_placing() || actions::fishing_active());
+        let gym_active = capture && direct && actions::gym_active(now);
         // A pad that connected beside the stand-in is on its device, so the
         // device the title took as its gamepad stays.
         let own = std::array::from_fn(|slot| self.slots[slot].connected);
@@ -1270,11 +1545,19 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let mut keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            if gym_active && pad.is_some() { self.taps[slot].preserve_analog_triggers(typed, &mut keys); }
+            let pad = pad.map(|p| {
+                let mut result = with_puzzle_keys(p, &keys, puzzle_active);
+                if gym_active {
+                    result.left_trigger = result.left_trigger.max(p.left_trigger);
+                    result.right_trigger = result.right_trigger.max(p.right_trigger);
+                }
+                result
+            });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(if direct { Vec::new() } else { keys })), now, &mut events);
         events
     }
 
@@ -1340,6 +1623,8 @@ mod connection_tests {
             drop_pause: Default::default(),
             takeover: Default::default(),
             taps: Default::default(),
+            puzzle: Default::default(),
+            fishing_reel: Default::default(),
             slots: Default::default(),
             callbacks: vec![Registration {
                 token: 1,

@@ -77,6 +77,16 @@ impl Taps {
         keys
     }
 
+    pub(super) fn preserve_analog_triggers(&mut self, source: PadState, output: &mut PadState) {
+        for (index, value) in [(14, source.left_trigger), (15, source.right_trigger)] {
+            if value > 0.0 && value < 1.0 {
+                self.unread[index] = 0;
+                self.lifted &= !(1 << index);
+                if index == 14 { output.left_trigger = value; } else { output.right_trigger = value; }
+            }
+        }
+    }
+
     /// The title read `pad`: a button it now sees down, and did not before,
     /// was a press read. One seen down while the keys lifted it for a press
     /// is held by another device (a physical pad): the press went into that

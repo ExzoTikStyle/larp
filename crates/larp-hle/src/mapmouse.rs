@@ -31,6 +31,7 @@
 //! hook and helper waits for its prologue to match that build's bytes.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
@@ -58,6 +59,10 @@ const MAP_MGR: usize = 0x074f_c260;
 const MAP_INPUT_HANDLER_VTABLE: usize = 0x061b_ae50;
 const MAP_UPDATE_ENTRY: usize = 0x0232_2ea0;
 const MAP_UPDATE_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+const MAP_INPUT_EVENT: usize = 0x0232_36e0;
+const MAP_INPUT_EVENT_PROLOGUE: [u8; 17] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xd0, 0, 0, 0];
+const WAYPOINT_EVENT_VTABLE: usize = 0x0631_7e90;
+const MARKER_EVENT_VTABLE: usize = 0x0631_7f30;
 const MAP_BIND_INPUT: usize = 0x0232_3df0;
 const MAP_BIND_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
 const MAP_UNBIND_INPUT: usize = 0x0232_2a20;
@@ -205,6 +210,34 @@ static PUBLISHED_ACTIVE_US: AtomicU64 = AtomicU64::new(0);
 static ZOOM_OK: AtomicBool = AtomicBool::new(false);
 static HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static RAYCAST_OK: AtomicBool = AtomicBool::new(false);
+static EVENTS_OK: AtomicBool = AtomicBool::new(false);
+static CLICKS: Mutex<VecDeque<MapClick>> = Mutex::new(VecDeque::new());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operation { Waypoint, Marker }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MapClick { operation: Operation, norm: Option<[f32; 2]> }
+
+#[repr(C)]
+struct MapEvent { vtable: usize, payload: u64 }
+const _: () = assert!(std::mem::size_of::<MapEvent>() == 16 && std::mem::offset_of!(MapEvent, vtable) == 0 && std::mem::offset_of!(MapEvent, payload) == 8);
+
+pub(crate) fn native_events_available() -> bool {
+    BASE.load(Ordering::Acquire) != 0 && EVENTS_OK.load(Ordering::Acquire) && *MODE == MapMouse::Full
+}
+
+pub(crate) fn queue_operation(operation: Operation, norm: Option<[f32; 2]>) {
+    if native_events_available() && is_map_active() { lock(&CLICKS).push_back(MapClick { operation, norm }); }
+}
+
+pub(crate) fn queue_wheel(delta: i32) {
+    if delta != 0 && ZOOM_OK.load(Ordering::Acquire) && is_map_active() { WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed); }
+}
+
+fn next_click(clicks: &mut VecDeque<MapClick>, pending: bool) -> Option<MapClick> {
+    if pending { None } else { clicks.pop_front() }
+}
 static LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOGGED_DRAG: AtomicBool = AtomicBool::new(false);
 static LOGGED_ZOOM: AtomicBool = AtomicBool::new(false);
@@ -567,6 +600,8 @@ fn discard_map_inputs() {
     *ui = Ui::new();
     *drag = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
+    // UI before CLICKS, as in on_focus_lost.
+    lock(&CLICKS).clear();
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     MAP_CURSOR_AT.store(0, Ordering::Relaxed);
     // Release pairs with active_input_generation and map_cam_returned: a new generation cannot see
@@ -626,13 +661,22 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
         GetterCaller::NONE
     };
     GETTER_CALLER.set(caller);
+    if bound && direct_mode() {
+        lock(&UI).sync(true);
+    }
+}
+
+fn direct_mode() -> bool {
+    crate::modules::gameinput::mouse::direct_actions_active()
 }
 
 /// # Safety
 /// The bind hook supplies saved registers with the live handler in rcx.
 unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     // SAFETY: callhook saved the live receiver on the map thread at bind entry.
-    unsafe { observe_map_handler((*regs).rcx) };
+    if unsafe { observe_map_handler((*regs).rcx) } && direct_mode() {
+        lock(&UI).sync(true);
+    }
 }
 
 /// # Safety
@@ -865,6 +909,11 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         discard_map_inputs();
         return;
     }
+    if crate::settings::is_open() {
+        let _ = take_map_inputs();
+        lock(&CLICKS).clear();
+        return;
+    }
     publish_map_activity(true);
     if !LOGGED_ACTIVE.swap(true, Ordering::Relaxed) {
         tracing::info!("mouse and keyboard: the world map is open (mouse cursor, click, drag and wheel on it)");
@@ -875,8 +924,13 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
+    let click = if direct_mode() && native_events_available() {
+        // SAFETY: the live handler owns this pending-pick flag.
+        let pending = unsafe { ((handler + 0xb0) as *const u8).read() } != 0;
+        next_click(&mut lock(&CLICKS), pending)
+    } else { None };
     let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
-    if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
+    if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 && click.is_none() {
         return;
     }
 
@@ -925,6 +979,23 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 }
             }
 
+            if let Some(click) = click {
+                // SAFETY: the active map callback owns the handler throughout these synchronous calls.
+                ensure_map_cursor_ready(base, handler);
+                if let Some(norm) = click.norm {
+                    type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
+                    let set_norm: SetCursorNormFn = std::mem::transmute(base + MAP_SET_CURSOR_NORM);
+                    set_norm(handler, &norm);
+                }
+                let event = MapEvent {
+                    vtable: base + match click.operation { Operation::Waypoint => WAYPOINT_EVENT_VTABLE, Operation::Marker => MARKER_EVENT_VTABLE },
+                    payload: 0,
+                };
+                // SAFETY: the verified title build supplies both vtables and consumes the event synchronously.
+                type OnInputEventFn = unsafe extern "C" fn(u64, *const MapEvent) -> u64;
+                let on_input: OnInputEventFn = std::mem::transmute(base + MAP_INPUT_EVENT);
+                let _ = on_input(handler, &event);
+            }
             if wheel_delta != 0 && ZOOM_OK.load(Ordering::Relaxed) {
                 ensure_map_cursor_ready(base, handler);
                 cancel_map_pan_lerp(rax);
@@ -1003,6 +1074,7 @@ struct Ui {
     last_xy: Option<(i32, i32)>,
     lmb: Option<Held>,
     mmb: Option<Held>,
+    rmb: bool,
     /// Buttons held when the map opened: theirs until let go.
     swallow_lmb: bool,
     swallow_mmb: bool,
@@ -1017,6 +1089,7 @@ impl Ui {
             last_xy: None,
             lmb: None,
             mmb: None,
+            rmb: false,
             swallow_lmb: false,
             swallow_mmb: false,
             swallow_rmb: false,
@@ -1356,7 +1429,9 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
             if let Some(held) = ui.lmb.take()
                 && !held.dragged
             {
-                ui.push(Press::A, now);
+                if direct_mode() {
+                    crate::modules::gameinput::map_mouse_input(Some(1), 0, client_norms(hwnd, x, y).map(|(_, ui)| ui).unwrap_or_else(cursor_ui_norm));
+                } else { ui.push(Press::A, now); }
             }
             true
         }
@@ -1365,33 +1440,48 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
             if let Some(held) = ui.mmb.take()
                 && !held.dragged
             {
-                ui.push(Press::X, now);
+                if direct_mode() {
+                    crate::modules::gameinput::map_mouse_input(Some(4), 0, client_norms(hwnd, x, y).map(|(_, ui)| ui).unwrap_or_else(cursor_ui_norm));
+                } else { ui.push(Press::X, now); }
             }
             true
         }
         wm::WM_RBUTTONDOWN => {
             if !ui.swallow_rmb {
-                ui.push(Press::B, now);
+                if direct_mode() { ui.rmb = true; } else { ui.push(Press::B, now); }
             }
             true
         }
         wm::WM_RBUTTONUP => {
             ui.swallow_rmb = false;
+            let held = std::mem::take(&mut ui.rmb);
+            if direct_mode() && held {
+                crate::modules::gameinput::map_mouse_input(Some(2), 0, client_norms(hwnd, x, y).map(|(_, ui)| ui).unwrap_or_else(cursor_ui_norm));
+            }
             true
         }
         wm::WM_XBUTTONDOWN => match (wparam >> 16) & 0xffff {
             1 => {
-                ui.push(Press::LeftShoulder, now);
+                if direct_mode() {
+                    crate::modules::gameinput::map_mouse_input(Some(5), 0, client_norms(hwnd, x, y).map(|(_, ui)| ui).unwrap_or_else(cursor_ui_norm));
+                } else { ui.push(Press::LeftShoulder, now); }
                 true
             }
             2 => {
-                ui.push(Press::RightShoulder, now);
+                if direct_mode() {
+                    crate::modules::gameinput::map_mouse_input(Some(6), 0, client_norms(hwnd, x, y).map(|(_, ui)| ui).unwrap_or_else(cursor_ui_norm));
+                } else { ui.push(Press::RightShoulder, now); }
                 true
             }
             _ => false,
         },
         wm::WM_MOUSEWHEEL => {
             let delta = wheel_delta(wparam, invert_wheel);
+            if direct_mode() {
+                let delta = if crate::modules::gameinput::mouse::wheel_invert() { -delta } else { delta };
+                crate::modules::gameinput::map_mouse_input(None, delta, cursor_ui_norm());
+                return true;
+            }
             let wheel_only = *MODE == MapMouse::Wheel;
             if !wheel_only {
                 CURSOR_ACTIVE.store(true, Ordering::Relaxed);
@@ -1443,6 +1533,7 @@ pub(crate) fn on_focus_lost() {
     ui.on_map = on_map;
     *lock(&DRAG_STEP) = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
+    lock(&CLICKS).clear();
 }
 
 /// The map's share of one poll of the pad: the clicks' pulses.
@@ -1559,6 +1650,13 @@ pub unsafe fn install(base: usize) {
         && bytes_match(base, MAP_MARK_PANNED, &MAP_MARK_PANNED_PROLOGUE)
         && bytes_match(base, MAP_MGR_RESET_IDLE, &MAP_MGR_RESET_IDLE_PROLOGUE);
     HELPERS_OK.store(helpers_ok, Ordering::Release);
+    let events_ok = helpers_ok && bytes_match(base, MAP_INPUT_EVENT, &MAP_INPUT_EVENT_PROLOGUE)
+        && [(WAYPOINT_EVENT_VTABLE, [0x02a5_3e50, 0x02a5_3e90]), (MARKER_EVENT_VTABLE, [0x02a5_3eb0, 0x02a5_3ef0])]
+            .into_iter().all(|(table, functions)| {
+                bytes_match(base, table, &((base + functions[0]) as u64).to_le_bytes())
+                    && bytes_match(base, table + 8, &((base + functions[1]) as u64).to_le_bytes())
+            });
+    EVENTS_OK.store(events_ok, Ordering::Release);
     let cursor_kept = helpers_ok
         // SAFETY: the caller's promise; `redirect_call` checks the call's target.
         && match unsafe {
@@ -2390,6 +2488,17 @@ mod tests {
             assert!(lock(&UI).pulses.is_empty());
             assert_eq!(pad(), MapPad::default());
         });
+    }
+
+    #[test]
+    fn native_map_clicks_wait_for_the_previous_pick() {
+        let first = MapClick { operation: Operation::Waypoint, norm: Some([0.2, 0.4]) };
+        let second = MapClick { operation: Operation::Marker, norm: Some([0.8, 0.6]) };
+        let mut queue = VecDeque::from([first, second]);
+        assert_eq!(next_click(&mut queue, true), None);
+        assert_eq!(next_click(&mut queue, false), Some(first));
+        assert_eq!(next_click(&mut queue, true), None);
+        assert_eq!(next_click(&mut queue, false), Some(second));
     }
 
     #[test]

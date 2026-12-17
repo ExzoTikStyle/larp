@@ -266,6 +266,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if dx == 0 && dy == 0 {
         return;
     }
+    let [dx, dy] = crate::modules::gameinput::relative_look_counts(dx as f32, dy as f32);
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
@@ -279,8 +280,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -dx * sens * sx;
+            let dp = if invert_y { dy } else { -dy } * sens * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();

@@ -5,7 +5,7 @@
 //! of its shapes replaced. It does not read compressed (`CFX`) movies, and it
 //! does not interpret scripts, fonts, bitmaps or placement matrices.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Tag codes of the SWF tag stream.
@@ -414,6 +414,82 @@ impl<'a> Movie<'a> {
 
     /// The body of the one top-level tag with `code` whose body starts with
     /// the character `id`; `None` when there is none or more than one.
+    pub fn append_symbols(&self, symbols: &[(String, Vec<ShapeBody>)]) -> Option<Vec<u8>> {
+        if symbols.is_empty() { return Some(self.bytes.to_vec()); }
+        let mut classes: Vec<_> = self.classes()?.into_iter().map(|(id, name)| (id, name.to_vec())).collect();
+        let original_class_count = classes.len();
+        let mut names: HashSet<_> = classes.iter().map(|(_, name)| name.clone()).collect();
+        let mut used: HashSet<_> = classes.iter().map(|(id, _)| *id).collect();
+        used.insert(0);
+        for tag in &self.tags {
+            let body = self.bytes.get(tag.body.clone())?;
+            if matches!(tag.code, IMPORT_ASSETS | IMPORT_ASSETS_2) {
+                let url_end = body.iter().position(|&b| b == 0)?;
+                let mut rest = body.get(url_end + 1..)?;
+                if tag.code == IMPORT_ASSETS_2 { rest = rest.get(2..)?; }
+                let count = u16_at(rest, 0)?;
+                rest = rest.get(2..)?;
+                for _ in 0..count {
+                    used.insert(u16_at(rest, 0)?);
+                    rest = rest.get(2..)?;
+                    let name_end = rest.iter().position(|&b| b == 0)?;
+                    rest = rest.get(name_end + 1..)?;
+                }
+            } else if let Some(id) = u16_at(body, 0) { used.insert(id); }
+        }
+        let mut next = 1u32;
+        let mut allocate = || loop {
+            let id = u16::try_from(next).ok()?;
+            next += 1;
+            if used.insert(id) { return Some(id); }
+        };
+        let tag = |out: &mut Vec<u8>, code: u16, body: &[u8]| -> Option<()> {
+            out.extend(((code << 6) | LONG_TAG).to_le_bytes());
+            out.extend(u32::try_from(body.len()).ok()?.to_le_bytes());
+            out.extend(body);
+            Some(())
+        };
+        let mut added = Vec::new();
+        for (name, shapes) in symbols {
+            if name.is_empty() || name.contains('\0') || !names.insert(name.as_bytes().to_vec()) { return None; }
+            let sprite = allocate()?;
+            let mut timeline = [sprite.to_le_bytes(), 1u16.to_le_bytes()].concat();
+            for (index, shape) in shapes.iter().enumerate() {
+                let id = allocate()?;
+                let mut body = shape.bytes.clone();
+                body.get_mut(..2)?.copy_from_slice(&id.to_le_bytes());
+                tag(&mut added, DEFINE_SHAPE_3, &body)?;
+                let depth = u16::try_from(index.checked_add(1)?).ok()?;
+                let placement = [vec![6], depth.to_le_bytes().to_vec(), id.to_le_bytes().to_vec(), vec![0]].concat();
+                tag(&mut timeline, PLACE_OBJECT_2, &placement)?;
+            }
+            tag(&mut timeline, SHOW_FRAME, &[])?;
+            tag(&mut timeline, END, &[])?;
+            tag(&mut added, DEFINE_SPRITE, &timeline)?;
+            classes.push((sprite, name.as_bytes().to_vec()));
+        }
+        let added_classes = classes.get(original_class_count..)?;
+        let mut table = u16::try_from(added_classes.len()).ok()?.to_le_bytes().to_vec();
+        for (id, name) in added_classes { table.extend(id.to_le_bytes()); table.extend(name); table.push(0); }
+        // SymbolClass links graphics to existing AVM2 classes; it does not define those classes.
+        let abc = symbol_classes(symbols)?;
+        let mut out = self.bytes.get(..self.first)?.to_vec();
+        let mut inserted = false;
+        for original in &self.tags {
+            if original.code == SYMBOL_CLASS && !inserted {
+                    out.extend(&added);
+                    tag(&mut out, DO_ABC, &abc)?;
+                    tag(&mut out, SYMBOL_CLASS, &table)?;
+                    inserted = true;
+            }
+            out.extend(self.bytes.get(original.start..original.body.end)?);
+        }
+        if !inserted { return None; }
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        Some(out)
+    }
+
     fn defined(&self, code: u16, id: u16) -> Option<&'a [u8]> {
         let mut found = self.bodies(code).filter(|body| u16_at(body, 0) == Some(id));
         let body = found.next()?;
@@ -562,6 +638,107 @@ impl<'a> Movie<'a> {
 
 /// A sprite of a movie, to copy into another one under a class name
 /// ([`Movie::with_sprite_copies`]).
+fn symbol_classes(symbols: &[(String, Vec<ShapeBody>)]) -> Option<Vec<u8>> {
+    let count = u32::try_from(symbols.len()).ok()?;
+    let mut strings = vec![String::new(), "flash.display".into(), "MovieClip".into()];
+    let mut namespaces = vec![1u32];
+    let mut names = Vec::new();
+    for (name, _) in symbols {
+        let (package, class) = name.rsplit_once('.').unwrap_or(("", name));
+        if class.is_empty() { return None; }
+        let package = match strings.iter().position(|s| s == package) {
+            Some(index) => u32::try_from(index).ok()?,
+            None => { strings.push(package.into()); u32::try_from(strings.len() - 1).ok()? }
+        };
+        let namespace = match namespaces.iter().position(|&s| s == package) {
+            Some(index) => u32::try_from(index + 1).ok()?,
+            None => { namespaces.push(package); u32::try_from(namespaces.len()).ok()? }
+        };
+        strings.push(class.into());
+        names.push((namespace, u32::try_from(strings.len() - 1).ok()?));
+    }
+    let mut out = vec![0, 0, 0, 0, 0];
+    out.extend(16u16.to_le_bytes());
+    out.extend(46u16.to_le_bytes());
+    out.extend([1, 1, 1]);
+    abc_u30(&mut out, u32::try_from(strings.len()).ok()?);
+    for string in strings.iter().skip(1) {
+        abc_u30(&mut out, u32::try_from(string.len()).ok()?);
+        out.extend(string.as_bytes());
+    }
+    abc_u30(&mut out, u32::try_from(namespaces.len() + 1).ok()?);
+    for namespace in namespaces {
+        out.push(0x16);
+        abc_u30(&mut out, namespace);
+    }
+    out.push(1);
+    abc_u30(&mut out, count.checked_add(2)?);
+    out.extend([0x07, 1, 2]);
+    for (namespace, name) in names {
+        out.push(0x07);
+        abc_u30(&mut out, namespace);
+        abc_u30(&mut out, name);
+    }
+    abc_u30(&mut out, count.checked_mul(2)?.checked_add(1)?);
+    for _ in 0..=count * 2 { out.extend([0, 0, 0, 0]); }
+    out.push(0);
+    abc_u30(&mut out, count);
+    for index in 0..count {
+        abc_u30(&mut out, index + 2);
+        out.extend([1, 0, 0]);
+        abc_u30(&mut out, index * 2);
+        out.push(0);
+    }
+    for index in 0..count {
+        abc_u30(&mut out, index * 2 + 1);
+        out.push(0);
+    }
+    out.push(1);
+    abc_u30(&mut out, count * 2);
+    abc_u30(&mut out, count);
+    for index in 0..count {
+        abc_u30(&mut out, index + 2);
+        out.extend([4, 0]);
+        abc_u30(&mut out, index);
+    }
+    abc_u30(&mut out, count * 2 + 1);
+    for index in 0..count {
+        for (method, code) in [
+            (index * 2, &[0xd0, 0x30, 0xd0, 0x49, 0, 0x47][..]),
+            (index * 2 + 1, &[0xd0, 0x30, 0x47][..]),
+        ] {
+            abc_u30(&mut out, method);
+            out.extend([1, 1, 1, 2]);
+            abc_u30(&mut out, u32::try_from(code.len()).ok()?);
+            out.extend(code);
+            out.extend([0, 0]);
+        }
+    }
+    let mut code = vec![0xd0, 0x30];
+    for index in 0..count {
+        code.extend([0x65, 0, 0x60, 1, 0x58]);
+        abc_u30(&mut code, index);
+        code.push(0x68);
+        abc_u30(&mut code, index + 2);
+    }
+    code.push(0x47);
+    abc_u30(&mut out, count * 2);
+    out.extend([2, 1, 0, 1]);
+    abc_u30(&mut out, u32::try_from(code.len()).ok()?);
+    out.extend(code);
+    out.extend([0, 0]);
+    Some(out)
+}
+
+fn abc_u30(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        out.push(byte | if value == 0 { 0 } else { 0x80 });
+        if value == 0 { break; }
+    }
+}
+
 pub struct SpriteCopy<'m, 'a> {
     pub from: &'m Movie<'a>,
     pub sprite: u16,
@@ -1127,6 +1304,20 @@ mod tests {
             Some(vec![(5, &b"first"[..]), (6, &b"second"[..])])
         );
         assert_eq!(Movie::parse(&cut).unwrap().classes(), None);
+    }
+
+    #[test]
+    fn appended_symbols_preserve_all_existing_class_tables() {
+        let first = [&[1, 0, 5, 0][..], b"first\0"].concat();
+        let second = [&[1, 0, 6, 0][..], b"second\0"].concat();
+        let bytes = movie(&[tag(SYMBOL_CLASS, &first), tag(SYMBOL_CLASS, &second), tag(END, &[])]);
+        let added = Movie::parse(&bytes).unwrap().append_symbols(&[("new.Icon".into(), vec![])]).unwrap();
+        let parsed = Movie::parse(&added).unwrap();
+        let classes = parsed.classes().unwrap();
+        assert!(classes.contains(&(5, &b"first"[..])));
+        assert!(classes.contains(&(6, &b"second"[..])));
+        assert!(classes.iter().any(|(_, name)| *name == b"new.Icon"));
+        assert_eq!(parsed.bodies(SYMBOL_CLASS).count(), 3);
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! PlayStation prompts in place of the title's Xbox button pictures, drawn
-//! here from lines and arcs into the shapes each icon already has (the hook
-//! can redraw an icon's shapes, not add any).
+//! here from lines and arcs into the shapes each icon already has.
 //!
 //! A, B, X and Y keep their disc and the colour of their letters, which
 //! become cross, circle, square and triangle outlines about two thirds of

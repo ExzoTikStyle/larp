@@ -29,11 +29,14 @@ pub mod hook;
 mod mouse_icons;
 mod nintendo;
 mod playstation;
+mod actions;
+
+pub use actions::{aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, gym_space_prompt, meditation_prompt, pool_placement_prompt, grapple_counter_prompt, fishing_actions, phone_button_actions, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
-    /// Key caps of the keys the keyboard's stand-in gamepad binds.
+    /// Key caps selected by game action, with original controller pictures retained.
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
@@ -53,7 +56,12 @@ impl Style {
         glyph: &dyn Fn(char) -> Option<Glyph>,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
+            Self::KeyCaps if actions::configured() => actions::key_caps(movie, glyph),
             Self::KeyCaps => key_caps(movie, glyph),
+            Self::PlayStation if actions::configured() => {
+                let movie = playstation::playstation(movie, glyph)?;
+                actions::key_caps(&movie, glyph)
+            }
             Self::PlayStation => playstation::playstation(movie, glyph),
             Self::Nintendo => nintendo::nintendo(movie, glyph),
         }
@@ -76,6 +84,11 @@ pub struct HookOffsets {
     pub movie_address_builder: PointerOffset,
     /// The function that assigns C text to a UI runtime string.
     pub string_assign: CodeOffset,
+    pub input_resolver: PointerOffset,
+    pub input_resolver_target: CodeOffset,
+    pub group_hash: CodeOffset,
+    pub group_lookup: CodeOffset,
+    pub input_manager: u32,
     /// The UI runtime's `ApplicationDomain.getDefinition(name)`, through
     /// which the title's movies look up each icon's class as they show it.
     pub class_lookup: CodeOffset,
@@ -233,6 +246,66 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+pub fn parameter_label(parameter: u32) -> Option<String> {
+    let text = match parameter {
+        0x1000 => "LMB",
+        0x1001 => "RMB",
+        0x1002 => "MMB",
+        0x1003 => "M4",
+        0x1004 => "M5",
+        0x1008 => "Wheel Up",
+        0x1009 => "Wheel Down",
+        0x100a => "Mouse X",
+        0x100b => "Mouse Y",
+        0x00..=0xff => {
+            let vk = u8::try_from(parameter).ok()?;
+            let specific = match vk {
+                0xa0 => Some("L Shift"),
+                0xa1 => Some("R Shift"),
+                0xa2 => Some("L Ctrl"),
+                0xa3 => Some("R Ctrl"),
+                0xa4 => Some("L Alt"),
+                0xa5 => Some("R Alt"),
+                0x13 => Some("Pause"),
+                0x2c => Some("PrtSc"),
+                0x5b => Some("L Win"),
+                0x5c => Some("R Win"),
+                0x5d => Some("Menu"),
+                0x90 => Some("Num Lock"),
+                0x91 => Some("Scroll Lock"),
+                0xe2 => Some("<>"),
+                0xfd => Some("Num Enter"),
+                _ => None,
+            };
+            if let Some(label) = specific { return Some(label.to_owned()); }
+            if let Some(label) = key_label(vk) { return Some(label.to_owned()); }
+            return Some(match vk {
+                0x60..=0x69 => format!("Num{}", vk - 0x60),
+                0x6a => "Num*".to_owned(),
+                0x6b => "Num+".to_owned(),
+                0x6d => "Num-".to_owned(),
+                0x6e => "Num.".to_owned(),
+                0x6f => "Num/".to_owned(),
+                0x7c..=0x87 => format!("F{}", vk - 0x6f),
+                0xba => ";".to_owned(),
+                0xbb => "+".to_owned(),
+                0xbc => ",".to_owned(),
+                0xbd => "-".to_owned(),
+                0xbe => ".".to_owned(),
+                0xbf => "/".to_owned(),
+                0xc0 => "`".to_owned(),
+                0xdb => "[".to_owned(),
+                0xdc => "\\".to_owned(),
+                0xdd => "]".to_owned(),
+                0xde => "'".to_owned(),
+                _ => format!("0x{vk:02X}"),
+            });
+        }
+        _ => return None,
+    };
+    Some(text.to_owned())
 }
 
 /// The letter the player's keyboard prints where the US layout has each of A to Z, for
@@ -748,7 +821,9 @@ fn cap() -> Contour {
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
 /// in two rows of two keys for four. `None` when a character has no glyph.
 fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
-    let rows: Vec<String> = if keys.len() == 4 {
+    let rows: Vec<String> = if keys.len() == 1 && keys[0].contains('\n') {
+        keys[0].lines().map(str::to_owned).collect()
+    } else if keys.len() == 4 {
         keys.chunks(2).map(<[&str]>::concat).collect()
     } else {
         vec![keys.concat()]
@@ -942,6 +1017,17 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
+fn space_symbol() -> Contour {
+    let p = |x, y| Point { x: x * 40 + 160, y: y * 40 + 160 };
+    Contour { start: p(4, 9), edges: vec![
+        Edge::Line(p(4, 13)), Edge::Line(p(20, 13)), Edge::Line(p(20, 9)),
+        Edge::Line(p(22, 9)), Edge::Line(p(22, 14)),
+        Edge::Curve { control: p(22, 15), to: p(21, 15) },
+        Edge::Line(p(3, 15)), Edge::Curve { control: p(2, 15), to: p(2, 14) },
+        Edge::Line(p(2, 9)), Edge::Line(p(4, 9)),
+    ] }
+}
+
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
 /// outlines.
 #[cfg_attr(
@@ -1028,7 +1114,8 @@ fn key_caps_with_bound(
             }
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
+        let contours = if keys.as_slice() == ["Space"] { Some(vec![space_symbol()]) } else { label(&keys, &glyphs) };
+        let Some(label) = contours.and_then(|label| gfx::shape(*front, BLACK, &label))
         else {
             continue;
         };
@@ -1076,6 +1163,8 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 /// The class a live icon looks up each frame; the lookup hook answers it
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
+pub(crate) const TRIGGER_LOOK_PROBE: &[u8] = b"larp_look.MinigameTrigger";
+pub(crate) const GYM_SPACE_LOOK_PROBE: &[u8] = b"larp_look.GymSpace";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
 pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
@@ -1087,6 +1176,8 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
 
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
+const TRIGGER_LIVE_BASE: &[u8] = b"larp_live.LiveTrigger";
+const GYM_SPACE_LIVE_BASE: &[u8] = b"larp_live.LiveGymSpace";
 
 /// The class name of icon `number` under `platform`.
 pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
@@ -1129,10 +1220,7 @@ fn live_classes(
         };
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
-    let base = abc.class_name(LIVE_BASE)?;
-    let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|i| {
-        abc.qname(b"", format!("larpLook{i}").as_bytes())
-    });
+    let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|i| abc.qname(b"", format!("larpLook{i}").as_bytes()));
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
@@ -1141,83 +1229,91 @@ fn live_classes(
     let domain = abc.qname(b"flash.system", b"ApplicationDomain");
     let current_domain = abc.qname(b"", b"currentDomain");
     let get_definition = abc.qname(b"", b"getDefinition");
-    let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation, nintendo): one instance each, added as
-    // children; the frame handler run now and on every frame (a weak
-    // listener, so the icon is not kept alive by it).
-    let mut code = Code::new()
-        .getlocal(0)
-        .pushscope()
-        .getlocal(0)
-        .constructsuper(0)
-        // Asset-linkage instances start with the original timeline's
-        // pictures. Keep those pictures as a fallback for consumers that
-        // do not execute AS3, but replace them before adding live children.
-        .getlocal(0)
-        .callpropvoid(remove_children, 0);
-    for (index, &slot) in slots.iter().enumerate() {
-        code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
-    }
-    for &slot in &slots {
-        code = code.getlocal(0).getlocal(0).getproperty(slot).callpropvoid(add_child, 1);
-    }
-    code = code
-        .getlocal(0)
-        .pushstring(enter_frame)
-        .getlocal(0)
-        .getproperty(frame)
-        .pushfalse()
-        .pushbyte(0)
-        .pushtrue()
-        .callpropvoid(add_listener, 5)
-        .getlocal(0)
-        .pushnull()
-        .callpropvoid(frame, 1)
-        .returnvoid();
-    let constructor = Body {
-        parameters: LOOKS.len() as u32,
-        max_stack: 8,
-        locals: LOOKS.len() as u32 + 1,
-        code,
-    };
-    // larpFrame(event): the look picked now is the marker the probe gives;
-    // each look's instance is visible when it is that look's, the Xbox one
-    // also when the probe gives no alternate marker.
-    let mut code = Code::new()
-        .getlocal(0)
-        .pushscope()
-        .getlex(domain)
-        .getproperty(current_domain)
-        .pushstring(probe)
-        .callproperty(get_definition, 1)
-        .setlocal(2);
-    for look in 1..LOOKS.len() {
+    let mut bases = [0; 3];
+    for (index, (base_name, probe_name)) in [(LIVE_BASE, LOOK_PROBE), (TRIGGER_LIVE_BASE, TRIGGER_LOOK_PROBE), (GYM_SPACE_LIVE_BASE, GYM_SPACE_LOOK_PROBE)].into_iter().enumerate() {
+        let base = abc.class_name(base_name)?;
+        let probe = abc.string(probe_name);
+        // constructor(xbox, keys, playstation): an instance of each, added as
+        // children; the frame handler run now and on every frame (a weak
+        // listener, so the icon is not kept alive by it).
+        let mut code = Code::new()
+            .getlocal(0)
+            .pushscope()
+            .getlocal(0)
+            .constructsuper(0)
+            // Asset-linkage instances start with the original timeline's
+            // pictures. Keep those pictures as a fallback for consumers that
+            // do not execute AS3, but replace them before adding live children.
+            .getlocal(0)
+            .callpropvoid(remove_children, 0);
+        for (index, &slot) in slots.iter().enumerate() {
+            code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
+        }
+        for &slot in &slots {
+            code = code.getlocal(0).getlocal(0).getproperty(slot).callpropvoid(add_child, 1);
+        }
         code = code
             .getlocal(0)
-            .getproperty(slots[look])
-            .getlocal(2)
-            .getlex(markers[look])
-            .strictequals()
-            .setproperty(visible);
+            .pushstring(enter_frame)
+            .getlocal(0)
+            .getproperty(frame)
+            .pushfalse()
+            .pushbyte(0)
+            .pushtrue()
+            .callpropvoid(add_listener, 5)
+            .getlocal(0)
+            .pushnull()
+            .callpropvoid(frame, 1)
+            .returnvoid();
+        let constructor = Body {
+            parameters: LOOKS.len() as u32,
+            max_stack: 8,
+            locals: LOOKS.len() as u32 + 1,
+            code,
+        };
+        // larpFrame(event): the look picked now is the marker the probe gives;
+        // each look's instance is visible when it is that look's, the Xbox one
+        // also when the probe gives neither other marker.
+        let mut code = Code::new()
+            .getlocal(0)
+            .pushscope()
+            .getlex(domain)
+            .getproperty(current_domain)
+            .pushstring(probe)
+            .callproperty(get_definition, 1)
+            .setlocal(2);
+        for look in 1..LOOKS.len() {
+            code = code
+                .getlocal(0)
+                .getproperty(slots[look])
+                .getlocal(2)
+                .getlex(markers[look])
+                .strictequals()
+                .setproperty(visible);
+        }
+        code = code.getlocal(0).getproperty(slots[0]).pushtrue();
+        for &marker in &markers[1..] {
+            code = code.getlocal(2).getlex(marker).strictequals().not().bitand();
+        }
+        code = code.convert_b().setproperty(visible).returnvoid();
+        let on_frame = Body {
+            parameters: 1,
+            max_stack: 6,
+            locals: 3,
+            code,
+        };
+        abc.class(base, &sprite, constructor, &slots, vec![(frame, on_frame)])?;
+        bases[index] = base;
     }
-    code = code.getlocal(0).getproperty(slots[0]).pushtrue();
-    for &marker in &markers[1..] {
-        code = code.getlocal(2).getlex(marker).strictequals().not().bitand();
-    }
-    code = code.convert_b().setproperty(visible).returnvoid();
-    let on_frame = Body {
-        parameters: 1,
-        max_stack: 6,
-        locals: 3,
-        code,
-    };
-    abc.class(base, &sprite, constructor, &slots, vec![(frame, on_frame)])?;
 
-    let mut live_ancestry = sprite;
-    live_ancestry.push(base);
+    let mouse = icon_class(b"platform_xbsx", actions::FIRST_ICON + actions::MOUSE_LEFT);
+    let space = icon_class(b"platform_xbsx", actions::FIRST_ICON + 0x20);
     for (number, classes) in numbers {
+        let mut live_ancestry = sprite.clone();
+        let base = if *number == 37 && classes[1] == mouse { 1 } else if *number == 30 && classes[1] == space { 2 } else { 0 };
+        live_ancestry.push(bases[base]);
         let live_name = icon_class(LIVE_PLATFORM, *number);
         for full in std::iter::once(live_name.as_slice()).chain(
             aliases
@@ -1297,7 +1393,13 @@ pub(crate) fn with_alternates(
     // A live class for each icon some look has; a look without it shows the
     // first look that has it.
     let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let live: Vec<(u32, [Vec<u8>; LOOKS.len()])> = (0..u64::BITS)
+    let mouse = icon_class(b"platform_xbsx", actions::FIRST_ICON + actions::MOUSE_LEFT);
+    let mouse_available = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == mouse)
+        && exported.iter().any(|look| look.style == Some(Style::KeyCaps) && look.numbers & (1 << 37) != 0);
+    let space = icon_class(b"platform_xbsx", actions::FIRST_ICON + 0x20);
+    let space_available = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == space)
+        && exported.iter().any(|look| look.style == Some(Style::KeyCaps) && look.numbers & (1 << 30) != 0);
+    let mut live: Vec<(u32, [Vec<u8>; LOOKS.len()])> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
             let first = exported
@@ -1310,10 +1412,13 @@ pub(crate) fn with_alternates(
                     .any(|look| look.style == style && look.numbers & (1 << number) != 0);
                 icon_class(alternate_platform(if has { style } else { first }), number)
             };
-            (number, LOOKS.map(class))
+            let mut classes = LOOKS.map(class);
+            if number == 37 && mouse_available { classes[1] = mouse.clone(); }
+            if number == 30 && space_available { classes[1] = space.clone(); }
+            (number, classes)
         })
         .collect();
-    let aliases: Vec<(u32, Vec<u8>)> = if link_originals {
+    let mut aliases: Vec<(u32, Vec<u8>)> = if link_originals {
         movie
             .classes()
             .ok_or(Refusal::Unreadable)?
@@ -1329,6 +1434,17 @@ pub(crate) fn with_alternates(
     } else {
         Vec::new()
     };
+    for (number, native, key) in [(10000, 31, 0x08), (10001, 34, u32::from(b'Q')), (10002, 36, u32::from(b'E')), (10003, 30, 0x20), (10004, 16, actions::MOVE_CLUSTER), (10005, 17, actions::MOVE_CLUSTER), (10006, 20, actions::MOVE_CLUSTER), (10007, 58, actions::MOVE_CLUSTER), (10008, 32, actions::MOUSE_LEFT), (10009, 35, 0x1000), (10010, 37, 0x1001), (10011, 16, actions::MOVE_CLUSTER), (10012, 25, 0x2001), (10013, 17, actions::MOVE_CLUSTER), (10014, 26, 0x2001)] {
+        let key_class = icon_class(b"platform_xbsx", actions::FIRST_ICON + key);
+        let has_key = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == key_class);
+        if !has_key || any & (1 << native) == 0 { continue; }
+        let native_class = |style| {
+            let present = exported.iter().any(|look| look.style == style && look.numbers & (1 << native) != 0);
+            icon_class(alternate_platform(if present { style } else { None }), native)
+        };
+        live.push((number, [native_class(None), key_class, native_class(Some(Style::PlayStation)), native_class(Some(Style::Nintendo))]));
+        aliases.push((number, icon_class(b"platform_xbsx", number)));
+    }
     live_classes(&mut abc, &live, &aliases).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
     let names: Vec<&[u8]> = aliases.iter().map(|(_, name)| name.as_slice()).collect();
@@ -1486,6 +1602,24 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    #[test]
+    fn action_source_labels_include_mouse_wheel_axes_and_number_pad_keys() {
+        use super::parameter_label;
+        assert_eq!(parameter_label(u32::from(b'F')).as_deref(), Some("F"));
+        assert_eq!(parameter_label(0x10).as_deref(), Some("Shift"));
+        assert_eq!(parameter_label(0xa1).as_deref(), Some("R Shift"));
+        assert_eq!(parameter_label(0xa2).as_deref(), Some("L Ctrl"));
+        assert_eq!(parameter_label(0x1000).as_deref(), Some("LMB"));
+        assert_eq!(parameter_label(0x1001).as_deref(), Some("RMB"));
+        assert_eq!(parameter_label(0x1008).as_deref(), Some("Wheel Up"));
+        assert_eq!(parameter_label(0x1009).as_deref(), Some("Wheel Down"));
+        assert_eq!(parameter_label(0x100a).as_deref(), Some("Mouse X"));
+        assert_eq!(parameter_label(0x100b).as_deref(), Some("Mouse Y"));
+        assert_eq!(parameter_label(0x65).as_deref(), Some("Num5"));
+        assert_eq!(parameter_label(0x87).as_deref(), Some("F24"));
+        assert_eq!(parameter_label(0x3004), None);
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {

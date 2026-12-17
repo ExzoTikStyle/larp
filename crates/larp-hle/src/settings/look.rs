@@ -38,6 +38,7 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    binding_button: usize,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -64,6 +65,7 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving.
     KeyboardDriving,
+    Binding(usize),
 }
 
 struct Section {
@@ -214,6 +216,17 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
+    let mut sections: Vec<Section> = Vec::new();
+    for (i, row) in super::bindings::ROWS.iter().enumerate() {
+        if i == 0 || row.scene != super::bindings::ROWS[i - 1].scene {
+            sections.push(Section { title: row.scene, items: Vec::new() });
+        }
+        if i == 0 || row.scene != super::bindings::ROWS[i - 1].scene || row.category != super::bindings::ROWS[i - 1].category {
+            sections.push(Section { title: row.category, items: Vec::new() });
+        }
+        sections.last_mut().expect("binding category").items.push(Item::Binding(i));
+    }
+    tabs.insert(2, Tab { name: "bindings.tab", sections });
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
@@ -230,7 +243,7 @@ fn tabs(s: &State) -> Vec<Tab> {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
     }
     for t in &mut tabs {
-        t.sections.retain(|s| !s.items.is_empty());
+        t.sections.retain(|s| !s.items.is_empty() || s.title.starts_with("bindings.scene."));
     }
     tabs.retain(|t| !t.sections.is_empty());
     tabs
@@ -242,6 +255,12 @@ fn rows(tab: &Tab) -> Vec<Item> {
 
 fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
+}
+
+pub(super) fn text(key: &str) -> &str { t(key) }
+
+fn binding_button(current: usize, changed: bool, act: u32) -> usize {
+    if act & LEFT != 0 { 0 } else if act & RIGHT != 0 { usize::from(changed) } else { current.min(usize::from(changed)) }
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
@@ -299,7 +318,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::Binding(_) => {}
     }
 }
 
@@ -314,6 +333,24 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     s.menu.note = None;
+    if let Some(&Item::Binding(i)) = list.get(at) {
+        let changed = super::bindings::ROWS[i].changed();
+        s.menu.look.binding_button = binding_button(s.menu.look.binding_button, changed, act);
+        if act & (LEFT | RIGHT | CONFIRM | RESET | RESET_ALL) != 0 {
+            if act & CONFIRM != 0 && act & (LEFT | RIGHT) == 0 {
+                if s.menu.look.binding_button == 0 {
+                    menu::begin_binding(s, i);
+                } else {
+                    s.menu.note = Some(match super::bindings::ROWS[i].apply(None) {
+                        Ok(_) => t("bindings.restored").to_owned(),
+                        Err(error) => error,
+                    });
+                    s.menu.look.binding_button = 0;
+                }
+            }
+            return;
+        }
+    }
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
@@ -349,12 +386,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         return;
     }
     if act & UP != 0 {
+        s.menu.look.binding_button = 0;
         s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
     } else if act & DOWN != 0 {
+        s.menu.look.binding_button = 0;
         s.menu.look.row[tab] = (at + 1) % list.len();
     } else if act & PREV_PAGE != 0 {
+        s.menu.look.binding_button = 0;
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
+        s.menu.look.binding_button = 0;
         s.menu.look.tab = (tab + 1) % n;
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
@@ -470,7 +511,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::change(s, o, menu::pick(next));
                 }
             },
-            None => {}
+            Some(Item::Binding(_)) | None => {}
         }
     } else if act & BACK != 0 {
         menu::close(s);
@@ -490,6 +531,8 @@ enum Control {
 #[derive(Clone)]
 enum Line {
     Heading(String),
+    Scene(String),
+    Binding { label: String, value: String, changed: bool, button: usize, capturing: bool },
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
@@ -507,7 +550,7 @@ impl ListLayout {
         let mut y = LIST_TOP;
         let mut bounds = Vec::with_capacity(lines.len());
         for (i, line) in lines.iter().enumerate() {
-            if i > 0 && matches!(line, Line::Heading(_)) {
+            if i > 0 && matches!(line, Line::Heading(_) | Line::Scene(_)) {
                 y += 30.0;
             }
             bounds.push((y, y + 68.0));
@@ -516,11 +559,9 @@ impl ListLayout {
         let mut scroll = previous.clamp(0.0, (y - LIST_BOTTOM).max(0.0));
         if let Some(&(start, end)) = bounds.get(picked) {
             // Keep a section heading with its first row when scrolling back up.
-            let start = if picked > 0 && matches!(lines[picked - 1], Line::Heading(_)) {
-                bounds[picked - 1].0
-            } else {
-                start
-            };
+            let mut first = picked;
+            while first > 0 && matches!(lines[first - 1], Line::Heading(_) | Line::Scene(_)) { first -= 1; }
+            let start = if first == picked { start } else { bounds[first].0 };
             scroll = scroll.clamp(end - LIST_BOTTOM, start - LIST_TOP);
         }
         Self { bounds, scroll }
@@ -531,6 +572,7 @@ impl ListLayout {
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
 struct View {
+    bindings: bool,
     typography: Typography,
     title: String,
     playtime: Option<String>,
@@ -640,13 +682,27 @@ fn view(s: &mut State) -> View {
     let mut n = 0;
     let mut pending_any = false;
     for section in &tabs[tab].sections {
-        lines.push(Line::Heading(typography.heading(t(section.title))));
+        lines.push(if section.title.starts_with("bindings.scene.") {
+            Line::Scene(typography.heading(t(section.title)))
+        } else { Line::Heading(typography.heading(t(section.title))) });
         for item in &section.items {
             if n == at {
                 picked = lines.len();
             }
             n += 1;
             lines.push(match *item {
+                Item::Binding(i) => {
+                    let row = &super::bindings::ROWS[i];
+                    let changed = row.changed();
+                    let capturing = menu::capturing_binding(s, i);
+                    Line::Binding {
+                        label: t(row.label).into(),
+                        value: if capturing { String::new() } else { row.display() },
+                        changed,
+                        button: s.menu.look.binding_button.min(usize::from(changed)),
+                        capturing,
+                    }
+                }
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
@@ -791,6 +847,18 @@ fn view(s: &mut State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
+        Some(&Item::Binding(i)) => {
+            let row = &super::bindings::ROWS[i];
+            let mut notes = vec![
+                format!("\t{}", t("bindings.help.navigate")),
+                format!("\t{}", t("bindings.help.change")),
+                format!("\t{}", t("bindings.help.restore")),
+                format!("\t{}", t("bindings.help.cancel")),
+            ];
+            if row.double_tap { notes.push(format!("\t{}", t("bindings.help.sprint"))); }
+            if menu::capturing_binding(s, i) { notes.insert(0, t("bindings.listening").into()); }
+            (t(row.label).into(), format!("{} / {}", t(row.scene), t(row.category)), Vec::new(), notes)
+        }
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
@@ -966,6 +1034,7 @@ fn view(s: &mut State) -> View {
     let layout = ListLayout::new(&lines, picked, s.menu.look.scroll[tab]);
     s.menu.look.scroll[tab] = layout.scroll;
     View {
+        bindings: tabs[tab].name == "bindings.tab",
         typography,
         title: t("look.title").to_owned(),
         playtime: menu::playtime_line(s),
@@ -987,8 +1056,8 @@ fn view(s: &mut State) -> View {
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
-                (typography.heading(t("look.foot.reset_all")), 'Y'),
-                (typography.heading(t("look.foot.reset_default")), 'X'),
+                (typography.heading(t(if tabs[tab].name == "bindings.tab" { "bindings.foot.rows" } else { "look.foot.reset_all" })), if tabs[tab].name == "bindings.tab" { 'U' } else { 'Y' }),
+                (typography.heading(t(if tabs[tab].name == "bindings.tab" { "bindings.foot.buttons" } else { "look.foot.reset_default" })), if tabs[tab].name == "bindings.tab" { 'L' } else { 'X' }),
                 (typography.heading(t("look.foot.switch_tab")), 'T'),
                 (typography.heading(t("look.foot.select")), 'A'),
                 (typography.heading(t("look.foot.back")), 'B'),
@@ -1432,6 +1501,31 @@ impl Canvas {
         });
     }
 
+    fn wrench(&mut self, cx: f32, cy: f32, size: f32) {
+        static POINTS: std::sync::LazyLock<Vec<(f32, f32)>> = std::sync::LazyLock::new(|| {
+            include_str!("wrench.svg").split_once("points=\"").expect("wrench points").1.split('"').next().expect("wrench polygon")
+                .split_whitespace().map(|point| {
+                    let (x, y) = point.split_once(',').expect("wrench coordinate");
+                    (x.parse().expect("wrench x"), y.parse().expect("wrench y"))
+                }).collect()
+        });
+        let scale = size / 24.0;
+        self.shape((cx - size / 2.0, cy - size / 2.0, cx + size / 2.0, cy + size / 2.0), WHITE, 1.0, true, |x, y| {
+            let (x, y) = ((x - cx) / scale + 12.0, (y - cy) / scale + 12.0);
+            let mut inside = false;
+            let mut distance = f32::MAX;
+            for i in 0..POINTS.len() {
+                let (ax, ay) = POINTS[i];
+                let (bx, by) = POINTS[(i + 1) % POINTS.len()];
+                if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax { inside = !inside; }
+                let (dx, dy) = (bx - ax, by - ay);
+                let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                distance = distance.min(((x - ax - t * dx).powi(2) + (y - ay - t * dy).powi(2)).sqrt());
+            }
+            distance * scale * if inside { -1.0 } else { 1.0 }
+        });
+    }
+
     fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
@@ -1587,7 +1681,11 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
         c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
         key_w
     };
-    let key_w = if key == 'T' {
+    let key_w = if key == 'U' {
+        boxed(c, if pad { "D-PAD" } else { "UP / DOWN" })
+    } else if key == 'L' {
+        boxed(c, if pad { "D-PAD" } else { "LEFT / RIGHT" })
+    } else if key == 'T' {
         boxed(c, if pad { "LB / RB" } else { "Q / E" })
     } else if pad {
         let cx = right - r;
@@ -1684,7 +1782,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
     let label_font = (BODY_FACE, geo.px(24.0), 400);
-    let help_font = (BODY_FACE, geo.px(25.0), 400);
+    let help_font = (BODY_FACE, geo.px(if v.bindings { 22.0 } else { 25.0 }), 400);
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
@@ -1789,7 +1887,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
-        if matches!(l, Line::Row { .. }) {
+        if matches!(l, Line::Row { .. } | Line::Binding { .. }) {
             counter.1 += 1;
             if i == v.picked {
                 counter.0 = counter.1;
@@ -1800,14 +1898,53 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             continue;
         }
         // A heading is not left at the foot without its first row.
-        if matches!(l, Line::Heading(_)) && ys.get(i + 1).is_some_and(|&(_, next)| next - scroll > bottom + 0.5) {
+        if matches!(l, Line::Heading(_) | Line::Scene(_))
+            && v.lines.iter().enumerate().skip(i + 1).find(|(_, line)| matches!(line, Line::Row { .. } | Line::Binding { .. }))
+                .is_some_and(|(next, _)| ys[next].1 - scroll > bottom + 0.5) {
             continue;
         }
         let mid = geo.y((y0 + y1) / 2.0);
         match l {
+            Line::Scene(title) => {
+                c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE);
+                c.rect(geo.x(lx0), geo.y(y1 - 4.0), geo.x(lx1), geo.y(y1 - 2.0), PINK, 0.7, true);
+            }
+            Line::Binding { label, value, changed, button, capturing } => {
+                let picked = i == v.picked;
+                let ink = if picked { INK } else { WHITE };
+                if picked {
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                } else {
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                }
+                if *changed {
+                    if picked { c.rect(geo.x(44.0), mid - geo.s(19.0), geo.x(82.0), mid + geo.s(19.0), PLUM_BL, 1.0, true); }
+                    c.wrench(geo.x(63.0), mid, geo.s(27.0));
+                }
+                let label = c.fitted(label, label_font, geo.s(285.0));
+                c.text(geo.x(94.0), mid, &label, label_font, ink);
+                let value_font = (BODY_FACE, geo.px(22.0), 400);
+                let value = c.fitted(value, value_font, geo.s(335.0));
+                c.text_right(geo.x(722.0), mid, &value, value_font, ink);
+                for (j, (x0, x1, key)) in [(744.0, 846.0, "bindings.change"), (856.0, 958.0, "bindings.restore")].into_iter().enumerate() {
+                    if j == 1 && !changed { continue; }
+                    let selected = picked && *button == j;
+                    if selected { c.rect(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), INK, 1.0, true); }
+                    c.outline(geo.x(x0), mid - geo.s(22.0), geo.x(x1), mid + geo.s(22.0), line_t, ink, if selected { 1.0 } else { 0.55 });
+                    let word = t(key);
+                    let mut font = (BODY_FACE, geo.px(20.0), 400);
+                    let room = geo.s(x1 - x0 - 12.0);
+                    font.1 = ((font.1 as f32 * (room / c.width(word, font).max(1.0)).min(1.0)).floor() as u32).max(8);
+                    let word = c.fitted(word, font, room);
+                    let width = c.width(&word, font);
+                    c.text(geo.x((x0 + x1) / 2.0) - width / 2.0, mid, &word, font, if selected { WHITE } else { ink });
+                }
+                if *capturing { c.outline(geo.x(386.0), mid - geo.s(22.0), geo.x(728.0), mid + geo.s(22.0), line_t, ink, 0.7); }
+            }
             Line::Heading(title) => {
-                let title = c.fitted(title, heading_font, geo.s(950.0 - lx0));
-                c.text(geo.x(lx0), geo.y(y0 + 35.0), &title, heading_font, WHITE);
+                let font = if v.bindings { help_strong } else { heading_font };
+                let title = c.fitted(title, font, geo.s(950.0 - lx0));
+                c.text(geo.x(lx0), geo.y(y0 + 35.0), &title, font, WHITE);
             }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
@@ -1876,6 +2013,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     if !v.notes.is_empty() {
+        if v.bindings {
+            hy += 22.0;
+            c.wrench(geo.x(hx0 + 14.0), geo.y(hy), geo.s(27.0));
+            c.text(geo.x(hx0 + 40.0), geo.y(hy), t("bindings.help.modified"), help_font, WHITE);
+            hy += 35.0;
+        }
         hy += 18.0;
         for note in &v.notes {
             // A line after a tab: plain help under the pink warning, in white.
@@ -1914,6 +2057,27 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn binding_buttons_select_only_visible_actions() {
+        assert_eq!(binding_button(0, false, RIGHT), 0);
+        assert_eq!(binding_button(0, true, RIGHT), 1);
+        assert_eq!(binding_button(1, true, LEFT), 0);
+        assert_eq!(binding_button(1, false, CONFIRM), 0);
+    }
+
+    #[test]
+    fn grouped_binding_tab_is_separate_from_device_settings() {
+        let state = State {
+            path: std::path::PathBuf::new(), file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        let tabs = tabs(&state);
+        assert_eq!(tabs[2].name, "bindings.tab");
+        assert_eq!(rows(&tabs[2]).len(), super::super::bindings::ROWS.len());
+        assert!(tabs[2].sections.iter().any(|s| s.title == "bindings.scene.general"));
+        assert!(tabs[1].sections.iter().all(|s| s.items.iter().all(|i| !matches!(i, Item::Binding(_)))));
+    }
 
     #[test]
     fn untested_tabs() {
@@ -2135,6 +2299,7 @@ pub(super) mod tests {
     fn sample(ask_reset: bool) -> View {
         let lines = vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))];
         View {
+            bindings: false,
             layout: ListLayout::new(&lines, 1, 0.0),
             typography: Typography::Default,
             title: "LARP SETTINGS".into(),
@@ -2178,6 +2343,7 @@ pub(super) mod tests {
             },
         ];
         View {
+            bindings: false,
             layout: ListLayout::new(&lines, 1, 0.0),
             typography,
             title: "НАСТРОЙКИ LARPCITY".into(),
@@ -2471,6 +2637,66 @@ pub(super) mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    fn binding_sample(capturing: bool) -> View {
+        let mut v = sample(false);
+        v.bindings = true;
+        v.typography = Typography::for_language(larp_core::i18n::language());
+        v.title = t("look.title").into();
+        v.tabs = ["look.tab.display", "look.tab.controls", "bindings.tab", "look.tab.hud"].map(|key| t(key).into()).to_vec();
+        v.tab = 2;
+        v.lines = vec![Line::Scene(t("bindings.scene.onfoot").into()), Line::Heading(t("bindings.category.movement").into())];
+        for r in super::super::bindings::ROWS.iter().filter(|r| r.scene == "bindings.scene.onfoot") {
+            v.lines.push(Line::Binding {
+                label: t(r.label).into(), value: if capturing && r.double_tap { String::new() } else { r.display_with(|i| if r.double_tap { "K".into() } else { crate::modules::gameinput::actions::binding_default(i).into() }) },
+                changed: r.double_tap, button: 0, capturing: capturing && r.double_tap,
+            });
+        }
+        v.picked = 6;
+        v.layout = ListLayout::new(&v.lines, v.picked, 0.0);
+        v.help_title = t("bindings.action.sprint").into();
+        v.help_text = format!("{} / {}", t("bindings.scene.onfoot"), t("bindings.category.movement"));
+        v.options.clear();
+        v.notes = ["bindings.help.navigate", "bindings.help.change", "bindings.help.restore", "bindings.help.cancel", "bindings.help.sprint"]
+            .map(|key| format!("\t{}", t(key))).to_vec();
+        v.foot_note = capturing.then(|| t("bindings.listening").into());
+        v.words.buttons[0] = (t("bindings.foot.rows").into(), 'U');
+        v.words.buttons[1] = (t("bindings.foot.buttons").into(), 'L');
+        v
+    }
+
+    #[test]
+    fn paints_binding_rows_with_modified_and_capture_states() {
+        for capture in [false, true] {
+            for text in [1.0, 1.4] {
+                let mut v = binding_sample(capture);
+                v.text = text;
+                for (w, h) in [(1280, 720), (1920, 1080)] {
+                    let (_, _, pixels) = paint(&v, w, h).expect("binding page");
+                    assert_eq!(pixels.len(), (w * h) as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "writes binding UI previews outside the repository"]
+    fn binding_pictures() {
+        let dir = std::env::temp_dir().join("larp-binding-shots");
+        std::fs::create_dir_all(&dir).unwrap();
+        larp_core::i18n::initialize(None);
+        for capture in [false, true] {
+            for scale in [1.0, 1.4] {
+                let mut v = binding_sample(capture);
+                v.text = scale;
+                let (_, _, px) = paint(&v, 1920, 1080).unwrap();
+                let mut ppm = b"P6\n1920 1080\n255\n".to_vec();
+                for p in px { ppm.extend_from_slice(&p[..3]); }
+                let name = format!("bindings-{}-{}-{scale}.ppm", larp_core::i18n::language(), if capture { "capture" } else { "changed" });
+                std::fs::write(std::path::Path::new(&dir).join(name), ppm).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -15,15 +15,15 @@
 
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
-use std::mem::offset_of;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::mem::{offset_of, size_of};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
 use super::{
-    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style,
+    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, TRIGGER_LOOK_PROBE, GYM_SPACE_LOOK_PROBE, Refusal, Style,
     font::Fonts, icon_class, icon_number, with_alternates,
 };
 
@@ -85,13 +85,46 @@ impl TryFrom<u32> for Request {
 type BuildAddress = unsafe extern "system" fn(*mut c_void, *mut UiString, *const Location);
 type AssignString = unsafe extern "system" fn(*mut UiString, *const c_char);
 
+type ResolveInput = unsafe extern "system" fn(*mut c_void, *const c_char, usize, *mut InputIcons, i32, u8) -> i32;
+type GroupHash = unsafe extern "system" fn(*const c_char, usize) -> u32;
+type FindGroup = unsafe extern "system" fn(*mut c_void, u32) -> *const InputGroup;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct InputIcons {
+    ids: [u32; 6],
+    count: u32,
+    kind: u32,
+    prompt: u64,
+    mapping: u32,
+    flags: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputGroup { reserved: u32, hashes: [u32; 6], count: u32 }
+
+const _: () = assert!(size_of::<InputIcons>() == 0x30 && offset_of!(InputIcons, count) == 0x18 && offset_of!(InputIcons, flags) == 0x2c);
+const _: () = assert!(size_of::<InputGroup>() == 0x20 && offset_of!(InputGroup, count) == 0x1c);
+
+struct ActionTitle {
+    resolve_input: ResolveInput,
+    group_hash: GroupHash,
+    find_group: FindGroup,
+    manager: usize,
+}
+
 /// The title's own functions, set once before the pointer is replaced.
 struct Title {
     build_address: BuildAddress,
     assign_string: AssignString,
+    actions: Option<ActionTitle>,
 }
 
 static TITLE: OnceLock<Title> = OnceLock::new();
+static INPUT_SERVED: AtomicBool = AtomicBool::new(false);
+static PHOTO_ICON_SERVED: AtomicBool = AtomicBool::new(false);
+static PHONE_ICON_SERVED: AtomicBool = AtomicBool::new(false);
 
 /// Picks what one load of the icon movie shows: `None` for the title's own
 /// Xbox pictures.
@@ -226,6 +259,8 @@ fn kept() -> MutexGuard<'static, Kept> {
 pub enum Refused {
     #[error("the pointer does not lead to code of the image")]
     NotATitlePointer,
+    #[error("the input prompt resolver does not match this build")]
+    WrongInputResolver,
     #[error("the hook is already placed")]
     AlreadyPlaced,
     #[error(transparent)]
@@ -259,6 +294,22 @@ pub unsafe fn install(
     if image.code_address(builder_offset).is_err() {
         return Err(Refused::NotATitlePointer);
     }
+    let actions = if super::actions::configured() {
+        // SAFETY: this is a checked pointer slot of the identified image before title threads start.
+        let resolver = unsafe { image.read_pointer(offsets.input_resolver.0) }?;
+        let expected = image.code_address(offsets.input_resolver_target.0)?;
+        if resolver != expected { return Err(Refused::WrongInputResolver); }
+        let group_hash = image.code_address(offsets.group_hash.0)?;
+        let find_group = image.code_address(offsets.group_lookup.0)?;
+        // SAFETY: signatures and the group layout were checked against this build's input resolver and its callers.
+        Some(unsafe { ActionTitle {
+            resolve_input: std::mem::transmute::<usize, ResolveInput>(resolver),
+            group_hash: std::mem::transmute::<usize, GroupHash>(group_hash),
+            find_group: std::mem::transmute::<usize, FindGroup>(find_group),
+            manager: image.base() + offsets.input_manager as usize,
+        } })
+    } else { None };
+    let action_hook = actions.is_some();
     // SAFETY: both addresses are code of the build the offsets belong to,
     // checked to lie in its code sections, and the types are those
     // functions' arguments.
@@ -266,6 +317,7 @@ pub unsafe fn install(
         Title {
             build_address: std::mem::transmute::<usize, BuildAddress>(build_address),
             assign_string: std::mem::transmute::<usize, AssignString>(assign_string),
+            actions,
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
@@ -275,6 +327,16 @@ pub unsafe fn install(
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
+    if action_hook {
+        let hook: ResolveInput = resolve_input;
+        // SAFETY: the same startup-only vtable update as the movie hook.
+        if let Err(error) = unsafe { image.write_pointer(offsets.input_resolver.0, hook as usize) } {
+            // SAFETY: no title thread has started, so the first slot can be restored before returning the failure.
+            unsafe { image.write_pointer(slot, build_address) }?;
+            return Err(error.into());
+        }
+        tracing::info!("prompts: action-specific keyboard icon resolver installed; original controller icons retained");
+    }
     // Without the lookup hook, prompts follow the last device used only
     // from the icon movie's next load.
     let lookup = class_lookup as ClassLookup as usize;
@@ -292,6 +354,78 @@ pub unsafe fn install(
         LIVE_LINKAGE.store(true, Ordering::Release);
     }
     Ok(())
+}
+
+fn group_members(title: &ActionTitle, token: &[u8]) -> Option<Vec<u32>> {
+    let token = CString::new(token).ok()?;
+    // SAFETY: the hash helper receives a bounded token with the NUL its ACTION path expects.
+    let hash = unsafe { (title.group_hash)(token.as_ptr(), token.as_bytes().len()) };
+    if token.as_bytes().starts_with(b"INPUT") { return Some(vec![hash]); }
+    // SAFETY: this build's native getter locks the input manager while finding the group.
+    let group = unsafe { (title.find_group)(title.manager as *mut c_void, hash) };
+    if group.is_null() { return None; }
+    // SAFETY: native consumers copy this fixed-size group immediately after the same getter returns.
+    let group = unsafe { std::ptr::read_unaligned(group) };
+    let count = usize::try_from(group.count).ok()?;
+    (count > 0 && count <= 6).then(|| group.hashes[..count].to_vec())
+}
+
+unsafe fn write_input_icons(out: *mut InputIcons, ids: &[u32]) {
+    for (index, &id) in ids.iter().enumerate() {
+        // SAFETY: the caller supplies the native six-icon output record and a list bounded to that capacity.
+        unsafe { std::ptr::addr_of_mut!((*out).ids).cast::<u32>().add(index).write(id) };
+    }
+    // SAFETY: only the count is changed; native hold/mash/style/device metadata stays untouched.
+    unsafe { std::ptr::addr_of_mut!((*out).count).write(ids.len() as u32) };
+}
+
+extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length: usize, out: *mut InputIcons, style: i32, mode: u8) -> i32 {
+    let Some(title) = TITLE.get().and_then(|title| title.actions.as_ref()) else { return 0 };
+    // SAFETY: forward the UI service's original arguments before replacing any display-only icon IDs.
+    let original = unsafe { (title.resolve_input)(this, token, length, out, style, mode) };
+    if original <= 0 || out.is_null() { return original; }
+    // SAFETY: the successful original resolver initialised the output record.
+    let native = unsafe { std::ptr::read_unaligned(out) };
+    let Ok(count) = usize::try_from(native.count) else { return original };
+    if count > native.ids.len() { return original; }
+    let original_ids = &native.ids[..count];
+    let resolved = if !token.is_null() && !out.is_null() && length <= TEXT_BUFFER_BYTES {
+        // SAFETY: the UI caller owns this token for the duration of the resolver call and supplies its byte length.
+        let token = unsafe { std::slice::from_raw_parts(token.cast::<u8>(), length) };
+        super::actions::input_icons(token, |token| group_members(title, token))
+    } else { None };
+    let radar = super::actions::radar_location_original_icons(original_ids);
+    let vehicle_registration = super::actions::vehicle_registration_icons(original_ids);
+    let meditation = super::actions::meditation_original_icons(original_ids);
+    let ids = if let Some(ids) = meditation.or(vehicle_registration).or(radar).or(resolved) { ids } else {
+            if let Some(ids) = super::actions::minigame_trigger_original_icons(original_ids) {
+                ids
+            } else if let Some(ids) = super::actions::grapple_counter_original_icons(original_ids) {
+                ids
+            } else if let Some(ids) = super::actions::pool_placement_original_icons(original_ids) {
+                ids
+            } else if let Some(ids) = super::actions::gym_space_original_icons(original_ids) {
+                ids
+            } else if let Some(ids) = super::actions::phone_original_icons(original_ids) {
+                if !PHONE_ICON_SERVED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(original_icons = ?original_ids, icons = ?ids, "prompts: phone shoulder icons replaced with keyboard icons");
+                }
+                ids
+            } else if let Some(ids) = super::actions::vehicle_audio_original_icons(original_ids) {
+                ids
+            } else if let Some(ids) = super::actions::photo_original_icons(original_ids) {
+                if !PHOTO_ICON_SERVED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(original_icons = ?original_ids, icons = ?ids, "prompts: photo controller icons replaced with keyboard icons");
+                }
+                ids
+            } else { return original }
+    };
+    // SAFETY: the selector emits at most six icons, and the original resolver has initialised this output.
+    unsafe { write_input_icons(out, &ids) };
+    if !INPUT_SERVED.swap(true, Ordering::Relaxed) {
+        tracing::info!(icons = ?ids, "prompts: native UI selected action-specific keyboard keycaps");
+    }
+    ids.len() as i32
 }
 
 /// A movie in memory, as the title's address text names it:
@@ -522,7 +656,10 @@ fn combined(
             return base_movie;
         }
     }
-    let (movie, exported) = match with_alternates(base_movie, looks, link_originals) {
+    let symbol_base = if super::actions::configured() {
+        looks.iter().find(|(style, _)| *style == Some(Style::KeyCaps)).map_or(base_movie, |(_, movie)| *movie)
+    } else { base_movie };
+    let (movie, exported) = match with_alternates(symbol_base, looks, link_originals) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -647,6 +784,9 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // SAFETY: the title's own string assignment on the answer string, the
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
+    if super::actions::configured() {
+        super::actions::set_ready(kept().combined.iter().any(|entry| std::ptr::eq(entry.movie, movie)));
+    }
     log_choice(style);
 }
 
@@ -719,15 +859,34 @@ fn live_names() -> &'static [Box<[u8]>] {
 /// becomes that icon's live class, which shows every look, when every icon
 /// movie served exports it; the live icons' probe becomes the marker of the
 /// look picked now.
+fn trigger_look_index(style: Option<Style>, minigame: bool) -> usize {
+    match style {
+        Some(Style::KeyCaps) if !minigame => 0,
+        _ => look_index(style),
+    }
+}
+
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
+    if name == GYM_SPACE_LOOK_PROBE {
+        return Some(LOOK_MARKERS[trigger_look_index(pick(), super::actions::gym_space_active())]);
+    }
+    if name == TRIGGER_LOOK_PROBE {
+        return Some(LOOK_MARKERS[trigger_look_index(pick(), super::actions::minigame_trigger_active())]);
+    }
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
     let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
-    if exported & (1 << number) == 0 {
-        return None;
+    if exported & (1 << number) == 0 { return None; }
+    if super::actions::meditation_active() {
+        let index = match number { 35 => Some(0), 37 => Some(1), 16 => Some(2), 25 => Some(3), 17 => Some(4), 26 => Some(5), _ => None };
+        if let Some(index) = index {
+            static MEDITATION_NAMES: OnceLock<[Box<[u8]>; 6]> = OnceLock::new();
+            let names = MEDITATION_NAMES.get_or_init(|| [10009, 10010, 10011, 10012, 10013, 10014].map(|number| icon_class(LIVE_PLATFORM, number).into_boxed_slice()));
+            return Some(&names[index]);
+        }
     }
     live_names().get(usize::try_from(number).ok()?).map(|name| &**name)
 }
@@ -980,12 +1139,21 @@ mod tests {
     }
 
     #[test]
+    fn minigame_trigger_look_preserves_controller_and_other_scenes() {
+        assert_eq!(super::trigger_look_index(Some(Style::KeyCaps), true), 1);
+        assert_eq!(super::trigger_look_index(Some(Style::KeyCaps), false), 0);
+        assert_eq!(super::trigger_look_index(None, true), 0);
+        assert_eq!(super::trigger_look_index(Some(Style::PlayStation), true), 2);
+    }
+
+    #[test]
     fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_of_what_the_store_holds() {
         assert!(
             TITLE
                 .set(Title {
                     build_address,
                     assign_string,
+                    actions: None,
                 })
                 .is_ok()
         );
