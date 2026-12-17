@@ -246,18 +246,16 @@ pub extern "system" fn XDspSubmitCommand(
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
         {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
+            // SAFETY: the title supplies a readable, aligned mono block. Copy it
+            // before borrowing the output, which may overlap any part of it.
+            let input = unsafe { command.input.cast::<[f32; BLOCK_SIZE]>().read() };
+            // SAFETY: the title supplies a writable, aligned mono block for the
+            // command. No borrow of the guest input survives the copy.
+            let output = unsafe { std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE) };
             if reverb_enabled() {
-                conv.process(input, output, command.gains);
+                conv.process(&input, output, command.gains);
             } else {
-                dry_passthrough(input, output, command.gains);
+                dry_passthrough(&input, output, command.gains);
             }
         } else {
             let samples = (stream.frames * stream.channels) as usize;
@@ -401,6 +399,49 @@ mod tests {
 
     #[test]
     fn active_mono_convolution_runs_through_submit_command() {
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        submit_mono_block(input.as_ptr(), output.as_mut_ptr());
+
+        for (i, &sample) in output.iter().enumerate() {
+            let n = (BLOCK_SIZE + i) as f32;
+            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+            let expected = 2.0
+                * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
+                * IFFT_SCALE
+                * gain;
+            assert!(
+                (sample - expected).abs() < 1e-5,
+                "sample {i}: {sample} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_mono_buffers_match_disjoint_output() {
+        let mut input = [0.0; BLOCK_SIZE];
+        input[0] = 1.0;
+        input[BLOCK_SIZE - 1] = -0.5;
+        let mut reference = [0.0; BLOCK_SIZE];
+        submit_mono_block(input.as_ptr(), reference.as_mut_ptr());
+        assert!(reference.iter().any(|&sample| sample != 0.0));
+
+        for (src, dst) in [(0, 0), (0, 1), (1, 0)] {
+            let mut samples = [0.0; BLOCK_SIZE + 1];
+            samples[src..src + BLOCK_SIZE].copy_from_slice(&input);
+            let base = samples.as_mut_ptr();
+            submit_mono_block(base.wrapping_add(src), base.wrapping_add(dst));
+            assert_eq!(
+                samples[dst..dst + BLOCK_SIZE],
+                reference,
+                "input offset {src}, output offset {dst}"
+            );
+        }
+    }
+
+    // Each layout needs a fresh stream so the convolution history starts empty.
+    fn submit_mono_block(input: *const f32, output: *mut f32) {
         let mut dsp_mem = vec![0u8; 0x1_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -422,13 +463,10 @@ mod tests {
         let mut stream = std::ptr::null_mut();
         assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
 
-        let mut input = vec![0.0f32; BLOCK_SIZE];
-        input[0] = 1.0;
-        let mut output = vec![0.0f32; BLOCK_SIZE];
         let cmd = Command {
             gains: [0.25, 0.75],
-            input: input.as_ptr(),
-            output: output.as_mut_ptr(),
+            input,
+            output,
             reserved: 0,
         };
         let mut ticket = 0u32;
@@ -441,19 +479,6 @@ mod tests {
             (status.submitted, status.completed, status.result),
             (1, 1, S_OK)
         );
-
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
-            let expected = 2.0
-                * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
-                * IFFT_SCALE
-                * gain;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "sample {i}: {sample} vs {expected}"
-            );
-        }
 
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
