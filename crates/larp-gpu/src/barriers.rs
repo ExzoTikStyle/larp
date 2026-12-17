@@ -237,7 +237,7 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
 /// as written for the order between the host queues
-/// (`crate::host::HostList::stated`).
+/// (`crate::host::HostList::stated_batch`).
 fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
@@ -888,7 +888,7 @@ pub(crate) struct Read {
     /// Per texture barrier: its copy, whether the title may write it in
     /// the new layout (or the layer gives it zeros there), and whether a
     /// later list must start a new scope before naming it again
-    /// ([`crate::host::HostList::stated`]).
+    /// ([`crate::host::HostList::stated_batch`]).
     says: Vec<(usize, bool, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
@@ -1591,15 +1591,14 @@ fn after_full_state(
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated`). Whether an entry orders
+/// say of each texture (`HostList::stated_batch`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        // SAFETY: a plain query on a live list.
-        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        read.direct = list.is_direct;
         let after_full = list.after_full_barrier.load(std::sync::atomic::Ordering::Relaxed);
         self::read(count, groups, read, after_full);
         read.widen();
@@ -1625,9 +1624,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture, written, terminal);
-        }
+        list.stated_batch(&read.copies, &read.textures, &read.says);
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -1655,7 +1652,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             read.twins.iter().map(|t| t.0),
         );
         list.after_full_barrier.store(full, std::sync::atomic::Ordering::Relaxed);
-        // (The list holds the textures from here: `HostList::stated`.)
+        // (The list holds the textures from here: `HostList::stated_batch`.)
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
@@ -2177,7 +2174,7 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
                 },
             };
             // SAFETY: an open list, a live texture the list holds
-            // (`HostList::stated`) and a buffer that is never let go.
+            // (`HostList::stated_batch`) and a buffer that is never let go.
             unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
         }
     }
@@ -3093,6 +3090,19 @@ pub(crate) mod scope_hardware_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stated_batch_keeps_copy_indices_and_last_layout_in_recorded_order() {
+        let (list, _) = crate::host::pix_test_support::mock_host_list();
+        let copies = [crate::resource::copyback_tests::host_texture(), crate::resource::copyback_tests::host_texture()];
+        let textures = [ranged(2, WHOLE, 0, 8, 0), ranged(1, WHOLE, 0, 3, 0), tex(2, 0, 8, 7, 0)];
+        let says = [(1, true, false), (0, true, true), (1, false, true)];
+        list.stated_batch(&copies, &textures, &says);
+        assert_eq!(list.layout_now(&copies[0]), Some(3));
+        assert_eq!(list.layout_now(&copies[1]), Some(7));
+        assert_eq!(copies[1].layout_of(0), Some(0), "submission has not run yet");
+        assert_eq!(list.alias_write_epoch(&copies[0], &copies[1]).1, 1);
+    }
 
     fn buffer(sync: [u32; 2], access: [u32; 2]) -> BufferRecord {
         BufferRecord { sync, access, resource: 0x1000, offset: 0, size: u64::MAX }

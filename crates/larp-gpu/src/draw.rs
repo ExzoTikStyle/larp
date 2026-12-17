@@ -508,6 +508,7 @@ pub(crate) struct State {
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
     scratch: Scratch,
+    cursor: crate::host::ScratchCursor,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
     /// What the host list's vertex buffers and its index buffer were recorded
@@ -1536,9 +1537,9 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// place to its release; a vertex copy is not filled again after a bind).
 /// Keep the copy on the card unless the same unwritten piece supplies
 /// the whole view and the list has scratch memory for it.
-fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
+fn piece_constants(list: &HostList, cursor: &mut crate::host::ScratchCursor, address: u64, size: u32) -> Option<Constants> {
     let (buffer, offset) = copy_piece_constants(address, size, || {
-        let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+        let (buffer, offset, _, to) = cursor.view(list, u64::from(size))?;
         // SAFETY: the list owns these fresh scratch bytes until reset.
         let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
         Some(((buffer, offset), into))
@@ -1593,6 +1594,7 @@ enum Constants {
 /// when it is submitted (none without scratch memory).
 fn table_constants(
     list: &HostList,
+    cursor: &mut crate::host::ScratchCursor,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
     address: u64,
@@ -1636,7 +1638,7 @@ fn table_constants(
     // into the list's constants buffer, a copy between two transitions
     // behind a wait for every earlier store; or, inside a piece no program
     // writes, read on the CPU from its system copy.
-    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
+    let mut on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         let gpu = shadow.gpu(address);
         let reason = if !gpu.is_multiple_of(256) {
@@ -1648,7 +1650,7 @@ fn table_constants(
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(at) = piece_constants(list, address, size) {
+                if let Some(at) = piece_constants(list, cursor, address, size) {
                     crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
                     return Some(at);
                 }
@@ -1702,7 +1704,7 @@ fn table_constants(
         if crate::regions::touches_owned(address as usize, size as usize) {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
         }
-        let (buffer, offset, _, to) = list.scratch_view(len)?;
+        let (buffer, offset, _, to) = cursor.view(list, len)?;
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::CONSTANTS_FILLED, 1);
         Some((Constants::At(buffer.to_owned(), offset), to))
@@ -2985,9 +2987,9 @@ mod stale_taken_slot_tests {
         let list = host.new_list().expect("an open list");
         assert!(list.card_constants_at(&shadow, ADDRESS, CAPACITY).is_some());
         assert!(list.card_constants_at(&shadow, AT, 16).is_none());
-        assert!(table_constants(&list, &heap, &mut memo, AT, 16).is_none());
+        assert!(table_constants(&list, &mut Default::default(), &heap, &mut memo, AT, 16).is_none());
         assert_eq!(range.fill_reads(), 0, "no FillTable for a piece");
-        assert_eq!(root_view(&list, &mut memo, AT, 16), None);
+        assert_eq!(root_view(&list, &mut Default::default(), &mut memo, AT, 16), None);
         assert_eq!(range.fill_reads(), 0, "no FillRoot for a piece");
         assert_eq!(list.scratch_kept(), 0, "no fill destinations");
         list.close();
@@ -2999,11 +3001,11 @@ mod stale_taken_slot_tests {
         let (table, _) = mock_host_list();
         let (root, _) = mock_host_list();
         assert!(matches!(
-            table_constants(&table, &heap, &mut memo, base + 16, 16),
+            table_constants(&table, &mut Default::default(), &heap, &mut memo, base + 16, 16),
             Some(Constants::At(..))
         ));
         assert_eq!(range.fill_reads(), 1, "one ordinary table fill");
-        assert!(root_view(&root, &mut memo, base + 16, 16).is_some());
+        assert!(root_view(&root, &mut Default::default(), &mut memo, base + 16, 16).is_some());
         assert_eq!(range.fill_reads(), 2, "one more ordinary root fill");
         assert!(!table.untouched(), "ordinary memory needs FillTable");
         assert!(!root.untouched(), "ordinary memory needs FillRoot");
@@ -3524,7 +3526,13 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+fn root_view(
+    list: &HostList,
+    cursor: &mut crate::host::ScratchCursor,
+    memo: &mut Memo,
+    address: u64,
+    size: u64,
+) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -3556,7 +3564,9 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     } else {
         None
     };
-    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || list.scratch(len))
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || {
+        cursor.view(list, len).map(|(_, _, gpu, data)| (gpu, data))
+    })
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -4069,6 +4079,11 @@ impl State {
         }
     }
 
+    /// End the reservation before closing or handing off this host list.
+    pub(crate) fn flush_scratch(&mut self, list: &HostList) {
+        self.cursor.flush(list);
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         if !std::mem::take(&mut self.recycled_clean) {
             self.clear();
@@ -4153,6 +4168,7 @@ impl State {
             upload_blocks,
             part,
             scratch,
+            cursor,
             memo,
             input_vertex,
             input_index,
@@ -4224,6 +4240,7 @@ impl State {
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
+        *cursor = Default::default();
         memo.clear();
         *input_vertex = None;
         *input_index = None;
@@ -4252,7 +4269,7 @@ impl State {
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
+            let (buffer, offset, gpu, to) = self.cursor.view(list, block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
@@ -5489,7 +5506,7 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    let gpu = block.or_else(|| root_view(list, &mut self.cursor, &mut self.memo, address, size));
                     if gpu.is_none() {
                         // No host copy of the address, or no scratch memory for its bytes.
                         once!(
@@ -8010,8 +8027,8 @@ impl State {
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
         // (The chunk's buffer is lent for this call, not counted: the list
-        // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, to)) = list.scratch_words(n) else {
+        // holds the chunk until its reset, `crate::host::ScratchCursor::view`.)
+        let Some((buffer, offset, to)) = self.cursor.words(list, n) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -8241,7 +8258,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, &mut self.cursor, host, &mut self.memo, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -8754,7 +8771,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -8803,7 +8820,7 @@ impl State {
                 crate::regions::refused(crate::regions::Refused::Rects, from as usize, vertex_len as usize);
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(scratch_len) else {
+            let Some((_, _, gpu, to)) = self.cursor.view(list, scratch_len) else {
                 return false;
             };
             // SAFETY: the list owns the scratch allocation for all submissions.
