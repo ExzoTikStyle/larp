@@ -2836,8 +2836,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
-    // The compacted size when this copy compacts, read once (the card writes it), and the
-    // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
+    // Snapshot the source for placement. The map is not held over the
+    // title's arena entries ([`placed`]), so validate again before recording.
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
@@ -2852,33 +2852,39 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size))
+        (compact, (from.gpu, from.size, from.top))
     });
-    let Some((compact, size)) = sized else {
+    let Some((compact, source_layout)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
     };
+    let size = compact.unwrap_or(source_layout.1);
     // At the destination, in its block, when it fits the range the title gave it.
     let Some((placement, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         clear_destination(dest);
         return;
     };
     let block = placement.resource;
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
+    let done = crate::list::with_recording(list as crate::object::This, |l| {
+        let mut guard = map();
+        let m = guard.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
             gone(m, dest);
-            return;
+            return false;
         };
-        // (rebuilt to take updates since its size was read: not compacted, and too small a
-        // range for a clone)
-        if compact.is_some() && keeps_whole(from.updatable) {
+        // A replacement may need a larger destination or a different
+        // source interval. A compact destination cannot hold a full clone.
+        if (from.gpu, from.size, from.top) != source_layout
+            || (compact.is_some()
+                && (!from.compactable || keeps_whole(from.updatable) || from.compacted_size() != compact))
+        {
             gone(m, dest);
-            return;
+            return false;
         }
+        let from_size = from.size;
+        let from_lease = from.lease.clone();
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -2899,7 +2905,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
-            return;
+            return false;
         };
         let (resource, gpu) = (block, dest);
         // The copy's positions: the destination's own range again where it holds them, else a
@@ -2912,29 +2918,61 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
             gone(m, dest);
-            return;
+            return false;
         }
         let how = if compact.is_some() {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        l.keep(&from_resource);
+        l.keep(&resource);
+        keep_span(l, &from_span);
+        keep_span(l, &span);
+        put(
+            m,
+            dest,
+            Structure {
+                resource: resource.clone(),
+                gpu,
+                size,
+                lease: None,
+                span,
+                top,
+                updatable,
+                build_flags,
+                geom_sig,
+                holds,
+                range: range.clone(),
+                ranges,
+                compactable,
+                compacted,
+                updated,
+                indices: from_indices,
+            },
+        );
+        // Publish under the same lock as the source snapshot, as for builds.
+        // Retain both placements independently of subsequent map changes.
+        drop(guard);
+        if let Some(lease) = from_lease {
+            l.hold(Box::new(lease));
+        }
         let copy_positions = from_range.is_some() && range.is_some();
-        let (pre_targets, pre_len) = pre_copy_uav_targets(
+        let structures = [rt_interval(from_gpu, from_size), rt_interval(gpu, size)];
+        let positions = from_range.iter().chain(range.iter()).map(|r| pool_interval(&ready.copies, r));
+        let on_wine = crate::host::on_wine();
+        record_structure_copy_before_with_wine(
+            l,
             &from_resource,
             &resource,
-            copy_positions.then_some(&ready.copies.pool),
+            &ready.copies.pool,
+            copy_positions,
+            top,
+            structures.into_iter().chain(positions),
+            on_wine,
         );
-        let pre_barriers = pre_targets.map(uav_barrier_for);
-        l.note_rt_write();
-        l.noted_barrier();
-        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
-        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
-        // live while the list holds them.
-        unsafe {
-            l4.ResourceBarrier(&pre_barriers[..pre_len]);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
-        }
+        // SAFETY: both structures and their backing are retained on the open list.
+        unsafe { l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how) };
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
@@ -2949,44 +2987,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
-            state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
-        unsafe {
-            if copy_positions {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies.pool)]);
-            } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
-            }
-        }
-        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
-        l.keep(&from_resource);
-        l.keep(&resource);
-        keep_span(l, &from_span);
-        keep_span(l, &span);
-        put(
-            m,
-            dest,
-            Structure {
-                resource,
-                gpu,
-                size,
-                lease: None,
-                span,
-                top,
-                updatable,
-                build_flags,
-                geom_sig,
-                holds,
-                range,
-                ranges,
-                compactable,
-                compacted,
-                updated,
-                indices: from_indices,
-            },
-        );
+        record_structure_copy_after_with_wine(l, &resource, &ready.copies.pool, copy_positions, on_wine);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -3001,6 +3004,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 m.insert(dest, Made { how: format!("copied from {source:#x}"), geometries });
             });
         }
+        from_range.is_some() && range.is_some()
     });
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
@@ -3669,7 +3673,7 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+    let done = crate::list::with_recording(list as crate::object::This, |l| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
@@ -3677,10 +3681,7 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
         for run in build_runs(&mut jobs) {
             passes |= record_jobs(ready, l, run, rehydrate);
         }
-        if passes {
-            // Our passes set the compute root signature and pipeline.
-            state.host_compute_lost();
-        }
+        passes
     });
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
@@ -3827,6 +3828,24 @@ fn post_slot<T: Clone>(post: Option<&T>, sizes: bool, slots: &mut u32) -> Option
     })
 }
 
+// The dispatches write separate output buffers, disjoint pool allocations
+// and one atomic counter. Reusing an array in place still needs ordering.
+fn instance_barrier(previous: impl DoubleEndedIterator<Item = u64> + ExactSizeIterator, array: u64) -> bool {
+    // Start each group with a global instance wait. Only the arrays in
+    // this group can still have outstanding writes.
+    let pending = previous.len() % crate::barriers::MAX_RT_RANGES;
+    pending == 0 || previous.rev().take(pending).any(|at| at == array)
+}
+
+// An unrepresentable interval must conflict with every later batch.
+fn rt_interval(start: u64, bytes: u64) -> (u64, u64) {
+    start.checked_add(bytes.max(1)).map_or((0, u64::MAX), |end| (start, end))
+}
+
+fn pool_interval(copies: &Copies, range: &Range) -> (u64, u64) {
+    copies.gpu.checked_add(range.at).map_or((0, u64::MAX), |start| rt_interval(start, range.len))
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
@@ -3890,6 +3909,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         (unsafe { o.GetGPUVirtualAddress() }, 0u64)
     });
     if jobs.iter().any(|j| j.cached.is_none() && !j.decodes.is_empty()) {
+        crate::barriers::flush(l);
         ready.decode.bind(l);
         passes = true;
     }
@@ -3908,6 +3928,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     }
     if let Some((base, at)) = call.as_mut() {
         if jobs.iter().any(|j| !j.positions.is_empty()) {
+            crate::barriers::flush(l);
             ready.positions.bind(l);
             passes = true;
         }
@@ -3931,8 +3952,15 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     written.extend(out.into_iter().chain(kept_out));
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    struct InstanceTable {
+        buffer: ID3D12Resource,
+        holds: Arc<Holds>,
+        ranges: Arc<Vec<Arc<Range>>>,
+        array: u64,
+    }
+    let rt_mode = RtBarrierMode::for_list(l);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    flush_before_tlas_instances(l, jobs.iter().any(|j| j.top));
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3976,21 +4004,27 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array and counts may be written again in place: order writes into
-            // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+            record_instance_pre_barrier(
+                l,
+                tables.iter().map(|(_, t)| t.array),
+                array.at,
+                &ready.copies.pool,
+                &ready.counts,
+            );
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, (out.clone(), holds, ranges)));
+        tables.push((k, InstanceTable { buffer: out.clone(), holds, ranges, array: array.at }));
         written.push(out);
     }
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.copies.pool));
-        barriers.push(uav_barrier_for(&ready.counts));
+        if rt_mode == RtBarrierMode::Legacy || !tables.is_empty() {
+            barriers.push(uav_barrier_for(&ready.copies.pool));
+            barriers.push(uav_barrier_for(&ready.counts));
+        }
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
@@ -4036,7 +4070,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 continue;
             }
             // SAFETY: the instance table owns a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
+            let instance_descs = instances.map_or(0, |t| unsafe { t.buffer.GetGPUVirtualAddress() });
             let info = job.info;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -4113,6 +4147,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                             map().as_mut().and_then(|m| gone(m, job.dest));
                             continue 'jobs;
                         };
+                        crate::barriers::flush(l);
                         ready.decode.bind(l);
                         // SAFETY: out is a live UAV buffer sized for every decode in this job.
                         let mut output = (unsafe { out.GetGPUVirtualAddress() }, 0);
@@ -4186,11 +4221,11 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             if let Some(lease) = &lease {
                 l.hold(Box::new(lease.clone()));
             }
-            let holds = instances.map(|t| t.1.clone());
+            let holds = instances.map(|t| t.holds.clone());
             if let Some(h) = &holds {
                 keep_holds(l, h);
             }
-            let ranges = instances.map(|t| t.2.clone());
+            let ranges = instances.map(|t| t.ranges.clone());
             if let Some(r) = &ranges {
                 l.hold(Box::new(r.clone()));
             }
@@ -4344,15 +4379,24 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    for ((desc, _, _), &(at, _, _)) in descs.iter_mut().zip(&scratch_at) {
+        desc.ScratchAccelerationStructureData = match at {
+            Ok(title) => title,
+            Err(offset) => base + offset,
+        };
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    // build_runs splits at level changes. Updates read their destination
+    // in place, and the positions dispatch writes a separate pool range.
+    let ranges = descs.iter().zip(&scratch_at).flat_map(|((desc, _, _), &(_, need, size))| {
+        [rt_interval(desc.ScratchAccelerationStructureData, need), rt_interval(desc.DestAccelerationStructureData, size)]
+    });
+    let positions = writes.iter().map(|(_, r)| pool_interval(&ready.copies, r));
+    record_build_pre_barriers(
+        l,
+        post.as_ref().map(|p| &p.resource),
+        !tops.is_empty(),
+        ranges.chain(positions),
+    );
     l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -4372,24 +4416,18 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Track scratch and destination intervals written since the last UAV barrier in this
+        // Track scratch and destination intervals written since the last barrier in this
         // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
-        // target overlapping destinations), insert a UAV barrier so back-to-back AS builds do not
+        // target overlapping destinations), insert a barrier so back-to-back AS builds do not
         // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
-        for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
-            let s_addr = match at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
-            let s_range = (s_addr, s_addr.saturating_add(need));
-            let d_addr = desc.DestAccelerationStructureData;
-            let d_range = (d_addr, d_addr.saturating_add(dest_size));
-            if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
-                l4.ResourceBarrier(&[uav_barrier()]);
+        for ((desc, _, slot), &(_, need, dest_size)) in descs.iter().zip(&scratch_at) {
+            let scratch = build_batch_range(rt_mode, desc.ScratchAccelerationStructureData, need);
+            let dest = build_batch_range(rt_mode, desc.DestAccelerationStructureData, dest_size);
+            if batch_needs_barrier(rt_mode, &mut active_scratch, &mut active_dest, scratch, dest) {
+                record_build_overlap_barrier(l);
             }
-            desc.ScratchAccelerationStructureData = s_addr;
             let info = slot
                 .filter(|_| !sized_here(true, desc.Inputs.Flags.0 as u32, keeps_whole))
                 .map(
@@ -4401,7 +4439,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 );
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        record_build_post_barrier(l);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -4575,9 +4613,9 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; `record_jobs` already ended the build passes
-        // on this list with a UAV barrier, so only the post-build resource transition
-        // to copy source is needed here.
+        crate::barriers::flush(l);
+        // SAFETY: the build writes are ordered on this open list and the
+        // post-build resource is still in unordered access.
         unsafe {
             l.list.ResourceBarrier(&[transition(
                 &post.resource,
@@ -4749,6 +4787,14 @@ fn arrays_end(at: u64, len: u64) {
 /// one at another place (counted: must be 0; a list recorded before then reads the old one,
 /// which is short of the new structure's instances). `None` when the pool has no room
 /// (counted): only an empty top level can still build.
+/// Flush any pending RT batch once before a TLAS pass (including an empty TLAS
+/// whose `instance_array` is prepared even when `job.instances` is `None`).
+fn flush_before_tlas_instances(l: &crate::host::HostList, has_top: bool) {
+    if has_top {
+        crate::barriers::flush(l);
+    }
+}
+
 fn instance_array(job: &Job) -> Option<Arc<Range>> {
     let len = u64::from(job.count) * 4;
     if let Some(r) = arrays().get(&job.dest).filter(|r| r.len >= len) {
@@ -4873,29 +4919,62 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RtBarrierMode {
+    Legacy,
+    Deferred,
+}
+
+impl RtBarrierMode {
+    #[inline]
+    fn for_list(list: &HostList) -> Self {
+        if list.pending_barriers.is_enabled() { Self::Deferred } else { Self::Legacy }
+    }
+}
+
 #[inline]
-fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
+fn build_batch_range(mode: RtBarrierMode, addr: u64, bytes: u64) -> (u64, u64) {
+    match mode {
+        RtBarrierMode::Legacy => (addr, addr.saturating_add(bytes)),
+        RtBarrierMode::Deferred => rt_interval(addr, bytes),
+    }
+}
+
+/// Whether two half-open GPU address ranges share at least one byte.
+#[inline]
+pub(crate) fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
     a0 < b1 && b0 < a1
 }
 
-/// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
-/// destination interval written since the previous UAV barrier, resetting the active sets to this
-/// build so callers emit a `uav_barrier()` before recording it.
+/// Order the next build on overlap (and in [`RtBarrierMode::Deferred`], across scratch/dest
+/// cross-overlap or when the active ranges fill the scan budget). The new build starts the next group.
 fn batch_needs_barrier(
+    mode: RtBarrierMode,
     active_scratch: &mut Vec<(u64, u64)>,
     active_dest: &mut Vec<(u64, u64)>,
     scratch: (u64, u64),
     dest: (u64, u64),
 ) -> bool {
-    let overlaps = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
-        || active_dest.iter().any(|&r| ranges_overlap(dest, r));
-    if overlaps {
+    let needs_barrier = match mode {
+        RtBarrierMode::Legacy => {
+            active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
+                || active_dest.iter().any(|&r| ranges_overlap(dest, r))
+        }
+        RtBarrierMode::Deferred => {
+            active_scratch.len() + active_dest.len() >= crate::barriers::MAX_RT_RANGES
+                || active_scratch
+                    .iter()
+                    .chain(active_dest.iter())
+                    .any(|&r| ranges_overlap(scratch, r) || ranges_overlap(dest, r))
+        }
+    };
+    if needs_barrier {
         active_scratch.clear();
         active_dest.clear();
     }
     active_scratch.push(scratch);
     active_dest.push(dest);
-    overlaps
+    needs_barrier
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -5059,9 +5138,148 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 /// faulted the card (an MMU fault at an address never mapped) until a barrier
 /// named the copy stage. On Windows the UAV barriers are enough, and nothing
 /// is recorded.
-fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
-    if crate::host::on_wine() {
+fn structure_copy_wait_if(l: &HostList, wait: crate::barriers::Wait, on_wine: bool) {
+    if on_wine {
         crate::barriers::wait(l, wait);
+    }
+}
+
+fn record_structure_copy_before_with_wine(
+    l: &HostList,
+    from_resource: &ID3D12Resource,
+    dest_resource: &ID3D12Resource,
+    pool: &ID3D12Resource,
+    copy_positions: bool,
+    top: bool,
+    ranges: impl Iterator<Item = (u64, u64)> + Clone,
+    on_wine: bool,
+) {
+    l.note_rt_write();
+    match RtBarrierMode::for_list(l) {
+        RtBarrierMode::Legacy => {
+            l.noted_barrier();
+            structure_copy_wait_if(l, crate::barriers::Wait::StructureCopyBefore, on_wine);
+            let (pre_targets, pre_len) =
+                pre_copy_uav_targets(from_resource, dest_resource, copy_positions.then_some(pool));
+            let pre_barriers = pre_targets.map(uav_barrier_for);
+            // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+            // live while the list holds them.
+            unsafe { l.list.ResourceBarrier(&pre_barriers[..pre_len]) };
+        }
+        RtBarrierMode::Deferred => {
+            crate::barriers::begin_rt(l, top, ranges);
+        }
+    }
+}
+
+fn record_structure_copy_after_with_wine(
+    l: &HostList,
+    dest_resource: &ID3D12Resource,
+    pool: &ID3D12Resource,
+    copy_positions: bool,
+    on_wine: bool,
+) {
+    match RtBarrierMode::for_list(l) {
+        RtBarrierMode::Legacy => {
+            // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
+            unsafe {
+                if copy_positions {
+                    l.list.ResourceBarrier(&[uav_barrier_for(dest_resource), uav_barrier_for(pool)]);
+                } else {
+                    l.list.ResourceBarrier(&[uav_barrier_for(dest_resource)]);
+                }
+            }
+            structure_copy_wait_if(l, crate::barriers::Wait::StructureCopyAfter, on_wine);
+        }
+        RtBarrierMode::Deferred => {
+            // vkd3d-proton needs explicit copy-stage ordering, even between
+            // adjacent copies. The enhanced post barrier names COPY_RTAS.
+            if on_wine {
+                crate::barriers::flush(l);
+            }
+        }
+    }
+}
+
+fn record_instance_pre_barrier(
+    l: &HostList,
+    previous: impl DoubleEndedIterator<Item = u64> + ExactSizeIterator,
+    array: u64,
+    pool: &ID3D12Resource,
+    counts: &ID3D12Resource,
+) {
+    match RtBarrierMode::for_list(l) {
+        RtBarrierMode::Legacy => {
+            // The array and counts may be written again in place: order writes into
+            // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
+            // SAFETY: an open list and live process-lifetime pool and counts buffers.
+            unsafe {
+                l.list.ResourceBarrier(&[uav_barrier_for(pool), uav_barrier_for(counts)]);
+            }
+        }
+        RtBarrierMode::Deferred => {
+            if instance_barrier(previous, array) {
+                crate::barriers::instance_wait(l);
+            }
+        }
+    }
+}
+
+fn record_build_pre_barriers(
+    l: &HostList,
+    post_resource: Option<&ID3D12Resource>,
+    top: bool,
+    ranges: impl Iterator<Item = (u64, u64)> + Clone,
+) {
+    match RtBarrierMode::for_list(l) {
+        RtBarrierMode::Legacy => {
+            // One barrier for the builds and the copies of the positions: both read what shaders
+            // wrote earlier on this list (skinned vertices), and a copy written again in place may
+            // have been read by a dispatch before it.
+            let mut before = Vec::with_capacity(1 + usize::from(post_resource.is_some()));
+            before.push(uav_barrier());
+            if let Some(res) = post_resource {
+                before.push(transition(
+                    res,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+            // SAFETY: an open list; any post-build buffer is new, in the common state.
+            unsafe { l.list.ResourceBarrier(&before) };
+        }
+        RtBarrierMode::Deferred => {
+            if let Some(res) = post_resource {
+                crate::barriers::flush(l);
+                let barrier = transition(
+                    res,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                // SAFETY: the post-build buffer is new, in the common state.
+                unsafe { l.list.ResourceBarrier(&[barrier]) };
+            }
+            crate::barriers::begin_rt(l, top, ranges);
+        }
+    }
+}
+
+fn record_build_overlap_barrier(l: &HostList) {
+    match RtBarrierMode::for_list(l) {
+        RtBarrierMode::Legacy => {
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        }
+        RtBarrierMode::Deferred => {
+            crate::barriers::rt_before(l);
+        }
+    }
+}
+
+fn record_build_post_barrier(l: &HostList) {
+    if RtBarrierMode::for_list(l) == RtBarrierMode::Legacy {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
     }
 }
 
@@ -7448,30 +7666,160 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
-        use super::batch_needs_barrier;
+    fn instance_barrier_once_for_distinct_arrays_and_again_on_reuse() {
+        let arrays = [100, 200, 300, 400, 500, 300];
+        let waits: Vec<_> = arrays.iter().enumerate().filter_map(|(i, &at)| {
+            super::instance_barrier(arrays[..i].iter().copied(), at).then_some(i)
+        }).collect();
+        assert_eq!(waits, [0, 5]);
+    }
+
+    #[test]
+    fn distinct_instance_arrays_wait_at_the_scan_limit() {
+        let limit = crate::barriers::MAX_RT_RANGES;
+        let arrays: Vec<_> = (0..=limit as u64).collect();
+        let waits: Vec<_> = arrays.iter().enumerate().filter_map(|(i, &at)| {
+            super::instance_barrier(arrays[..i].iter().copied(), at).then_some(i)
+        }).collect();
+        assert_eq!(waits, [0, limit]);
+        assert!(super::instance_barrier(arrays.iter().copied(), arrays[limit]));
+        assert!(!super::instance_barrier(arrays.iter().copied(), arrays[0]));
+    }
+
+    #[test]
+    fn disjoint_builds_reset_both_range_sets_at_the_scan_limit() {
+        use super::{RtBarrierMode, batch_needs_barrier};
+        let mut scratch = Vec::new();
+        let mut dest = Vec::new();
+        let builds = crate::barriers::MAX_RT_RANGES as u64 / 2;
+        for i in 0..=builds {
+            let at = 2 * i;
+            let wait = batch_needs_barrier(
+                RtBarrierMode::Deferred,
+                &mut scratch,
+                &mut dest,
+                (at, at + 1),
+                (at + 1, at + 2),
+            );
+            assert_eq!(wait, i == builds, "build {i}");
+        }
+        assert_eq!(scratch.len(), 1);
+        assert_eq!(dest.len(), 1);
+    }
+
+    #[test]
+    fn batch_needs_barrier_on_scratch_or_dest_overlap() {
+        use super::{RtBarrierMode, batch_needs_barrier};
 
         let mut scratch = Vec::new();
         let mut dest = Vec::new();
 
         // Disjoint scratch and destination ranges emit zero barriers.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000)));
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000)));
+        assert!(!batch_needs_barrier(
+            RtBarrierMode::Deferred,
+            &mut scratch,
+            &mut dest,
+            (0x1000, 0x2000),
+            (0x10000, 0x11000),
+        ));
+        assert!(!batch_needs_barrier(
+            RtBarrierMode::Deferred,
+            &mut scratch,
+            &mut dest,
+            (0x2000, 0x3000),
+            (0x11000, 0x12000),
+        ));
         assert_eq!(scratch.len(), 2);
         assert_eq!(dest.len(), 2);
 
         // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000)));
+        assert!(batch_needs_barrier(
+            RtBarrierMode::Deferred,
+            &mut scratch,
+            &mut dest,
+            (0x1800, 0x2800),
+            (0x12000, 0x13000),
+        ));
         assert_eq!(scratch, vec![(0x1800, 0x2800)]);
         assert_eq!(dest, vec![(0x12000, 0x13000)]);
 
         // Previous ranges before the barrier no longer collide.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000)));
+        assert!(!batch_needs_barrier(
+            RtBarrierMode::Deferred,
+            &mut scratch,
+            &mut dest,
+            (0x1000, 0x1800),
+            (0x10000, 0x11000),
+        ));
 
         // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800)));
+        assert!(batch_needs_barrier(
+            RtBarrierMode::Deferred,
+            &mut scratch,
+            &mut dest,
+            (0x4000, 0x5000),
+            (0x12800, 0x13800),
+        ));
         assert_eq!(scratch, vec![(0x4000, 0x5000)]);
         assert_eq!(dest, vec![(0x12800, 0x13800)]);
+    }
+
+    #[test]
+    fn batch_needs_barrier_legacy_matches_main_without_cross_check_or_range_cap() {
+        use super::{RtBarrierMode, batch_needs_barrier, build_batch_range};
+
+        let mut scratch = Vec::new();
+        let mut dest = Vec::new();
+        let limit_builds = crate::barriers::MAX_RT_RANGES;
+        for i in 0..=limit_builds as u64 {
+            // Put each build's destination at the prior build's scratch interval to prove Legacy
+            // checks scratch-vs-scratch and dest-vs-dest independently, with no 64-range reset.
+            let s = (0x1_0000 + i * 0x100, 0x1_0000 + (i + 1) * 0x100);
+            let d = if i == 0 {
+                (0x2_0000, 0x2_0100)
+            } else {
+                (0x1_0000 + (i - 1) * 0x100, 0x1_0000 + i * 0x100)
+            };
+            assert!(!batch_needs_barrier(RtBarrierMode::Legacy, &mut scratch, &mut dest, s, d));
+        }
+        assert_eq!(scratch.len(), limit_builds + 1);
+        assert_eq!(dest.len(), limit_builds + 1);
+
+        // Scratch overlap and destination overlap still trigger barriers and reset active sets.
+        assert!(batch_needs_barrier(
+            RtBarrierMode::Legacy,
+            &mut scratch,
+            &mut dest,
+            (0x1_0080, 0x1_0180),
+            (0x3_0000, 0x3_0100),
+        ));
+        assert_eq!(scratch, vec![(0x1_0080, 0x1_0180)]);
+        assert_eq!(dest, vec![(0x3_0000, 0x3_0100)]);
+
+        assert!(batch_needs_barrier(
+            RtBarrierMode::Legacy,
+            &mut scratch,
+            &mut dest,
+            (0x4_0000, 0x4_0100),
+            (0x3_0080, 0x3_0180),
+        ));
+        assert_eq!(scratch, vec![(0x4_0000, 0x4_0100)]);
+        assert_eq!(dest, vec![(0x3_0080, 0x3_0180)]);
+
+        // Deferred mode still treats scratch-vs-dest cross overlap as requiring a barrier.
+        let mut d_scratch = vec![(0x1_0000, 0x1_0100)];
+        let mut d_dest = vec![(0x2_0000, 0x2_0100)];
+        assert!(batch_needs_barrier(
+            RtBarrierMode::Deferred,
+            &mut d_scratch,
+            &mut d_dest,
+            (0x3_0000, 0x3_0100),
+            (0x1_0000, 0x1_0100),
+        ));
+
+        // Zero-byte intervals match main `(addr, addr)` on Legacy and 1-byte sentinel on Deferred.
+        assert_eq!(build_batch_range(RtBarrierMode::Legacy, 0x5000, 0), (0x5000, 0x5000));
+        assert_eq!(build_batch_range(RtBarrierMode::Deferred, 0x5000, 0), (0x5000, 0x5001));
     }
 
     fn compacted_job() -> super::Job {
@@ -8036,6 +8384,12 @@ mod live_parts_tests {
     }
 
     #[test]
+    fn structure_ranges_are_half_open_and_overflow_conflicts_with_everything() {
+        assert_eq!(super::rt_interval(128, 256), (128, 384));
+        assert_eq!(super::rt_interval(u64::MAX - 4, 8), (0, u64::MAX));
+    }
+
+    #[test]
     fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
         use super::pre_copy_uav_targets;
 
@@ -8190,6 +8544,344 @@ mod give_sizes_barrier_tests {
         assert_eq!(calls, 256);
         let expected: Vec<usize> = (0..256).map(|k| k * 10).collect();
         assert_eq!(barriers.as_slice(), expected.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod tlas_flush_tests {
+    use super::flush_before_tlas_instances;
+    use crate::barriers::begin_rt;
+    use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+
+    #[test]
+    fn tlas_pass_flushes_pending_rt_before_first_job_and_blas_defers_it() {
+        let (off_list, off_log) = mock_host_list();
+        assert!(!off_list.pending_barriers.is_enabled());
+        begin_rt(&off_list, false, [(10, 20)].into_iter());
+        flush_before_tlas_instances(&off_list, true);
+        assert!(off_log.ops.lock().unwrap().is_empty());
+        off_list.close();
+        off_log.assert_no_failures();
+        assert_eq!(off_log.ops.lock().unwrap().as_slice(), &[MockListPixOp::Close]);
+
+        let (mut top_list, top_log) = mock_host_list();
+        top_list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        begin_rt(&top_list, false, [(10, 20)].into_iter());
+        assert_eq!(top_log.ops.lock().unwrap().len(), 1);
+        flush_before_tlas_instances(&top_list, true);
+        assert_eq!(top_log.ops.lock().unwrap().len(), 2);
+        top_list.close();
+        top_log.assert_no_failures();
+        assert_eq!(top_log.ops.lock().unwrap().len(), 3);
+        assert_eq!(top_log.ops.lock().unwrap()[2], MockListPixOp::Close);
+
+        let (mut blas_list, blas_log) = mock_host_list();
+        blas_list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        begin_rt(&blas_list, false, [(10, 20)].into_iter());
+        assert_eq!(blas_log.ops.lock().unwrap().len(), 1);
+        flush_before_tlas_instances(&blas_list, false);
+        assert_eq!(blas_log.ops.lock().unwrap().len(), 1);
+        blas_list.close();
+        blas_log.assert_no_failures();
+        assert_eq!(blas_log.ops.lock().unwrap().len(), 3);
+        assert_eq!(blas_log.ops.lock().unwrap()[2], MockListPixOp::Close);
+    }
+}
+
+#[cfg(test)]
+mod rt_barrier_mode_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+
+    use super::{
+        record_build_overlap_barrier, record_build_post_barrier, record_build_pre_barriers,
+        record_instance_pre_barrier, record_structure_copy_after_with_wine,
+        record_structure_copy_before_with_wine,
+    };
+    use crate::host::pix_test_support::{MockListPixOp, mock_host_list, mock_resource};
+
+    #[test]
+    fn build_run_barriers_off_uses_legacy_uav_and_on_uses_enhanced_deferred() {
+        let post = mock_resource();
+        let post_ptr = post.as_raw() as usize;
+
+        // Default OFF: exact main legacy global UAV barriers + COMMON->UAV transition, no enhanced barriers.
+        let (off_list, off_log) = mock_host_list();
+        assert!(!off_list.pending_barriers.is_enabled());
+        record_build_pre_barriers(&off_list, Some(&post), false, [(0x1000, 0x2000)].into_iter());
+        record_build_overlap_barrier(&off_list);
+        record_build_post_barrier(&off_list);
+        off_list.close();
+        off_log.assert_no_failures();
+        assert_eq!(
+            off_log.ops.lock().unwrap().as_slice(),
+            &[
+                MockListPixOp::UavBarrier(0),
+                MockListPixOp::Transition(
+                    post_ptr,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0,
+                ),
+                MockListPixOp::UavBarrier(0),
+                MockListPixOp::UavBarrier(0),
+                MockListPixOp::Close,
+            ]
+        );
+
+        // Opt-in ON: enhanced rt_before on entry and overlap, and deferred rt_post_global at close.
+        let (mut on_list, on_log) = mock_host_list();
+        on_list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        record_build_pre_barriers(&on_list, Some(&post), false, [(0x1000, 0x2000)].into_iter());
+        record_build_overlap_barrier(&on_list);
+        record_build_post_barrier(&on_list);
+        assert_eq!(on_log.ops.lock().unwrap().len(), 3);
+        on_list.close();
+        on_log.assert_no_failures();
+        let ops = on_log.ops.lock().unwrap();
+        assert_eq!(ops.len(), 5);
+        assert_eq!(
+            ops[0],
+            MockListPixOp::Transition(
+                post_ptr,
+                D3D12_RESOURCE_STATE_COMMON.0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0,
+            )
+        );
+        assert!(matches!(ops[1], MockListPixOp::Global(_)));
+        assert_eq!(ops[2], ops[1]);
+        assert!(matches!(ops[3], MockListPixOp::Global(_)));
+        assert_ne!(ops[3], ops[1]);
+        assert_eq!(ops[4], MockListPixOp::Close);
+    }
+
+    #[test]
+    fn instance_array_barriers_off_emits_pool_and_counts_uav_every_dispatch_and_on_batches_instance_wait() {
+        let pool = mock_resource();
+        let counts = mock_resource();
+        let pool_ptr = pool.as_raw() as usize;
+        let counts_ptr = counts.as_raw() as usize;
+
+        // Default OFF: targeted [pool, counts] UAV barrier before every instance dispatch.
+        let (off_list, off_log) = mock_host_list();
+        let arrays = [100u64, 200, 100];
+        for (i, &at) in arrays.iter().enumerate() {
+            record_instance_pre_barrier(&off_list, arrays[..i].iter().copied(), at, &pool, &counts);
+        }
+        off_list.close();
+        off_log.assert_no_failures();
+        assert_eq!(
+            off_log.ops.lock().unwrap().as_slice(),
+            &[
+                MockListPixOp::UavBarrier(pool_ptr),
+                MockListPixOp::UavBarrier(counts_ptr),
+                MockListPixOp::UavBarrier(pool_ptr),
+                MockListPixOp::UavBarrier(counts_ptr),
+                MockListPixOp::UavBarrier(pool_ptr),
+                MockListPixOp::UavBarrier(counts_ptr),
+                MockListPixOp::Close,
+            ]
+        );
+
+        // Opt-in ON: compute global instance_wait only at group start, array repeat, and 64-array boundary.
+        let (mut on_list, on_log) = mock_host_list();
+        on_list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        let limit = crate::barriers::MAX_RT_RANGES;
+        let mut seq: Vec<u64> = (0..limit as u64).collect();
+        seq.push(5); // repeats an array in the first 64-array group
+        seq.push(999); // crosses the 64-array group boundary (previous.len() == 65 -> wait after next reset)
+        for (i, &at) in seq.iter().enumerate() {
+            record_instance_pre_barrier(&on_list, seq[..i].iter().copied(), at, &pool, &counts);
+        }
+        on_list.close();
+        on_log.assert_no_failures();
+        let ops = on_log.ops.lock().unwrap();
+        let expected_wait = MockListPixOp::Global(crate::barriers::Global {
+            sync: [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32; 2],
+            access: [
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                (D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS).0 as u32,
+            ],
+        });
+        // Waits fire at index 0 (first dispatch), index `limit` (repeat of 5? No: limit is index 64 -> 64 % 64 == 0,
+        // wait at i=0, i=limit (64) where seq[64]=5 repeats 5 AND i % 64 == 0). Use non-aligned repeat to verify both.
+        assert_eq!(ops.as_slice(), &[expected_wait.clone(), expected_wait, MockListPixOp::Close]);
+
+        let (mut on_repeat_list, on_repeat_log) = mock_host_list();
+        on_repeat_list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        let seq_repeat = [10u64, 20, 30, 20, 40];
+        for (i, &at) in seq_repeat.iter().enumerate() {
+            record_instance_pre_barrier(
+                &on_repeat_list,
+                seq_repeat[..i].iter().copied(),
+                at,
+                &pool,
+                &counts,
+            );
+        }
+        on_repeat_list.close();
+        on_repeat_log.assert_no_failures();
+        let repeat_ops = on_repeat_log.ops.lock().unwrap();
+        assert_eq!(repeat_ops.len(), 3, "expected waits only at index 0 and repeat index 3: {repeat_ops:?}");
+    }
+
+    #[test]
+    fn structure_copy_barriers_off_uses_legacy_uav_and_wine_only_waits_and_on_uses_enhanced() {
+        let from = mock_resource();
+        let dest = mock_resource();
+        let pool = mock_resource();
+        let from_ptr = from.as_raw() as usize;
+        let dest_ptr = dest.as_raw() as usize;
+        let pool_ptr = pool.as_raw() as usize;
+
+        // 1. Default OFF + Windows: targeted legacy UAV barriers only (deduplicating from==dest when equal).
+        let (off_win, off_win_log) = mock_host_list();
+        record_structure_copy_before_with_wine(
+            &off_win,
+            &from,
+            &dest,
+            &pool,
+            true,
+            false,
+            [(0x1000, 0x1100)].into_iter(),
+            false,
+        );
+        record_structure_copy_after_with_wine(&off_win, &dest, &pool, true, false);
+        record_structure_copy_before_with_wine(
+            &off_win,
+            &from,
+            &from,
+            &pool,
+            false,
+            false,
+            [(0x2000, 0x2100)].into_iter(),
+            false,
+        );
+        record_structure_copy_after_with_wine(&off_win, &from, &pool, false, false);
+        off_win.close();
+        off_win_log.assert_no_failures();
+        assert_eq!(
+            off_win_log.ops.lock().unwrap().as_slice(),
+            &[
+                MockListPixOp::UavBarrier(from_ptr),
+                MockListPixOp::UavBarrier(dest_ptr),
+                MockListPixOp::UavBarrier(pool_ptr),
+                MockListPixOp::UavBarrier(dest_ptr),
+                MockListPixOp::UavBarrier(pool_ptr),
+                MockListPixOp::UavBarrier(from_ptr),
+                MockListPixOp::UavBarrier(from_ptr),
+                MockListPixOp::Close,
+            ]
+        );
+
+        // 2. Default OFF + Wine: exact main Wine-only StructureCopyBefore / StructureCopyAfter around legacy UAVs.
+        let (off_wine, off_wine_log) = mock_host_list();
+        record_structure_copy_before_with_wine(
+            &off_wine,
+            &from,
+            &dest,
+            &pool,
+            true,
+            false,
+            [(0x1000, 0x1100)].into_iter(),
+            true,
+        );
+        record_structure_copy_after_with_wine(&off_wine, &dest, &pool, true, true);
+        off_wine.close();
+        off_wine_log.assert_no_failures();
+        let expected_wine_before = MockListPixOp::Global(crate::barriers::Global {
+            sync: [
+                (D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE)
+                    .0 as u32,
+                D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32,
+            ],
+            access: [
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32,
+            ],
+        });
+        let expected_wine_after = MockListPixOp::Global(crate::barriers::Global {
+            sync: [
+                (D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE)
+                    .0 as u32,
+                D3D12_BARRIER_SYNC_ALL.0 as u32,
+            ],
+            access: [
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32,
+                D3D12_BARRIER_ACCESS_COMMON.0 as u32,
+            ],
+        });
+        assert_eq!(
+            off_wine_log.ops.lock().unwrap().as_slice(),
+            &[
+                expected_wine_before,
+                MockListPixOp::UavBarrier(from_ptr),
+                MockListPixOp::UavBarrier(dest_ptr),
+                MockListPixOp::UavBarrier(pool_ptr),
+                MockListPixOp::UavBarrier(dest_ptr),
+                MockListPixOp::UavBarrier(pool_ptr),
+                expected_wine_after,
+                MockListPixOp::Close,
+            ]
+        );
+
+        // 3. Opt-in ON + Windows: enhanced begin_rt coalesces disjoint copies behind one post barrier at close.
+        let (mut on_win, on_win_log) = mock_host_list();
+        on_win.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        record_structure_copy_before_with_wine(
+            &on_win,
+            &from,
+            &dest,
+            &pool,
+            false,
+            false,
+            [(0x1000, 0x1100)].into_iter(),
+            false,
+        );
+        record_structure_copy_after_with_wine(&on_win, &dest, &pool, false, false);
+        record_structure_copy_before_with_wine(
+            &on_win,
+            &from,
+            &dest,
+            &pool,
+            false,
+            false,
+            [(0x2000, 0x2100)].into_iter(),
+            false,
+        );
+        record_structure_copy_after_with_wine(&on_win, &dest, &pool, false, false);
+        assert_eq!(on_win_log.ops.lock().unwrap().len(), 1);
+        on_win.close();
+        on_win_log.assert_no_failures();
+        let on_win_ops = on_win_log.ops.lock().unwrap();
+        assert_eq!(on_win_ops.len(), 3);
+        assert!(matches!(on_win_ops[0], MockListPixOp::Global(_)));
+        assert!(matches!(on_win_ops[1], MockListPixOp::Global(_)));
+        assert_eq!(on_win_ops[2], MockListPixOp::Close);
+
+        // 4. Opt-in ON + Wine: enhanced pair flushes immediately so copy-stage bits isolate each copy.
+        let (mut on_wine, on_wine_log) = mock_host_list();
+        on_wine.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        record_structure_copy_before_with_wine(
+            &on_wine,
+            &from,
+            &dest,
+            &pool,
+            false,
+            false,
+            [(0x1000, 0x1100)].into_iter(),
+            true,
+        );
+        record_structure_copy_after_with_wine(&on_wine, &dest, &pool, false, true);
+        assert_eq!(on_wine_log.ops.lock().unwrap().len(), 2);
+        on_wine.close();
+        on_wine_log.assert_no_failures();
+        let on_wine_ops = on_wine_log.ops.lock().unwrap();
+        assert_eq!(on_wine_ops.len(), 3);
+        assert!(matches!(on_wine_ops[0], MockListPixOp::Global(_)));
+        assert!(matches!(on_wine_ops[1], MockListPixOp::Global(_)));
+        assert_eq!(on_wine_ops[2], MockListPixOp::Close);
     }
 }
 

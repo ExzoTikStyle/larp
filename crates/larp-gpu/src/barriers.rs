@@ -1295,6 +1295,163 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
     text
 }
 
+const RT_STAGES: u32 = SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING;
+const RT_WRITES: u32 = ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS;
+
+/// Bound the linear hazard scans between RT barriers to 1 KiB of address pairs.
+pub(crate) const MAX_RT_RANGES: usize = 64;
+
+fn rt_post_global(is_compute_list: bool) -> Global {
+    let shading = if is_compute_list { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    Global {
+        sync: [RT_STAGES, shading | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY],
+        // BUILD_RTAS and COPY_RTAS both require RTAS_WRITE on their side of the barrier.
+        access: [RT_WRITES, RT_WRITES | ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+    }
+}
+
+// One recording thread owns the command stream. With batching enabled, the
+// relaxed flag avoids taking the mutex on empty draws, dispatches and copies.
+// The default-off path returns before reading it. The mutex protects storage,
+// never a D3D12 call.
+#[derive(Default)]
+pub(crate) struct Pending {
+    enabled: bool,
+    active: std::sync::atomic::AtomicBool,
+    batch: std::sync::Mutex<RtBatch>,
+}
+
+#[derive(Default)]
+struct RtBatch {
+    ranges: Vec<(u64, u64)>,
+    top: bool,
+}
+
+impl Pending {
+    /// Use the process-wide opt-in once, then keep the answer on each host list.
+    /// The default path must not read an atomic in draw/dispatch/copy/wait hot paths.
+    pub(crate) fn from_switch() -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::with_deferred(*ENABLED.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEFERRED_RT_BARRIERS")))
+    }
+
+    pub(crate) fn with_deferred(enabled: bool) -> Self {
+        Self { enabled, ..Self::default() }
+    }
+
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RtBatch> {
+        self.batch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Discard any unemitted RT ordering before the list is reset.
+    pub(crate) fn clear(&self) {
+        if !self.enabled {
+            return;
+        }
+        if self.active.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut batch = self.lock();
+            self.active.store(false, std::sync::atomic::Ordering::Relaxed);
+            batch.ranges.clear();
+        }
+    }
+}
+
+/// Order a build or copy when deferred RT batching is enabled: reserve its
+/// post barrier so adjacent same-level operations with disjoint scratch, AS
+/// and pool ranges can share it. When disabled, this is a no-op and callers
+/// record legacy UAV barriers directly.
+pub(crate) fn begin_rt(list: &HostList, top: bool, ranges: impl Iterator<Item = (u64, u64)> + Clone) {
+    let pending = &list.pending_barriers;
+    if !pending.enabled {
+        return;
+    }
+    if pending.active.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut batch = pending.lock();
+        let room = MAX_RT_RANGES - batch.ranges.len();
+        if pending.active.load(std::sync::atomic::Ordering::Relaxed)
+            && batch.top == top
+            && room != 0
+            && ranges.clone().enumerate().all(|(i, r)| {
+                i < room && !batch.ranges.iter().any(|&old| crate::rt::ranges_overlap(r, old))
+            })
+        {
+            batch.ranges.extend(ranges);
+            return;
+        }
+    }
+    flush(list);
+    rt_before(list);
+    let mut batch = pending.lock();
+    batch.top = top;
+    batch.ranges.clear();
+    // A single large build run can exceed the limit. A full batch always
+    // flushes before the next run, so no later check relies on the omitted tail.
+    batch.ranges.extend(ranges.take(MAX_RT_RANGES));
+    pending.active.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Also used between overlapping scratch or destination writes in a build run.
+pub(crate) fn rt_before(list: &HostList) {
+    let shading = if list.compute_list { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let g = Global {
+        // Earlier shaders may still read the positions being overwritten.
+        sync: [SYNC_BUILD_RTAS | SYNC_COPY_RTAS | shading | SYNC_COPY, RT_STAGES],
+        access: [
+            RT_WRITES | ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST,
+            RT_WRITES | ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE,
+        ],
+    };
+    list.noted_barrier();
+    record(&list.list7, &[g], &[]);
+    #[cfg(feature = "diagnostics")]
+    recorded(list, stats::SITE_RT_BEFORE);
+}
+
+/// Order prior writes to the instance array and atomic counters before reuse.
+pub(crate) fn instance_wait(list: &HostList) {
+    let g = Global {
+        sync: [SYNC_COMPUTE_SHADING; 2],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+    };
+    list.noted_barrier();
+    record(&list.list7, &[g], &[]);
+}
+
+/// Drain any pending RT ordering before graphics, compute, copies, another barrier or Close.
+#[inline]
+pub(crate) fn flush(list: &HostList) {
+    if !list.pending_barriers.enabled {
+        return;
+    }
+    if list.pending_barriers.active.load(std::sync::atomic::Ordering::Relaxed) {
+        emit_pending_rt(list);
+    }
+}
+
+fn emit_pending_rt(list: &HostList) {
+    let pending = &list.pending_barriers;
+    {
+        let mut batch = pending.lock();
+        if !pending.active.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        batch.ranges.clear();
+    }
+    record_rt_after(list);
+}
+
+fn record_rt_after(list: &HostList) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    recorded(list, stats::SITE_RT_AFTER);
+    record(&list.list7, &[rt_post_global(list.compute_list)], &[]);
+}
+
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
@@ -1406,6 +1563,11 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    // The clamp already consumed the dispatch barrier before binding.
+    // Its indirect read has no need for the deferred graphics scope.
+    if wait != Wait::ClampAfter {
+        flush(list);
+    }
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -1594,6 +1756,7 @@ fn after_full_state(
 /// say of each texture (`HostList::stated_batch`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    flush(list);
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -2415,6 +2578,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    flush(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
@@ -2847,9 +3011,11 @@ pub(crate) mod stats {
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
     pub(crate) const SITE_WINDOW_VISIBILITY: usize = 36;
-    const READS_ELIDED: usize = 37;
-    const SPLIT_BEGINS_KEPT: usize = 38;
-    const COUNTERS: usize = 39;
+    pub(crate) const SITE_RT_BEFORE: usize = 37;
+    pub(crate) const SITE_RT_AFTER: usize = 38;
+    const READS_ELIDED: usize = 39;
+    const SPLIT_BEGINS_KEPT: usize = 40;
+    const COUNTERS: usize = 41;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -3088,6 +3254,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
+             before and {:.1} after ray-tracing batches, {:.1} \
              before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp, {:.1} after window \
              visibility; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
@@ -3098,6 +3265,8 @@ pub(crate) mod stats {
             c[SITE_COPY_AFTER],
             c[SITE_STRUCTURE_COPY_BEFORE],
             c[SITE_STRUCTURE_COPY_AFTER],
+            c[SITE_RT_BEFORE],
+            c[SITE_RT_AFTER],
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
@@ -3115,6 +3284,181 @@ pub(crate) mod scope_hardware_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    macro_rules! mock_deferred_host_list {
+        () => {{
+            let (mut list, log) = crate::host::pix_test_support::mock_host_list();
+            list.pending_barriers = Pending::with_deferred(true);
+            (list, log)
+        }};
+    }
+
+    #[test]
+    fn rt_post_scopes_match_the_queue() {
+        for (compute, shading) in [(true, SYNC_COMPUTE_SHADING), (false, SYNC_ALL_SHADING)] {
+            let g = rt_post_global(compute);
+            assert_eq!(g.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+            assert_eq!(g.sync[1], shading | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY);
+            assert_eq!(g.access[0], ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS);
+            assert_eq!(
+                g.access[1],
+                ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE
+            );
+        }
+    }
+
+    #[test]
+    fn default_off_deferred_rt_hooks_are_no_ops() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        assert!(!list.pending_barriers.is_enabled());
+
+        begin_rt(&list, false, [(10, 20)].into_iter());
+        flush(&list);
+        begin_rt(&list, true, [(30, 40)].into_iter());
+        list.pending_barriers.clear();
+        list.close();
+        log.assert_no_failures();
+
+        let ops = log.ops.lock().unwrap();
+        assert_eq!(ops.as_slice(), &[Close]);
+        assert!(!list.pending_barriers.active.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn deferred_rt_orders_ranges_levels_and_close() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        let (list, log) = mock_deferred_host_list!();
+        let post = Global(rt_post_global(false));
+        begin_rt(&list, false, [(10, 20), (100, 110)].into_iter());
+        begin_rt(&list, false, [(20, 30)].into_iter());
+        assert_eq!(log.ops.lock().unwrap().len(), 1);
+        begin_rt(&list, false, [(105, 106)].into_iter());
+        assert_eq!(log.ops.lock().unwrap()[1], post);
+        begin_rt(&list, true, [(40, 50)].into_iter());
+        assert_eq!(log.ops.lock().unwrap()[3], post);
+        list.close();
+        log.assert_no_failures();
+        assert_eq!(&log.ops.lock().unwrap()[5..], &[post, Close]);
+    }
+
+    #[test]
+    fn deferred_rt_flushes_before_exceeding_the_range_limit() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        let limit = MAX_RT_RANGES as u64;
+        // A two-range copy must not straddle the limit either.
+        for used in [limit, limit - 1] {
+            let (list, log) = mock_deferred_host_list!();
+            for i in 0..used {
+                begin_rt(&list, false, [(i, i + 1)].into_iter());
+            }
+            assert_eq!(log.ops.lock().unwrap().len(), 1);
+            let incoming: Vec<_> = (used..=limit).map(|i| (i, i + 1)).collect();
+            begin_rt(&list, false, incoming.iter().copied());
+            assert_eq!(list.pending_barriers.lock().ranges, incoming);
+            list.close();
+            log.assert_no_failures();
+            let ops = log.ops.lock().unwrap();
+            let post = Global(rt_post_global(false));
+            assert_eq!(ops.len(), 5);
+            assert_eq!(ops[1], post);
+            assert_eq!(ops[2], ops[0]);
+            assert_eq!(ops[3], post);
+            assert_eq!(ops[4], Close);
+        }
+    }
+
+    #[test]
+    fn oversized_rt_run_cannot_share_even_if_only_its_tail_overlaps() {
+        use crate::host::pix_test_support::MockListPixOp::*;
+        let (list, log) = mock_deferred_host_list!();
+        let limit = MAX_RT_RANGES as u64;
+        let tail = [(limit, limit + 1)];
+        begin_rt(&list, false, tail.into_iter());
+        begin_rt(&list, false, (0..=limit).map(|i| (i, i + 1)));
+        assert!(list.pending_barriers.lock().ranges.len() <= MAX_RT_RANGES);
+        begin_rt(&list, false, tail.into_iter());
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        let post = Global(rt_post_global(false));
+        assert_eq!(ops.len(), 7);
+        assert_eq!(ops[1], post);
+        assert_eq!(ops[3], post);
+        assert_eq!(ops[5], post);
+        assert_eq!(ops[6], Close);
+    }
+
+    #[test]
+    fn copy_source_tail_and_positions_pool_each_force_rt_ordering() {
+        use crate::host::pix_test_support::MockListPixOp;
+        // The compacted destination is smaller than the source. Both
+        // positions ranges must remain tracked across a disjoint copy.
+        for incoming in [(190, 210), (300, 310), (410, 420), (510, 520)] {
+            let (mut list, log) = mock_deferred_host_list!();
+            list.compute_list = true;
+            begin_rt(&list, false, [(100, 200), (300, 320), (400, 420), (500, 520)].into_iter());
+            begin_rt(&list, false, [(1, 10)].into_iter());
+            begin_rt(&list, false, [incoming].into_iter());
+            list.close();
+            let ops = log.ops.lock().unwrap();
+            assert_eq!(ops.len(), 5);
+            assert_eq!(ops[1], MockListPixOp::Global(rt_post_global(true)));
+            assert_eq!(ops[3], ops[1]);
+            assert_eq!(ops[4], MockListPixOp::Close);
+        }
+    }
+
+    #[test]
+    fn deferred_rt_precedes_draw_dispatch_and_intervening_barriers_once() {
+        use crate::host::pix_test_support::MockListPixOp;
+        for consumer in [flush, sync_wait] {
+            let (list, log) = mock_deferred_host_list!();
+            begin_rt(&list, true, [(10, 20)].into_iter());
+            consumer(&list);
+            assert_eq!(log.ops.lock().unwrap()[1], MockListPixOp::Global(rt_post_global(false)));
+            let n = log.ops.lock().unwrap().len();
+            flush(&list);
+            assert_eq!(log.ops.lock().unwrap().len(), n);
+            log.assert_no_failures();
+        }
+    }
+
+    #[test]
+    fn title_groups_flushes_pending_rt_and_emits_immediately() {
+        use crate::host::pix_test_support::MockListPixOp;
+        let (list, log) = mock_deferred_host_list!();
+        let buffer = BufferRecord {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            resource: 0, offset: 0, size: u64::MAX,
+        };
+        let group = Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&buffer).cast() };
+        begin_rt(&list, false, [(10, 20)].into_iter());
+        assert_eq!(log.ops.lock().unwrap().len(), 1);
+        title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap();
+        assert_eq!(ops.len(), 4);
+        assert_eq!(ops[1], MockListPixOp::Global(rt_post_global(false)));
+        assert_eq!(ops[2], MockListPixOp::Global(Global { sync: buffer.sync, access: buffer.access }));
+        assert_eq!(ops[3], MockListPixOp::Close);
+    }
+
+    #[test]
+    fn pending_clear_discards_unemitted_rt_batch() {
+        use crate::host::pix_test_support::MockListPixOp;
+        let (list, log) = mock_deferred_host_list!();
+        begin_rt(&list, false, [(10, 20)].into_iter());
+        assert_eq!(log.ops.lock().unwrap().len(), 1);
+        list.pending_barriers.clear();
+        flush(&list);
+        list.close();
+        log.assert_no_failures();
+        assert_eq!(log.ops.lock().unwrap().last(), Some(&MockListPixOp::Close));
+        assert_eq!(log.ops.lock().unwrap().len(), 2);
+    }
 
     #[test]
     fn stated_batch_keeps_copy_indices_and_last_layout_in_recorded_order() {
@@ -3139,7 +3483,7 @@ mod tests {
 
     #[test]
     fn pure_reads_after_full_skip_the_entire_barrier_call() {
-        use crate::host::pix_test_support::{MockListPixOp::Barrier, mock_host_list};
+        use crate::host::pix_test_support::{MockListPixOp::Global as MockGlobal, mock_host_list};
         let (list, log) = mock_host_list();
         let reads = [
             buffer([SYNC_COMPUTE_SHADING, 0x8], [ACCESS_SHADER_RESOURCE, 0x2]),
@@ -3155,19 +3499,23 @@ mod tests {
         assert!(!submit());
         assert!(!submit());
         log.assert_no_failures();
-        assert_eq!(*log.ops.lock().unwrap(), [Barrier(1), Barrier(1)]);
+        let ops = log.ops.lock().unwrap();
+        assert_eq!(ops.len(), 5, "{ops:?}");
+        assert!(ops[..4].iter().all(|op| matches!(op, MockGlobal(g) if *g != FULL)), "{ops:?}");
+        assert_eq!(ops[4], MockGlobal(FULL));
     }
 
     #[test]
     fn buffer_writes_unknowns_and_split_halves_still_order_after_full() {
-        use crate::host::pix_test_support::{MockListPixOp::Barrier, mock_host_list};
+        use crate::host::pix_test_support::{MockListPixOp::Global as MockGlobal, mock_host_list};
         let (list, log) = mock_host_list();
         let check = |entry| {
             let entries = [entry];
             let group = buffers(&entries);
             sync_wait(&list);
             title_groups(&list, 1, std::ptr::from_ref(&group).cast());
-            assert_eq!(std::mem::take(&mut *log.ops.lock().unwrap()), [Barrier(1), Barrier(1)], "{:?}", entries[0].access);
+            let ops = std::mem::take(&mut *log.ops.lock().unwrap());
+            assert!(matches!(ops.as_slice(), [MockGlobal(full), MockGlobal(_)] if *full == FULL), "{:?}: {ops:?}", entries[0].access);
         };
         for access in [
             ACCESS_COMMON, ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST,
@@ -3207,7 +3555,7 @@ mod tests {
 
     #[test]
     fn texture_layout_changes_and_discards_reach_the_list_but_empty_groups_do_not() {
-        use crate::host::pix_test_support::{MockListPixOp::Barrier, mock_host_list};
+        use crate::host::pix_test_support::{MockListPixOp::{Barrier, Global as MockGlobal}, mock_host_list};
         let (list, log) = mock_host_list();
         let mut change = tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0);
         change.sync = [SYNC_COMPUTE_SHADING, SYNC_COPY];
@@ -3218,7 +3566,7 @@ mod tests {
         record(&list.list7, &[], &[change]);
         record(&list.list7, &[FULL], &[discard]);
         log.assert_no_failures();
-        assert_eq!(*log.ops.lock().unwrap(), [Barrier(1), Barrier(2)]);
+        assert_eq!(*log.ops.lock().unwrap(), [Barrier(1), MockGlobal(FULL), Barrier(1)]);
     }
 
     #[test]
@@ -3727,17 +4075,33 @@ mod tests {
         assert_eq!(ACCESS_RTAS_READ, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32);
         assert_eq!(ACCESS_RTAS_WRITE, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32);
 
-        // Before: earlier structure builds and copies, then the copy's read.
-        let before = Wait::StructureCopyBefore.global();
-        assert_eq!(before.sync[0] & (SYNC_BUILD_RTAS | SYNC_COPY_RTAS), SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
-        assert_eq!(before.sync[1], SYNC_COPY_RTAS);
-        assert_eq!(before.access, [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ]);
+        // Legacy Wine-only path: Wait::StructureCopyBefore / Wait::StructureCopyAfter.
+        let legacy_before = Wait::StructureCopyBefore.global();
+        assert_eq!(legacy_before.sync[0] & (SYNC_BUILD_RTAS | SYNC_COPY_RTAS), SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
+        assert_eq!(legacy_before.sync[1], SYNC_COPY_RTAS);
+        assert_eq!(legacy_before.access, [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ]);
 
-        // After: the copy's write, then anything later on the queue.
-        let after = Wait::StructureCopyAfter.global();
-        assert_eq!(after.sync[0] & SYNC_COPY_RTAS, SYNC_COPY_RTAS);
-        assert_eq!(after.sync[1], SYNC_ALL);
-        assert_eq!(after.access, [ACCESS_RTAS_WRITE, ACCESS_COMMON]);
+        let legacy_after = Wait::StructureCopyAfter.global();
+        assert_eq!(legacy_after.sync[0] & SYNC_COPY_RTAS, SYNC_COPY_RTAS);
+        assert_eq!(legacy_after.sync[1], SYNC_ALL);
+        assert_eq!(legacy_after.access, [ACCESS_RTAS_WRITE, ACCESS_COMMON]);
+
+        // Opt-in deferred path: vkd3d-proton also needs the copy stage explicitly on both sides.
+        let (list, log) = mock_deferred_host_list!();
+        begin_rt(&list, false, [(1, 2)].into_iter());
+        flush(&list);
+        let ops = log.ops.lock().unwrap();
+        let [crate::host::pix_test_support::MockListPixOp::Global(before),
+             crate::host::pix_test_support::MockListPixOp::Global(after)] = ops.as_slice() else {
+            panic!("expected both RT copy barriers, got {ops:?}");
+        };
+        assert_ne!(before.sync[0] & SYNC_COPY, 0);
+        assert_ne!(before.access[0] & ACCESS_COPY_DEST, 0);
+        assert_ne!(before.sync[1] & SYNC_COPY_RTAS, 0);
+        assert_ne!(before.access[1] & ACCESS_RTAS_READ, 0);
+        assert_ne!(before.access[1] & ACCESS_RTAS_WRITE, 0);
+        assert_ne!(after.sync[0] & SYNC_COPY_RTAS, 0);
+        assert_ne!(after.access[0] & ACCESS_RTAS_WRITE, 0);
     }
 
     /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.

@@ -6405,6 +6405,10 @@ pub(crate) struct HostList {
     /// `OMSetDepthBounds`, `WriteBufferImmediate`, and
     /// `ResolveSubresourceRegion` without per-call `QueryInterface` casts.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// Ordering still owed by this recording, drained before Close.
+    pub(crate) pending_barriers: crate::barriers::Pending,
+    /// Host queue type, independent of the title's emulated list type.
+    pub(crate) compute_list: bool,
     /// Command list type is fixed at creation, including across Reset.
     pub(crate) is_direct: bool,
     #[cfg(debug_assertions)]
@@ -12651,6 +12655,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            // SAFETY: the freshly created list is live and its type is immutable.
+            let compute_list = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
             // SAFETY: the freshly created list is live and GetType only queries it.
             let is_direct = unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
             Ok(HostList {
@@ -12660,6 +12666,8 @@ impl Host {
                 recording: Mutex::default(),
                 list,
                 list7,
+                pending_barriers: crate::barriers::Pending::from_switch(),
+                compute_list,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -17370,6 +17378,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         self.leave_mesh();
+        crate::barriers::flush(self);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -17476,6 +17485,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.pending_barriers.clear();
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -30268,6 +30278,9 @@ pub(crate) mod pix_test_support {
         SetMarker(String),
         BeginEvent(String),
         EndEvent,
+        Global(crate::barriers::Global),
+        UavBarrier(usize),
+        Transition(usize, i32, i32),
         Close,
     }
 
@@ -30276,6 +30289,8 @@ pub(crate) mod pix_test_support {
     const SLOT_RELEASE: usize = 2;
     const SLOT_CLOSE: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, Close) / size_of::<*const ()>();
+    const SLOT_RESOURCE_BARRIER: usize =
+        offset_of!(ID3D12GraphicsCommandList_Vtbl, ResourceBarrier) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetRenderTargets) / size_of::<*const ()>();
     const SLOT_SET_MARKER: usize =
@@ -30431,25 +30446,168 @@ pub(crate) mod pix_test_support {
         D3D12_COMMAND_LIST_TYPE_DIRECT
     }
 
-    // A call with zero groups is still a call and must appear in the log.
-    extern "system" fn mock_barrier(this: *mut c_void, count: u32, _: *const D3D12_BARRIER_GROUP) {
-        // SAFETY: only mock_host_list installs this vtable, on a live MockD3D12List.
+    /// # Safety
+    /// The caller passes a live mock list and the initialized groups
+    /// borrowed from barriers::record for the duration of this call.
+    unsafe extern "system" fn mock_barrier(this: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
+        // SAFETY: mock_host_list installs this vtable on MockD3D12List only.
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
-        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(count));
+        // SAFETY: the caller passes count initialized groups.
+        for group in unsafe { std::slice::from_raw_parts(groups, count as usize) } {
+            if group.Type == D3D12_BARRIER_TYPE_GLOBAL {
+                // SAFETY: barriers::record points this arm at a slice of Global.
+                let globals = unsafe {
+                    std::slice::from_raw_parts(
+                        group.Anonymous.pGlobalBarriers.cast::<crate::barriers::Global>(),
+                        group.NumBarriers as usize,
+                    )
+                };
+                obj.ops.lock().unwrap_or_else(|e| e.into_inner()).extend(globals.iter().copied().map(MockListPixOp::Global));
+            } else {
+                obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(group.NumBarriers));
+            }
+        }
+    }
+
+    /// # Safety
+    /// The caller passes a live mock list and `num_barriers` initialized entries in `barriers`.
+    unsafe extern "system" fn mock_resource_barrier(
+        this: *mut c_void,
+        num_barriers: u32,
+        barriers: *const D3D12_RESOURCE_BARRIER,
+    ) {
+        // SAFETY: mock_host_list installs this vtable on MockD3D12List only.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        if num_barriers == 0 || barriers.is_null() {
+            return;
+        }
+        // SAFETY: caller passes `num_barriers` initialized `D3D12_RESOURCE_BARRIER` entries.
+        let slice = unsafe { std::slice::from_raw_parts(barriers, num_barriers as usize) };
+        let mut ops = obj.ops.lock().unwrap_or_else(|e| e.into_inner());
+        for barrier in slice {
+            match barrier.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                    // SAFETY: `Type == D3D12_RESOURCE_BARRIER_TYPE_UAV` selects the `UAV` union arm.
+                    let ptr = unsafe { barrier.Anonymous.UAV.pResource.as_ref().map_or(0, |r| r.as_raw() as usize) };
+                    ops.push(MockListPixOp::UavBarrier(ptr));
+                }
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    // SAFETY: `Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION` selects the `Transition` union arm.
+                    let t = unsafe { &barrier.Anonymous.Transition };
+                    let ptr = t.pResource.as_ref().map_or(0, |r| r.as_raw() as usize);
+                    ops.push(MockListPixOp::Transition(ptr, t.StateBefore.0, t.StateAfter.0));
+                }
+                other => {
+                    obj.failures
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!("unexpected D3D12_RESOURCE_BARRIER_TYPE: {}", other.0));
+                }
+            }
+        }
     }
 
     const fn build_mock_vtbl() -> [*const (); VTBL_SLOTS] {
         let mut t = [mock_unexpected as *const (); VTBL_SLOTS];
         t[offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<*const ()>()] = mock_get_type as *const ();
-        t[offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>()] = mock_barrier as *const ();
         t[SLOT_ADD_REF] = mock_add_ref as *const ();
         t[SLOT_RELEASE] = mock_release as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
+        t[SLOT_RESOURCE_BARRIER] = mock_resource_barrier as *const ();
+        t[offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>()] = mock_barrier as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
         t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
         t[SLOT_END_EVENT] = mock_end_event as *const ();
         t
+    }
+
+    const RES_VTBL_SLOTS: usize = size_of::<ID3D12Resource_Vtbl>() / size_of::<*const ()>();
+
+    #[repr(C)]
+    struct MockD3D12Resource {
+        vtbl: *const [*const (); RES_VTBL_SLOTS],
+        refs: AtomicU32,
+    }
+
+    /// # Safety
+    /// Caller passes a live `MockD3D12Resource` pointer as `this` and valid `iid`/`interface` pointers.
+    unsafe extern "system" fn mock_res_query_interface(
+        this: *mut c_void,
+        iid: *const windows::core::GUID,
+        interface: *mut *mut c_void,
+    ) -> windows::core::HRESULT {
+        if interface.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        // SAFETY: `iid` is checked non-null before reading the GUID.
+        let ok = !iid.is_null() && unsafe {
+            *iid == windows::core::IUnknown::IID || *iid == ID3D12Resource::IID
+        };
+        if ok {
+            // SAFETY: `this` is a live `MockD3D12Resource`; `interface` was checked non-null above.
+            unsafe {
+                mock_res_add_ref(this);
+                *interface = this;
+            }
+            windows::Win32::Foundation::S_OK
+        } else {
+            // SAFETY: `interface` was checked non-null above.
+            unsafe { *interface = std::ptr::null_mut() };
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+    }
+
+    /// # Safety
+    /// Caller passes a live `MockD3D12Resource` pointer as `this`.
+    unsafe extern "system" fn mock_res_add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: `this` is a live `MockD3D12Resource` allocated by `mock_resource`.
+        let obj = unsafe { &*this.cast::<MockD3D12Resource>() };
+        obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// # Safety
+    /// Caller passes a live `MockD3D12Resource` pointer as `this`.
+    unsafe extern "system" fn mock_res_release(this: *mut c_void) -> u32 {
+        // SAFETY: `this` is a live `MockD3D12Resource` allocated via `Box::into_raw`.
+        let obj = unsafe { &*this.cast::<MockD3D12Resource>() };
+        let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            // SAFETY: refcount dropped to zero, so this is the sole remaining handle.
+            drop(unsafe { Box::from_raw(this.cast::<MockD3D12Resource>()) });
+        }
+        prev - 1
+    }
+
+    unsafe extern "system" fn mock_res_unexpected() -> usize {
+        UNEXPECTED_MOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    const fn build_mock_res_vtbl() -> [*const (); RES_VTBL_SLOTS] {
+        let mut t = [mock_res_unexpected as *const (); RES_VTBL_SLOTS];
+        t[0] = mock_res_query_interface as *const ();
+        t[SLOT_ADD_REF] = mock_res_add_ref as *const ();
+        t[SLOT_RELEASE] = mock_res_release as *const ();
+        t
+    }
+
+    #[repr(C)]
+    struct SyncResVtbl([*const (); RES_VTBL_SLOTS]);
+    // SAFETY: vtable contains immutable function pointers only.
+    unsafe impl Sync for SyncResVtbl {}
+
+    static MOCK_RES_VTBL: SyncResVtbl = SyncResVtbl(build_mock_res_vtbl());
+
+    /// Builds a standalone [`ID3D12Resource`] backed by an in-memory COM vtable
+    /// for unit tests comparing resource identities or recording targeted barriers.
+    pub(crate) fn mock_resource() -> ID3D12Resource {
+        let raw = Box::into_raw(Box::new(MockD3D12Resource {
+            vtbl: &raw const MOCK_RES_VTBL.0,
+            refs: AtomicU32::new(1),
+        }));
+        // SAFETY: `raw` points to a live `MockD3D12Resource` with refcount 1 and an `ID3D12Resource`-compatible vtable.
+        unsafe { ID3D12Resource::from_raw(raw.cast()) }
     }
 
     #[repr(C)]
@@ -30483,6 +30641,8 @@ pub(crate) mod pix_test_support {
             recording: Mutex::default(),
             list,
             list7,
+            pending_barriers: Default::default(),
+            compute_list: false,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
