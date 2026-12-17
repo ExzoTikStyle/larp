@@ -77,7 +77,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -2505,8 +2505,269 @@ struct Presenting {
     showing: Option<Shown>,
 }
 
-static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
-static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
+/// Packed manual 2x midframe tracking state: `(gen: 32b, state: 16b, lists: 16b)`.
+/// Sharing a single atomic word binds every submission's state snapshot and list-count
+/// increment to the same frame generation, so a submitter paused across disable and
+/// rollover cannot add stale command lists into the next frame's sample or inject late.
+static MIDFRAME: AtomicU64 = AtomicU64::new(0);
+
+const MIDFRAME_COUNT_BITS: u32 = 16;
+const MIDFRAME_COUNT_MASK: u64 = (1u64 << MIDFRAME_COUNT_BITS) - 1;
+const MIDFRAME_MAX_COUNT: u32 = MIDFRAME_COUNT_MASK as u32;
+const MIDFRAME_STATE_SHIFT: u32 = MIDFRAME_COUNT_BITS;
+const MIDFRAME_GEN_SHIFT: u32 = MIDFRAME_COUNT_BITS * 2;
+const MIDFRAME_GEN_MASK: u32 = u32::MAX;
+
+/// Encoded state sentinel when manual 2x midframe tracking is disabled
+/// (FG off, Streamline FG, FSR proxy, 3x/4x FG, stepped-aside frames, resize).
+const MIDFRAME_DISABLED: u32 = 0;
+
+/// Encoded state sentinel when manual 2x FG is active and counting command
+/// lists, while midframe injection is disarmed for the current frame.
+const MIDFRAME_COUNTING: u32 = MIDFRAME_MAX_COUNT;
+
+const fn next_midframe_gen(epoch: u32) -> u32 {
+    epoch.wrapping_add(1) & MIDFRAME_GEN_MASK
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MidframeState {
+    Disabled,
+    Counting,
+    Armed(u32),
+}
+
+impl MidframeState {
+    const fn decode_raw(raw: u32) -> Self {
+        let masked = raw & MIDFRAME_MAX_COUNT;
+        match masked {
+            MIDFRAME_DISABLED => Self::Disabled,
+            MIDFRAME_COUNTING => Self::Counting,
+            target => Self::Armed(target),
+        }
+    }
+
+    const fn encode_raw(self) -> u32 {
+        match self {
+            Self::Disabled => MIDFRAME_DISABLED,
+            Self::Counting => MIDFRAME_COUNTING,
+            Self::Armed(target) => {
+                if target == MIDFRAME_DISABLED {
+                    1
+                } else if target >= MIDFRAME_COUNTING {
+                    MIDFRAME_COUNTING - 1
+                } else {
+                    target
+                }
+            }
+        }
+    }
+
+    const fn for_present(target: usize) -> Self {
+        if target == 0 {
+            Self::Counting
+        } else if target >= MIDFRAME_COUNTING as usize {
+            Self::Armed(MIDFRAME_COUNTING - 1)
+        } else {
+            Self::Armed(target as u32)
+        }
+    }
+
+    const fn is_armed(self) -> bool {
+        matches!(self, Self::Armed(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MidframePacked {
+    epoch: u32,
+    state: MidframeState,
+    lists: u32,
+}
+
+impl MidframePacked {
+    const fn new(epoch: u32, state: MidframeState, lists: u32) -> Self {
+        Self {
+            epoch: epoch & MIDFRAME_GEN_MASK,
+            state,
+            lists: if lists > MIDFRAME_MAX_COUNT { MIDFRAME_MAX_COUNT } else { lists },
+        }
+    }
+
+    const fn decode(raw: u64) -> Self {
+        Self {
+            epoch: ((raw >> MIDFRAME_GEN_SHIFT) as u32) & MIDFRAME_GEN_MASK,
+            state: MidframeState::decode_raw(((raw >> MIDFRAME_STATE_SHIFT) & MIDFRAME_COUNT_MASK) as u32),
+            lists: (raw & MIDFRAME_COUNT_MASK) as u32,
+        }
+    }
+
+    fn encode(self) -> u64 {
+        (u64::from(self.epoch & MIDFRAME_GEN_MASK) << MIDFRAME_GEN_SHIFT)
+            | (u64::from(self.state.encode_raw()) << MIDFRAME_STATE_SHIFT)
+            | u64::from(if self.lists > MIDFRAME_MAX_COUNT {
+                MIDFRAME_MAX_COUNT
+            } else {
+                self.lists
+            })
+    }
+}
+
+/// Atomic word operations abstracted so `loom` can model midframe state
+/// transitions alongside `std::sync::atomic::AtomicU64`.
+trait MidframeWord {
+    fn load_acquire(&self) -> u64;
+    fn fetch_update_acqrel_acquire(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64>;
+    fn compare_exchange_acqrel_acquire(&self, current: u64, new: u64) -> Result<u64, u64>;
+}
+
+impl MidframeWord for AtomicU64 {
+    #[inline]
+    fn load_acquire(&self) -> u64 {
+        // Acquire: pairs with AcqRel RMWs in disable_midframe_word,
+        // disarm_midframe_injection_word, midframe_record_lists_after_load,
+        // and midframe_finish_frame.
+        self.load(Acquire)
+    }
+
+    #[inline]
+    fn fetch_update_acqrel_acquire(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+        // AcqRel/Acquire: participates in the single modification-order chain on `MIDFRAME`.
+        self.fetch_update(AcqRel, Acquire, f)
+    }
+
+    #[inline]
+    fn compare_exchange_acqrel_acquire(&self, current: u64, new: u64) -> Result<u64, u64> {
+        self.compare_exchange(current, new, AcqRel, Acquire)
+    }
+}
+
+fn midframe_packed() -> MidframePacked {
+    MidframePacked::decode(MIDFRAME.load_acquire())
+}
+
+fn midframe_state() -> MidframeState {
+    midframe_packed().state
+}
+
+/// Atomically bumps the generation, resets the list count to zero, and transitions to `Disabled`.
+fn disable_midframe_word<A: MidframeWord>(word: &A) {
+    let _ = word.fetch_update_acqrel_acquire(|raw| {
+        let cur = MidframePacked::decode(raw);
+        Some(MidframePacked::new(next_midframe_gen(cur.epoch), MidframeState::Disabled, 0).encode())
+    });
+}
+
+fn disable_midframe() {
+    disable_midframe_word(&MIDFRAME);
+}
+
+/// Transitions `Armed(_)` -> `Counting` within the same frame without overwriting `Disabled`
+/// or disarming a newer generation when `expected_epoch` is given. Returns `true` if updated.
+fn disarm_midframe_injection_word<A: MidframeWord>(word: &A, expected_epoch: Option<u32>) -> bool {
+    word.fetch_update_acqrel_acquire(|raw| {
+        let cur = MidframePacked::decode(raw);
+        if expected_epoch.is_some_and(|e| cur.epoch != (e & MIDFRAME_GEN_MASK)) {
+            return None;
+        }
+        match cur.state {
+            MidframeState::Armed(_) => {
+                Some(MidframePacked::new(cur.epoch, MidframeState::Counting, cur.lists).encode())
+            }
+            MidframeState::Disabled | MidframeState::Counting => None,
+        }
+    })
+    .is_ok()
+}
+
+fn disarm_midframe_injection() {
+    let _ = disarm_midframe_injection_word(&MIDFRAME, None);
+}
+
+/// Adds `n_lists` only if the word is still active in `initial.epoch`, preventing a paused
+/// submitter from adding old counts after disable or frame rollover. Returns `(total, epoch)`
+/// when an armed threshold is reached.
+fn midframe_record_lists_after_load<A: MidframeWord>(
+    word: &A,
+    initial: MidframePacked,
+    n_lists: usize,
+) -> Option<(usize, u32)> {
+    if n_lists == 0 || initial.state == MidframeState::Disabled {
+        return None;
+    }
+    let add = u32::try_from(n_lists).unwrap_or(MIDFRAME_MAX_COUNT);
+    let prev_raw = word
+        .fetch_update_acqrel_acquire(|raw| {
+            let cur = MidframePacked::decode(raw);
+            if cur.epoch != initial.epoch || cur.state == MidframeState::Disabled {
+                return None;
+            }
+            let next = MidframePacked::new(
+                cur.epoch,
+                cur.state,
+                cur.lists.saturating_add(add),
+            );
+            Some(next.encode())
+        })
+        .ok()?;
+    let prev = MidframePacked::decode(prev_raw);
+    let total = prev.lists.saturating_add(add).min(MIDFRAME_MAX_COUNT);
+    match prev.state {
+        MidframeState::Armed(target) if total >= target => Some((total as usize, prev.epoch)),
+        MidframeState::Disabled | MidframeState::Counting | MidframeState::Armed(_) => None,
+    }
+}
+
+fn midframe_record_lists<A: MidframeWord>(word: &A, n_lists: usize) -> Option<(usize, u32)> {
+    if n_lists == 0 {
+        return None;
+    }
+    let initial = MidframePacked::decode(word.load_acquire());
+    midframe_record_lists_after_load(word, initial, n_lists)
+}
+
+fn midframe_finish_frame<A: MidframeWord>(
+    word: &A,
+    mid: &mut Midframe,
+    each: u32,
+    arm: bool,
+) -> MidframeState {
+    // Atomically harvest the completed frame's count and invalidate any in-flight
+    // `initial.epoch` snapshot by advancing `epoch` and clearing to `(closed_epoch, Disabled, 0)`.
+    let prev_raw = word
+        .fetch_update_acqrel_acquire(|raw| {
+            let cur = MidframePacked::decode(raw);
+            Some(MidframePacked::new(next_midframe_gen(cur.epoch), MidframeState::Disabled, 0).encode())
+        })
+        .expect("unconditional harvest update cannot return None");
+    let prev_word = MidframePacked::decode(prev_raw);
+    let closed_word = MidframePacked::new(next_midframe_gen(prev_word.epoch), MidframeState::Disabled, 0);
+    let prev = if prev_word.state == MidframeState::Disabled { 0 } else { prev_word.lists as usize };
+    let target = mid.arm_for_next_frame(prev, each);
+    let next = if each != 1 {
+        MidframeState::Disabled
+    } else if arm {
+        MidframeState::for_present(mid.target_for_present(target))
+    } else {
+        // Manual 2x FG stays active even when injection is disarmed (e.g., p.sent <= before),
+        // so keep counting the next frame's lists rather than discarding its sample.
+        MidframeState::Counting
+    };
+    if next == MidframeState::Disabled {
+        return MidframeState::Disabled;
+    }
+    // Publish the next frame only if no concurrent `disable_midframe()` bumped `epoch`
+    // while `arm_for_next_frame` ran (e.g. a swap-chain resize between harvest and publish).
+    let published = MidframePacked::new(next_midframe_gen(closed_word.epoch), next, 0);
+    if word
+        .compare_exchange_acqrel_acquire(closed_word.encode(), published.encode())
+        .is_ok()
+    {
+        next
+    } else {
+        MidframeState::Disabled
+    }
+}
 
 /// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
 /// ([`midframe_decide`] of `LARP_FG_MIDFRAME` and the driver's graphics
@@ -2771,18 +3032,22 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if !midframe_on(host) || n_lists == 0 {
         return;
     }
-    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
-    let target = MIDFRAME_TARGET.load(Acquire);
-    if target == 0 || total < target {
-        return;
-    }
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else {
-        MIDFRAME_TARGET.store(0, Release);
+    let Some((total, trigger_gen)) = midframe_record_lists(&MIDFRAME, n_lists) else {
         return;
     };
-    let target = MIDFRAME_TARGET.load(Acquire);
-    if target == 0 || total < target {
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else {
+        disable_midframe();
+        return;
+    };
+    let packed = midframe_packed();
+    if packed.epoch != trigger_gen {
+        return;
+    }
+    let MidframeState::Armed(target) = packed.state else {
+        return;
+    };
+    if total < target as usize {
         return;
     }
     // The pacer may not have judged this frame's queue yet (`Presenting::anchor`
@@ -2798,7 +3063,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         Crossing::Inject => {}
         Crossing::Shallow => {
             // The pacer times it from the CPU clock, as it does unarmed.
-            MIDFRAME_TARGET.store(0, Release);
+            let _ = disarm_midframe_injection_word(&MIDFRAME, Some(trigger_gen));
             if let Some((_, took)) = judged {
                 p.mid.note_queue_depth(took, step);
             }
@@ -2810,7 +3075,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         // judgement or its safety time shows the picture if none comes.
         Crossing::Wait => return,
     }
-    MIDFRAME_TARGET.store(0, Release);
+    let _ = disarm_midframe_injection_word(&MIDFRAME, Some(trigger_gen));
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.let_go_of_anchor();
         let before = p.sent;
@@ -2975,7 +3240,7 @@ fn wake_pacer() {
 
 impl Drop for Presenting {
     fn drop(&mut self) {
-        MIDFRAME_TARGET.store(0, Release);
+        disable_midframe();
         // Never close a handle the fence may still signal.
         // SAFETY: the presenting side owns the fence until drop.
         if !self.event.is_invalid() && fence_reached(unsafe { self.fence.GetCompletedValue() }, self.sent) {
@@ -3454,7 +3719,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
-        MIDFRAME_TARGET.store(0, Release);
+        disarm_midframe_injection();
         self.let_go_of_anchor();
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -4191,6 +4456,9 @@ fn switch(
 ) -> Option<MutexGuard<'static, Option<Presenting>>> {
     let current = generated_each();
     if wanted == 0 || current == 0 {
+        if current != 0 {
+            disable_midframe();
+        }
         // While off the slot can still own a previous generation, including
         // lists that used the proxy's context. Poll it even on re-enable.
         let drained = take_drained(&PRESENTING, |p| {
@@ -4201,8 +4469,7 @@ fn switch(
         });
         if current != 0 {
             forget_inputs();
-            // Release pairs with the Acquire recheck in graphics_submitted.
-            MIDFRAME_TARGET.store(0, Release);
+            disable_midframe();
             GENERATED_EACH.store(0, Relaxed);
             RUNNING.store(0, Relaxed);
             tracing::info!("frame generation: off; the title's frames are presented as they are");
@@ -4223,13 +4490,13 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
-            // Release: pairs with Acquire load of MIDFRAME_TARGET in graphics_submitted().
-            MIDFRAME_TARGET.store(0, Release);
+            disable_midframe();
             p.mid.reset_for_mode_switch();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
+            disable_midframe();
             let made = match Presenting::new(host, swap_chain, window) {
                 Ok(made) => made,
                 Err(why) => {
@@ -4288,7 +4555,10 @@ pub(crate) fn present(
         return false;
     };
     let (generator, each) = target;
-    let Some(p) = presenting.as_mut() else { return false };
+    let Some(p) = presenting.as_mut() else {
+        disable_midframe();
+        return false;
+    };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -4313,6 +4583,7 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        disable_midframe();
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -4446,6 +4717,7 @@ pub(crate) fn present(
     {
         // catch_up emptied the pacer. As for resize, keep the presenter
         // private until the wait and any proxy callback drain are over.
+        disable_midframe();
         let mut owner = presenting.take().expect("presenting side in use");
         drop(presenting);
         let result = proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain, owner.wait());
@@ -4685,6 +4957,7 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     if (!use_proxy && feature.is_none()) || failure.is_some() {
+        disable_midframe();
         if let Some(proxy) = proxy.as_deref_mut() {
             proxy.disable(swap_chain);
         }
@@ -4722,6 +4995,7 @@ pub(crate) fn present(
         return true;
     }
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
+        disable_midframe();
         let outcome = p.show_proxy(host, proxy, reflex);
         return finish_proxy_show(
             outcome,
@@ -4774,14 +5048,11 @@ pub(crate) fn present(
     // preparation earlier and stays the start of the pictures' times.
     let sent = Instant::now();
     if midframe_on(host) {
-        let prev = MIDFRAME_LISTS.swap(0, Relaxed);
-        let target = p.mid.arm_for_next_frame(prev, each);
-        if p.sent > before && each == 1 {
+        let arm = p.sent > before && each == 1;
+        if arm {
             p.mid.push_observe(p.sent, sent, true, false);
-            MIDFRAME_TARGET.store(p.mid.target_for_present(target), Release);
-        } else {
-            MIDFRAME_TARGET.store(0, Release);
         }
+        midframe_finish_frame(&MIDFRAME, &mut p.mid, each, arm);
     }
     if generator == Generator::Fsr {
         log_fsr_status(false, over.len(), false, &p.swap_chain);
@@ -4836,9 +5107,9 @@ pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option
 /// the slot stops the pacer and midframe submissions while we wait without
 /// holding PRESENTING. A timeout restores the old state for either path.
 fn take_for_resize() -> Result<Option<Presenting>, ()> {
-    // Release pairs with the Acquire recheck in graphics_submitted.
-    MIDFRAME_TARGET.store(0, Release);
+    disable_midframe();
     let mut drained = take_drained(&PRESENTING, |p| {
+        disable_midframe();
         p.mid.observe.clear();
         DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
         p.waiting.clear();
@@ -5550,7 +5821,7 @@ fn pacer() {
             let queued = queue_time(took, &anchor);
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
-            let mid_armed = midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
+            let mid_armed = midframe_on(host) && midframe_state().is_armed();
             let wait_limit = anchor_wait_limit(p.interval, most, mid_armed);
             if made || took >= wait_limit {
                 p.anchor = None;
@@ -5568,7 +5839,7 @@ fn pacer() {
                         );
                     }
                     if armed_deadlines(&mut p.waiting, since, took, queued, step) {
-                        MIDFRAME_TARGET.store(0, Release);
+                        disarm_midframe_injection();
                     }
                 } else {
                     anchor_deadlines(&mut p.waiting, since, took.min(most));
@@ -5658,7 +5929,7 @@ fn pacer() {
                         p.meter.skipped += skipped;
                         p.show(host, shown, None);
                         if midframe_on(host) {
-                            MIDFRAME_TARGET.store(0, Release);
+                            disarm_midframe_injection();
                             if p.sent > before && generated_each() == 1 && matches!(shown, Shown::Kept) {
                                 p.mid.push_observe(p.sent, Instant::now(), false, false);
                             }
@@ -6674,10 +6945,36 @@ mod card_time_tests {
 #[cfg(test)]
 mod midframe_tests {
     use super::{
-        Anchor, Crossing, Duration, Instant, Midframe, OBSERVE_STALE, Shown, VecDeque, anchor_deadlines,
-        anchor_wait_cap, anchor_wait_limit, armed_deadlines, crossing, midframe_decide, midframe_default,
-        queue_time,
+        Acquire, Anchor, AtomicU64, Crossing, Duration, Instant, MIDFRAME_COUNTING,
+        MIDFRAME_GEN_MASK, MIDFRAME_MAX_COUNT, Midframe, MidframePacked, MidframeState, MidframeWord,
+        OBSERVE_STALE, Relaxed, Shown, VecDeque, anchor_deadlines, anchor_wait_cap, anchor_wait_limit,
+        armed_deadlines, crossing, disable_midframe_word, disarm_midframe_injection_word, midframe_decide,
+        midframe_default, midframe_finish_frame, midframe_record_lists, midframe_record_lists_after_load,
+        next_midframe_gen, queue_time,
     };
+
+    impl MidframeWord for loom::sync::atomic::AtomicU64 {
+        fn load_acquire(&self) -> u64 {
+            self.load(loom::sync::atomic::Ordering::Acquire)
+        }
+
+        fn fetch_update_acqrel_acquire(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+            self.fetch_update(
+                loom::sync::atomic::Ordering::AcqRel,
+                loom::sync::atomic::Ordering::Acquire,
+                f,
+            )
+        }
+
+        fn compare_exchange_acqrel_acquire(&self, current: u64, new: u64) -> Result<u64, u64> {
+            self.compare_exchange(
+                current,
+                new,
+                loom::sync::atomic::Ordering::AcqRel,
+                loom::sync::atomic::Ordering::Acquire,
+            )
+        }
+    }
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
@@ -6979,6 +7276,464 @@ mod midframe_tests {
         mid.reset_for_mode_switch();
         assert!(mid.observe.is_empty());
         assert_eq!(mid.target_for_present(target), target);
+    }
+
+    #[test]
+    fn midframe_disabled_submissions_do_not_accumulate_or_corrupt_initial_ema() {
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Disabled, 0).encode());
+        let mut mid = Midframe::new();
+
+        for _ in 0..50 {
+            for _ in 0..4 {
+                assert_eq!(midframe_record_lists(&word, 50), None);
+            }
+        }
+        assert_eq!(
+            MidframePacked::decode(word.load(Relaxed)).lists,
+            0,
+            "MIDFRAME lists must stay 0 while manual 2x FG splitting is disabled"
+        );
+
+        let frame1 = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(frame1, MidframeState::Counting);
+        assert_eq!(
+            mid.prev_lists, 0.0,
+            "initial EMA on enable must not absorb frames submitted while disabled"
+        );
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        for _ in 0..4 {
+            assert_eq!(midframe_record_lists(&word, 50), None);
+        }
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 200);
+
+        let frame2 = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(mid.prev_lists, 200.0);
+        assert_eq!(frame2, MidframeState::Armed(100));
+    }
+
+    #[test]
+    fn midframe_counts_full_frame_after_injection_and_on_shallow_queue() {
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Armed(100), 0).encode());
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(200, 1), 100);
+
+        assert_eq!(midframe_record_lists(&word, 40), None);
+        assert_eq!(midframe_record_lists(&word, 40), None);
+        let (total, epoch) = midframe_record_lists(&word, 40).expect("should hit armed target at 120");
+        assert_eq!(total, 120);
+
+        assert!(disarm_midframe_injection_word(&word, Some(epoch)));
+        let after_disarm = MidframePacked::decode(word.load(Acquire));
+        assert_eq!(after_disarm.state, MidframeState::Counting);
+        assert!(!after_disarm.state.is_armed());
+
+        assert_eq!(midframe_record_lists(&word, 80), None);
+        assert_eq!(
+            MidframePacked::decode(word.load(Relaxed)).lists,
+            200,
+            "tail submissions after midframe injection must still count toward the frame total"
+        );
+
+        let next = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(mid.prev_lists, 200.0);
+        assert_eq!(next, MidframeState::Armed(100));
+
+        mid.note_queue_depth(Duration::from_millis(1), Duration::from_millis(16));
+        let shallow = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(shallow, MidframeState::Counting);
+        assert!(!shallow.is_armed());
+
+        assert_eq!(midframe_record_lists(&word, 160), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 160);
+
+        mid.note_queue_depth(Duration::from_millis(12), Duration::from_millis(16));
+        let rearmed = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert!((mid.prev_lists - 194.0).abs() < 1e-9);
+        assert_eq!(rearmed, MidframeState::Armed(97));
+    }
+
+    #[test]
+    fn midframe_disable_and_reenable_cycles_reset_cleanly_without_stale_counts() {
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Disabled, 0).encode());
+        let mut mid = Midframe::new();
+
+        // Disabled -> disarm stays Disabled (never turns into Counting).
+        assert!(!disarm_midframe_injection_word(&word, None));
+        assert_eq!(MidframePacked::decode(word.load(Acquire)).state, MidframeState::Disabled);
+
+        // Enable -> Frame 1 (bootstrap) -> Frame 2 (200 lists -> armed at 100).
+        assert_eq!(midframe_finish_frame(&word, &mut mid, 1, true), MidframeState::Counting);
+        assert_eq!(midframe_record_lists(&word, 200), None);
+        assert_eq!(
+            midframe_finish_frame(&word, &mut mid, 1, true),
+            MidframeState::Armed(100)
+        );
+
+        // 3x FG (each == 2) disables counting and clears residual counts.
+        assert_eq!(midframe_finish_frame(&word, &mut mid, 2, true), MidframeState::Disabled);
+        assert_eq!(midframe_record_lists(&word, 200), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        // Explicit disable + 30 disabled frames + synthetic Disabled residual count.
+        disable_midframe_word(&word);
+        for _ in 0..30 {
+            assert_eq!(midframe_record_lists(&word, 200), None);
+        }
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+        let disabled_epoch = MidframePacked::decode(word.load(Relaxed)).epoch;
+        word.store(
+            MidframePacked::new(disabled_epoch, MidframeState::Disabled, 37).encode(),
+            Relaxed,
+        );
+
+        // Re-enable with a fresh Midframe: Frame 1 must discard any residual while Disabled.
+        let mut fresh_mid = Midframe::new();
+        let reenable_frame1 = midframe_finish_frame(&word, &mut fresh_mid, 1, true);
+        assert_eq!(reenable_frame1, MidframeState::Counting);
+        assert_eq!(fresh_mid.prev_lists, 0.0);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        // Frame 2 measures 120 lists cleanly.
+        assert_eq!(midframe_record_lists(&word, 120), None);
+        let reenable_frame2 = midframe_finish_frame(&word, &mut fresh_mid, 1, true);
+        assert_eq!(fresh_mid.prev_lists, 120.0);
+        assert_eq!(reenable_frame2, MidframeState::Armed(60));
+    }
+
+    #[test]
+    fn midframe_state_round_trip_and_bounds() {
+        for state in [
+            MidframeState::Disabled,
+            MidframeState::Counting,
+            MidframeState::Armed(1),
+            MidframeState::Armed(100),
+            MidframeState::Armed(MIDFRAME_COUNTING - 1),
+        ] {
+            assert_eq!(MidframeState::decode_raw(state.encode_raw()), state);
+        }
+        for (epoch, lists) in [(0, 0), (1, 17), (MIDFRAME_GEN_MASK, MIDFRAME_MAX_COUNT)] {
+            let packed = MidframePacked::new(epoch, MidframeState::Armed(123), lists);
+            assert_eq!(MidframePacked::decode(packed.encode()), packed);
+        }
+        assert_eq!(next_midframe_gen(MIDFRAME_GEN_MASK), 0);
+        assert_eq!(MidframeState::for_present(0), MidframeState::Counting);
+        assert_eq!(MidframeState::for_present(1), MidframeState::Armed(1));
+        assert_eq!(
+            MidframeState::for_present(usize::MAX),
+            MidframeState::Armed(MIDFRAME_COUNTING - 1)
+        );
+        assert!(!MidframeState::Disabled.is_armed());
+        assert!(!MidframeState::Counting.is_armed());
+        assert!(MidframeState::Armed(1).is_armed());
+    }
+
+    #[test]
+    fn midframe_active_disarmed_frame_keeps_counting_next_frame_sample() {
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Armed(100), 0).encode());
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(200, 1), 100);
+
+        let (total, epoch) = midframe_record_lists(&word, 120).expect("crosses Armed(100)");
+        assert_eq!(total, 120);
+        assert!(disarm_midframe_injection_word(&word, Some(epoch)));
+        assert_eq!(midframe_record_lists(&word, 80), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 200);
+
+        // `each == 1 && !arm` (e.g., `p.sent <= before` in `present()`) must keep
+        // counting rather than transitioning to Disabled.
+        let disarmed = midframe_finish_frame(&word, &mut mid, 1, false);
+        assert_eq!(disarmed, MidframeState::Counting);
+        assert_eq!(MidframePacked::decode(word.load(Acquire)).state, MidframeState::Counting);
+        assert!(!disarmed.is_armed());
+        assert_eq!(mid.prev_lists, 200.0);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        // Next frame accumulates cleanly without injecting and feeds the EMA.
+        assert_eq!(midframe_record_lists(&word, 80), None);
+        assert_eq!(midframe_record_lists(&word, 80), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 160);
+
+        let rearmed = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert!((mid.prev_lists - 194.0).abs() < 1e-9);
+        assert_eq!(rearmed, MidframeState::Armed(97));
+
+        // Transitioning from Disabled on an active-but-disarmed frame (`each == 1 && !arm`)
+        // must discard any residual count and still leave state in Counting for the next frame.
+        disable_midframe_word(&word);
+        let disabled_epoch = MidframePacked::decode(word.load(Relaxed)).epoch;
+        word.store(
+            MidframePacked::new(disabled_epoch, MidframeState::Disabled, 37).encode(),
+            Relaxed,
+        );
+        let mut fresh_mid = Midframe::new();
+        let boot_disarmed = midframe_finish_frame(&word, &mut fresh_mid, 1, false);
+        assert_eq!(boot_disarmed, MidframeState::Counting);
+        assert_eq!(fresh_mid.prev_lists, 0.0);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        assert_eq!(midframe_record_lists(&word, 120), None);
+        let boot_next = midframe_finish_frame(&word, &mut fresh_mid, 1, true);
+        assert_eq!(fresh_mid.prev_lists, 120.0);
+        assert_eq!(boot_next, MidframeState::Armed(60));
+
+        // Negative control: 3x+ FG (`each != 1 && !arm`) still transitions to Disabled.
+        let multi_fg = midframe_finish_frame(&word, &mut fresh_mid, 2, false);
+        assert_eq!(multi_fg, MidframeState::Disabled);
+        assert_eq!(midframe_record_lists(&word, 50), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+    }
+
+    #[test]
+    fn paused_submitter_after_disable_rollover_and_reenable_cannot_contaminate_next_frame() {
+        let word = AtomicU64::new(MidframePacked::new(0, MidframeState::Armed(10), 0).encode());
+        let initial_armed = MidframePacked::decode(word.load(Acquire));
+        assert_eq!(initial_armed.state, MidframeState::Armed(10));
+
+        // Paused submitter is suspended right after `load_acquire()`. Presenter disables,
+        // rolls over, and re-enables into Counting.
+        disable_midframe_word(&word);
+        let mut mid = Midframe::new();
+        let reenabled = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(reenabled, MidframeState::Counting);
+        assert_eq!(mid.prev_lists, 0.0);
+
+        // Resuming the paused old-frame submitter must reject on generation mismatch.
+        assert_eq!(midframe_record_lists_after_load(&word, initial_armed, 37), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+
+        // Finishing the new frame must observe prev_lists == 0.0 (never 37.0).
+        let after_counting = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(after_counting, MidframeState::Counting);
+        assert_eq!(mid.prev_lists, 0.0);
+
+        // Same pause across re-enable into Armed(20): stale snapshot cannot inject or disarm.
+        assert_eq!(midframe_record_lists(&word, 40), None);
+        let armed_next = midframe_finish_frame(&word, &mut mid, 1, true);
+        assert_eq!(armed_next, MidframeState::Armed(20));
+        assert!(!disarm_midframe_injection_word(&word, Some(initial_armed.epoch)));
+        assert_eq!(
+            MidframePacked::decode(word.load(Acquire)).state,
+            MidframeState::Armed(20),
+            "stale trigger generation must not disarm a newer frame"
+        );
+        assert_eq!(midframe_record_lists_after_load(&word, initial_armed, 37), None);
+        assert_eq!(MidframePacked::decode(word.load(Relaxed)).lists, 0);
+    }
+
+    #[test]
+    fn loom_disable_then_finish_preserves_disabled_and_discards_residual() {
+        let saw_disarm = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_disarm_model = std::sync::Arc::clone(&saw_disarm);
+
+        loom::model(move || {
+            use loom::sync::{Arc, atomic::AtomicU64 as LoomAtomicU64};
+            use loom::thread;
+
+            let word = Arc::new(LoomAtomicU64::new(
+                MidframePacked::new(0, MidframeState::Armed(10), 0).encode(),
+            ));
+
+            let submit_word = Arc::clone(&word);
+            let saw_disarm_thread = std::sync::Arc::clone(&saw_disarm_model);
+            let submitter = thread::spawn(move || {
+                let initial = MidframePacked::decode(submit_word.load_acquire());
+                if let Some((_, epoch)) =
+                    midframe_record_lists_after_load(&*submit_word, initial, 37)
+                {
+                    saw_disarm_thread.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = disarm_midframe_injection_word(&*submit_word, Some(epoch));
+                }
+                initial.state
+            });
+
+            disable_midframe_word(&*word);
+            assert_eq!(
+                MidframePacked::decode(word.load_acquire()).state,
+                MidframeState::Disabled,
+                "Disabled must never be overwritten by a racing disarm"
+            );
+
+            let mut mid = Midframe::new();
+            let next = midframe_finish_frame(&*word, &mut mid, 1, true);
+            assert_eq!(next, MidframeState::Counting);
+            assert_eq!(
+                mid.prev_lists, 0.0,
+                "no count from a Disabled stretch may reach prev_lists"
+            );
+
+            let observed = submitter.join().expect("submitter");
+            let end = MidframePacked::decode(word.load_acquire());
+            assert_eq!(end.state, MidframeState::Counting);
+            if observed == MidframeState::Counting {
+                assert_eq!(end.lists, 37);
+            } else {
+                assert_eq!(end.lists, 0);
+            }
+        });
+
+        assert!(saw_disarm.load(Relaxed), "loom model must exercise the disarm race");
+    }
+
+    #[test]
+    fn loom_residual_count_after_disable_is_discarded_on_reenable() {
+        let saw_before_disable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_rejected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_before_model = std::sync::Arc::clone(&saw_before_disable);
+        let saw_rejected_model = std::sync::Arc::clone(&saw_rejected);
+
+        loom::model(move || {
+            use loom::sync::{Arc, atomic::AtomicU64 as LoomAtomicU64};
+            use loom::thread;
+
+            let word = Arc::new(LoomAtomicU64::new(
+                MidframePacked::new(0, MidframeState::Armed(10), 0).encode(),
+            ));
+
+            let submit_word = Arc::clone(&word);
+            let saw_before_thread = std::sync::Arc::clone(&saw_before_model);
+            let saw_rejected_thread = std::sync::Arc::clone(&saw_rejected_model);
+            let submitter = thread::spawn(move || {
+                if let Some((_, epoch)) = midframe_record_lists(&*submit_word, 37) {
+                    saw_before_thread.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = disarm_midframe_injection_word(&*submit_word, Some(epoch));
+                } else {
+                    saw_rejected_thread.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+
+            disable_midframe_word(&*word);
+            submitter.join().expect("submitter");
+
+            let disabled_word = MidframePacked::decode(word.load_acquire());
+            assert_eq!(
+                disabled_word.state,
+                MidframeState::Disabled,
+                "Disabled must hold after concurrent submit/disarm"
+            );
+            assert_eq!(
+                disabled_word.lists, 0,
+                "disable must atomically clear list counts with zero residual"
+            );
+
+            // Subsequent submissions while Disabled do not change lists.
+            assert_eq!(midframe_record_lists(&*word, 200), None);
+            assert_eq!(MidframePacked::decode(word.load_acquire()).lists, 0);
+
+            // Re-enable transitions cleanly to Counting with prev_lists == 0.0.
+            let mut fresh_mid = Midframe::new();
+            let frame1 = midframe_finish_frame(&*word, &mut fresh_mid, 1, true);
+            assert_eq!(frame1, MidframeState::Counting);
+            assert_eq!(fresh_mid.prev_lists, 0.0);
+            assert_eq!(MidframePacked::decode(word.load_acquire()).lists, 0);
+
+            assert_eq!(midframe_record_lists(&*word, 120), None);
+            let frame2 = midframe_finish_frame(&*word, &mut fresh_mid, 1, true);
+            assert_eq!(fresh_mid.prev_lists, 120.0);
+            assert_eq!(frame2, MidframeState::Armed(60));
+        });
+
+        assert!(saw_before_disable.load(Relaxed), "loom must explore submit-before-disable");
+        assert!(saw_rejected.load(Relaxed), "loom must explore submit-after-disable");
+    }
+
+    #[test]
+    fn loom_reenable_publishes_cleared_lists_before_arming() {
+        let saw_disabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_disabled_model = std::sync::Arc::clone(&saw_disabled);
+        let saw_armed_model = std::sync::Arc::clone(&saw_armed);
+
+        loom::model(move || {
+            use loom::sync::{Arc, atomic::AtomicU64 as LoomAtomicU64};
+            use loom::thread;
+
+            let word = Arc::new(LoomAtomicU64::new(
+                MidframePacked::new(0, MidframeState::Disabled, 99).encode(),
+            ));
+
+            let submit_word = Arc::clone(&word);
+            let submitter = thread::spawn(move || midframe_record_lists(&*submit_word, 37));
+
+            let mut mid = Midframe::new();
+            assert_eq!(mid.arm_for_next_frame(200, 1), 100);
+            let next = midframe_finish_frame(&*word, &mut mid, 1, true);
+            assert_eq!(next, MidframeState::Armed(100));
+            assert_eq!(mid.prev_lists, 200.0);
+
+            let recorded = submitter.join().expect("submitter");
+            assert_eq!(
+                recorded, None,
+                "generation-packed finish must publish lists=0 before Armed(100) so 99+37 never crosses target"
+            );
+            match MidframePacked::decode(word.load_acquire()).lists {
+                0 => saw_disabled_model.store(true, std::sync::atomic::Ordering::Relaxed),
+                37 => saw_armed_model.store(true, std::sync::atomic::Ordering::Relaxed),
+                other => panic!("unexpected list count after re-enable: {other}"),
+            }
+        });
+
+        assert!(saw_disabled.load(Relaxed), "loom model must explore Disabled load");
+        assert!(saw_armed.load(Relaxed), "loom model must explore Armed load");
+    }
+
+    #[test]
+    fn loom_paused_submitter_across_disable_rollover_reenable_cannot_contaminate_next_frame() {
+        let saw_pause_across_reenable =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_pause_model = std::sync::Arc::clone(&saw_pause_across_reenable);
+
+        loom::model(move || {
+            use loom::sync::{Arc, atomic::AtomicU64 as LoomAtomicU64};
+            use loom::thread;
+
+            let word = Arc::new(LoomAtomicU64::new(
+                MidframePacked::new(0, MidframeState::Armed(10), 0).encode(),
+            ));
+
+            let initial = MidframePacked::decode(word.load_acquire());
+            assert_eq!(initial.state, MidframeState::Armed(10));
+
+            let submit_word = Arc::clone(&word);
+            let saw_pause_thread = std::sync::Arc::clone(&saw_pause_model);
+            let submitter = thread::spawn(move || {
+                let res = midframe_record_lists_after_load(&*submit_word, initial, 37);
+                if let Some((_, g)) = res {
+                    let _ = disarm_midframe_injection_word(&*submit_word, Some(g));
+                }
+                let after = MidframePacked::decode(submit_word.load_acquire());
+                if res.is_none() && after.state == MidframeState::Counting {
+                    saw_pause_thread.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+
+            // Presenter disables, rolls over, and re-enables into active Counting.
+            disable_midframe_word(&*word);
+            let mut mid = Midframe::new();
+            let reenabled = midframe_finish_frame(&*word, &mut mid, 1, true);
+            assert_eq!(reenabled, MidframeState::Counting);
+            assert_eq!(mid.prev_lists, 0.0);
+
+            submitter.join().expect("submitter");
+            let post_join = MidframePacked::decode(word.load_acquire());
+            assert_eq!(post_join.state, MidframeState::Counting);
+            assert_eq!(
+                post_join.lists, 0,
+                "paused submitter resuming after disable + rollover + re-enable must not add 37 to the new frame"
+            );
+
+            let follow_up = midframe_finish_frame(&*word, &mut mid, 1, true);
+            assert_eq!(follow_up, MidframeState::Counting);
+            assert_eq!(
+                mid.prev_lists, 0.0,
+                "next frame after disable + rollover + re-enable must preserve prev_lists == 0.0"
+            );
+        });
+
+        assert!(
+            saw_pause_across_reenable.load(Relaxed),
+            "loom model must explore pausing after Armed(10) load until after disable + rollover + re-enable"
+        );
     }
 }
 
