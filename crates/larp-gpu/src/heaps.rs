@@ -32,25 +32,32 @@
 //! byte before it is read too.
 //!
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
-//! for it, so that pieces gather in few heaps and the others empty. A heap
-//! with every piece free is released, but for one spare of each kind kept
-//! empty for the next buffers: made and let go every frame, they would
-//! otherwise make and release a heap at the boundary, also while the card's
-//! use is past the layer's target, where it stays on a small card. So
-//! memory the reserved buffers give back is the card's again, but for one
-//! heap. A heap's number stays its own while it lives (pieces name it); a released
-//! one's number is taken by the next heap made. Releasing is safe once every
-//! piece is free: a buffer's piece is given back when the host destroys the
-//! buffer, and a [`Tiles`] only once no tile is mapped to it and no
-//! submission may use it.
+//! for it, so that pieces gather in few heaps and the others empty. Keep at
+//! most one empty spare heap per kind to avoid frame-boundary churn; any
+//! excess empty heap is released immediately in [`put_back`]. `Brief` spares
+//! always expire after 30 seconds ([`SPARE_IDLE`]) of continuous disuse. Other
+//! kinds keep their sole spare indefinitely when `crate::cardmem` reports ample
+//! budget and headroom (or when DXGI reports no figures), and expire it after
+//! 30 seconds of continuous disuse when local (`Place::Card`) or non-local
+//! (`Place::Pc`) budget or headroom is tight. A heap's number stays its own
+//! while it lives (pieces name it); a released one's number is taken by the
+//! next heap made. Releasing is safe once every piece is free: a buffer's
+//! piece is given back when the host destroys the buffer, and a [`Tiles`]
+//! only once no tile is mapped to it and no submission may use it.
 //!
-//! **The lock.** `POOLS` protects the table of heaps and their free pieces.
-//! The driver call that makes a heap is made with no lock held; the heap is
-//! installed under the lock afterwards, its number looked for again there
-//! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//! **The lock.** `POOLS` protects only the table of heaps, their free pieces,
+//! and idle spare timestamps. `CreateHeap`, `crate::cardmem::snapshot()`
+//! (`cardmem::LOOK` -> DXGI `QueryVideoMemoryInfo` -> `texheap`), and heap
+//! releases (`release` / `crate::host::retire`) happen strictly outside
+//! `POOLS`. [`put_back`] (called from `Piece::release` during any buffer's
+//! last `Release`, which may execute under a title lock where
+//! `crate::cardmem::room()` forbids taking a look) never calls
+//! `crate::cardmem::snapshot()`; budget-checked idle-spare expiry runs only
+//! from [`second`] and [`take`]'s growth slow path.
 //!
 //! The opt-in RT split and timed spare release are adapted under GPL-3.0-or-later
-//! from sousanamain/larp (91ab133c). Only the Brief spare expires here.
+//! from sousanamain/larp (91ab133c); `Brief` always expires after 30 seconds,
+//! while the other kinds expire after 30 seconds only under `cardmem` pressure.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -66,6 +73,11 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// Minimum effective card-memory budget to retain idle 128 MiB spare heaps.
+const SPARE_BUDGET_MIN: u64 = 10 << 30;
+/// Treat the last 5% of DXGI non-local (shared) memory as headroom before
+/// parking idle host-visible spare heaps, matching `cardmem`'s shared margin.
+const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
 /// where it is larger than [`MOST`] (the caller commits it).
@@ -94,7 +106,13 @@ pub(crate) enum Kind {
 }
 
 const KINDS: usize = Kind::Brief as usize + 1;
-const BRIEF_IDLE: Duration = Duration::from_secs(30);
+const ALL_KINDS: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Brief];
+/// Reserve room for the four regular spares (`Card`, `Upload`, `ReadBack`,
+/// `Shared`) before retaining spares indefinitely under `cardmem` headroom.
+const BASE_SPARE_BYTES: u64 = (KINDS - 1) as u64 * HEAP;
+/// Continuous disuse before a `Brief` spare (always) or a pressured spare
+/// (when [`should_retain_spare`] returns `false`) is released.
+const SPARE_IDLE: Duration = Duration::from_secs(30);
 static CARD_SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn card_split_in(value: Option<&std::ffi::OsStr>) -> bool {
@@ -255,8 +273,9 @@ struct Pool<T = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap<T>>>,
     creation: HeapCreation,
-    /// Slot and time of the last piece's return, only for the Brief pool.
-    brief_spare: Option<(usize, Instant)>,
+    /// Slot and time of the last piece's return when this pool holds a sole
+    /// empty spare heap.
+    idle_spare: Option<(usize, Instant)>,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
@@ -284,13 +303,76 @@ impl<T: Clone> Pool<T> {
             && let Some(h) = self.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
-            if self.brief_spare.is_some_and(|(slot, _)| slot == i) {
-                self.brief_spare = None;
+            if self.idle_spare.is_some_and(|(slot, _)| slot == i) {
+                self.idle_spare = None;
             }
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
     }
+}
+
+/// Card-memory figures used to decide whether to retain an empty spare heap.
+#[derive(Clone, Copy, Debug)]
+struct SpareBudget {
+    local: crate::cardmem::Figures,
+    /// `cardmem::spare_bytes(Some(snapshot), 0)`: half the local room under
+    /// `target()`, clamped to `[SPARE_LEAST, SPARE_MOST]`, or `SPARE_LEAST`
+    /// under combined local + shared spill pressure.
+    card_spare_ceiling: u64,
+    non_local_budget: u64,
+    non_local_used: u64,
+}
+
+impl SpareBudget {
+    fn from_snapshot(s: crate::cardmem::Snapshot) -> Self {
+        Self {
+            local: s.local,
+            card_spare_ceiling: crate::cardmem::spare_bytes(Some(s), 0),
+            non_local_budget: s.non_local_budget,
+            non_local_used: s.non_local_used,
+        }
+    }
+}
+
+fn current_spare_budget() -> Option<SpareBudget> {
+    crate::cardmem::snapshot().map(SpareBudget::from_snapshot)
+}
+
+/// Whether `kind` may keep its sole empty 128 MiB spare heap indefinitely
+/// past [`SPARE_IDLE`] under `budget`.
+///
+/// `Brief` always expires after [`SPARE_IDLE`]. Without DXGI figures (`None`),
+/// every other kind retains one spare indefinitely. `Card` spares are gated by
+/// local budget and `cardmem::spare_bytes` headroom (including combined
+/// local+shared spill pressure); otherwise they stay parked for [`SPARE_IDLE`]
+/// to avoid per-frame `CreateHeap` churn before expiring. Host-visible kinds
+/// (`Upload`, `ReadBack`, `Shared`) use only DXGI non-local budget/headroom.
+fn should_retain_spare(kind: Kind, budget: Option<SpareBudget>) -> bool {
+    if kind == Kind::Brief {
+        return false;
+    }
+    let Some(b) = budget else {
+        return true;
+    };
+    let place = kind.place();
+    if place == crate::hostmem::Place::Card {
+        if b.local.budget < SPARE_BUDGET_MIN {
+            return false;
+        }
+        let room = b.local.target().saturating_sub(b.local.used);
+        if room < b.local.reserve() || b.card_spare_ceiling < BASE_SPARE_BYTES {
+            return false;
+        }
+    }
+    if place == crate::hostmem::Place::Pc && b.non_local_budget != 0 {
+        let non_local_room = b.non_local_budget.saturating_sub(b.non_local_used);
+        let non_local_floor = (b.non_local_budget / NON_LOCAL_MARGIN_DIVISOR).max(BASE_SPARE_BYTES);
+        if non_local_room < non_local_floor {
+            return false;
+        }
+    }
+    true
 }
 
 static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool::new() }; KINDS]);
@@ -325,6 +407,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
+    // Before creating a new 128 MiB heap, reclaim any other kind's spare that
+    // has been continuously idle for at least `SPARE_IDLE` and is disallowed
+    // by `cardmem`. Lock order: `POOLS` is not held here; `sweep_idle` samples
+    // `cardmem::snapshot()` and drops heaps strictly outside `POOLS`.
+    sweep_idle(&POOLS, Instant::now(), Some(kind), current_spare_budget, release);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -398,17 +485,123 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     Some((heap, number, 0))
 }
 
+/// Returns which pools (excluding `skip_kind`) currently hold a sole empty
+/// spare that has been continuously idle for at least [`SPARE_IDLE`].
+fn due_idle_kinds<T>(pools: &[Pool<T>; KINDS], skip_kind: Option<Kind>, now: Instant) -> [bool; KINDS] {
+    let mut due = [false; KINDS];
+    for kind in ALL_KINDS {
+        if skip_kind == Some(kind) {
+            continue;
+        }
+        let pool = &pools[kind as usize];
+        if let Some((slot, since)) = pool.idle_spare
+            && now.saturating_duration_since(since) >= SPARE_IDLE
+            && pool.heaps.get(slot).and_then(Option::as_ref).is_some_and(Heap::empty)
+        {
+            due[kind as usize] = true;
+        }
+    }
+    due
+}
+
+/// Reclaims sole empty spare heaps whose idle duration has reached [`SPARE_IDLE`]
+/// and that are not retained indefinitely under `budget`.
+///
+/// Called under `POOLS` after sampling `cardmem` outside `POOLS`, re-verifying
+/// `idle_spare`, elapsed duration, and `Heap::empty()` so a spare reused in the
+/// unlocked window is never dropped.
+fn trim_pools<T>(
+    pools: &mut [Pool<T>; KINDS],
+    budget: Option<SpareBudget>,
+    skip_kind: Option<Kind>,
+    now: Instant,
+) -> Vec<(Kind, Heap<T>)> {
+    let mut released = Vec::new();
+    for kind in ALL_KINDS {
+        if skip_kind == Some(kind) || should_retain_spare(kind, budget) {
+            continue;
+        }
+        let pool = &mut pools[kind as usize];
+        let Some((slot, since)) = pool.idle_spare else {
+            continue;
+        };
+        if now.saturating_duration_since(since) < SPARE_IDLE {
+            continue;
+        }
+        if pool.heaps.get(slot).and_then(Option::as_ref).is_some_and(Heap::empty) {
+            pool.idle_spare = None;
+            if let Some(heap) = pool.heaps[slot].take() {
+                released.push((kind, heap));
+            }
+        } else {
+            pool.idle_spare = None;
+        }
+    }
+    released
+}
+
+/// Sweeps idle spares that have aged at least [`SPARE_IDLE`].
+///
+/// Lock order:
+/// 1. Briefly lock `table` to inspect the 5 `idle_spare` timestamps (`O(KINDS)`).
+/// 2. Release `table` before calling `read_budget()` (`cardmem::snapshot()` ->
+///    `cardmem::LOOK` -> DXGI -> `texheap`), and skip `read_budget()` altogether
+///    if no non-`Brief` spare is due.
+/// 3. Re-lock `table` only if at least one due kind is not retained, re-checking
+///    `idle_spare` and `Heap::empty()` in [`trim_pools`].
+/// 4. Release `table` before calling `retire` (dropping heaps or calling
+///    `crate::host::retire` outside `POOLS`).
+fn sweep_idle<T>(
+    table: &Mutex<[Pool<T>; KINDS]>,
+    now: Instant,
+    skip_kind: Option<Kind>,
+    read_budget: impl FnOnce() -> Option<SpareBudget>,
+    mut retire: impl FnMut(Kind, Heap<T>),
+) {
+    let due = {
+        let pools = table.lock().unwrap_or_else(|e| e.into_inner());
+        due_idle_kinds(&pools, skip_kind, now)
+    };
+    if !due.iter().any(|&d| d) {
+        return;
+    }
+    let need_budget = ALL_KINDS
+        .into_iter()
+        .any(|kind| kind != Kind::Brief && due[kind as usize]);
+    let budget = if need_budget { read_budget() } else { None };
+    let any_evictable = ALL_KINDS
+        .into_iter()
+        .any(|kind| due[kind as usize] && !should_retain_spare(kind, budget));
+    if !any_evictable {
+        return;
+    }
+    let released = {
+        let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
+        trim_pools(&mut pools, budget, skip_kind, now)
+    };
+    // Retirement may drop the heap inline, so keep it outside POOLS.
+    for (kind, heap) in released {
+        retire(kind, heap);
+    }
+}
+
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
 fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// A piece free again: joined with the free pieces beside it. Excess empty
+/// heaps (beyond one spare per kind) are released outside `POOLS`; the sole
+/// empty heap stays parked with its idle timestamp so [`second`] and [`take`]
+/// can expire it after [`SPARE_IDLE`] when `cardmem` disallows indefinite
+/// retention.
+///
+/// Lock order: never calls `crate::cardmem::snapshot()`. This runs from
+/// `Piece::release` during a buffer's last `Release`, which may execute
+/// under a title lock where `crate::cardmem::room()` forbids taking a look.
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
-    let released = pools()[kind as usize].put_back(kind, heap, at, len, Instant::now);
+    let released = pools()[kind as usize].put_back(heap, at, len, Instant::now);
     if let Some(h) = released {
         release(kind, h);
     }
@@ -416,10 +609,10 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
 
 impl<T> Pool<T> {
     const fn new() -> Self {
-        Self { heaps: Vec::new(), creation: HeapCreation::Ready(0), brief_spare: None }
+        Self { heaps: Vec::new(), creation: HeapCreation::Ready(0), idle_spare: None }
     }
 
-    fn put_back(&mut self, kind: Kind, heap: usize, at: u64, len: u64, now: impl FnOnce() -> Instant) -> Option<Heap<T>> {
+    fn put_back(&mut self, heap: usize, at: u64, len: u64, now: impl FnOnce() -> Instant) -> Option<Heap<T>> {
         let h = self.heaps.get_mut(heap)?.as_mut()?;
         h.free.give_back(at, len);
         if !h.empty() {
@@ -428,35 +621,18 @@ impl<T> Pool<T> {
         if self.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
             return self.heaps[heap].take();
         }
-        if kind == Kind::Brief {
-            self.brief_spare = Some((heap, now()));
-        }
+        self.idle_spare = Some((heap, now()));
         None
     }
 }
 
-/// Called once a second during presentation. No pool lock until an RT allocation
-/// has enabled the split, and no search through in-use heaps.
+/// Called once a second during presentation (never under a title lock).
+/// Reclaims any sole empty spare heap that has been continuously idle for
+/// at least [`SPARE_IDLE`] and is not retained under `cardmem` (plus the
+/// opt-in `Brief` spare unconditionally). Inspects only the five `idle_spare`
+/// slots under `POOLS`, skipping `cardmem` when nothing non-`Brief` is due.
 pub(crate) fn second(now: Instant) {
-    if CARD_SPLIT.get() == Some(&true) {
-        sweep_brief(&POOLS, now, |heap| release(Kind::Brief, heap));
-    }
-}
-
-fn sweep_brief<T>(table: &Mutex<[Pool<T>; KINDS]>, now: Instant, retire: impl FnOnce(Heap<T>)) {
-    let expired = {
-        let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
-        let pool = &mut pools[Kind::Brief as usize];
-        let Some((slot, since)) = pool.brief_spare else { return };
-        if now.saturating_duration_since(since) < BRIEF_IDLE || !pool.heaps[slot].as_ref().is_some_and(Heap::empty) {
-            return;
-        }
-        pool.brief_spare = None;
-        pool.heaps[slot].take()
-    };
-    if let Some(h) = expired {
-        retire(h);
-    }
+    sweep_idle(&POOLS, now, None, current_spare_budget, release);
 }
 
 // Keep the bytes charged until retirement, even after the slot has been reused.
@@ -476,7 +652,7 @@ fn release(kind: Kind, heap: Heap) {
     let released = ReleasedHeap { kind, _heap: heap };
     if kind == Kind::Brief {
         // List holds protect individual pieces through completion. The idle
-        // timer only selects a spare. Both spare and surplus heaps go through
+        // timer and budget only select spares. Every Brief heap goes through
         // the submission gate outside POOLS, since retire can drop inline.
         crate::host::retire(released);
     }
@@ -732,19 +908,22 @@ mod tests {
             for kind in [Kind::Card, Kind::Brief] {
                 let pool = &mut table[kind as usize];
                 pool.heaps.push(Some(Heap { heap: 7u8, free: Free::first_taken(HEAP, 2 * STEP) }));
-                assert!(pool.put_back(kind, 0, 0, STEP, unexpected_clock).is_none());
+                assert!(pool.put_back(0, 0, STEP, unexpected_clock).is_none());
             }
         }
         let sweep = |now| {
             let mut retired = None;
-            sweep_brief(&pools, now, |h| retired = Some(h.heap));
+            sweep_idle(&pools, now, None, || None, |kind, h| {
+                assert_eq!(kind, Kind::Brief);
+                retired = Some(h.heap);
+            });
             retired
         };
         assert_eq!(sweep(due), None, "one piece is still held by the list");
         {
             let mut table = pools.lock().unwrap();
             for kind in [Kind::Card, Kind::Brief] {
-                assert!(table[kind as usize].put_back(kind, 0, STEP, STEP, || due).is_none());
+                assert!(table[kind as usize].put_back(0, STEP, STEP, || due).is_none());
             }
         }
         let expiry = due + Duration::from_secs(30);
@@ -752,13 +931,13 @@ mod tests {
             let mut table = pools.lock().unwrap();
             let pool = &mut table[brief];
             pool.heaps.push(Some(Heap { heap: 8, free: Free::first_taken(HEAP, STEP) }));
-            let surplus = pool.put_back(Kind::Brief, 1, 0, STEP, unexpected_clock);
+            let surplus = pool.put_back(1, 0, STEP, unexpected_clock);
             assert_eq!(surplus.map(|h| h.heap), Some(8), "only one spare per pool");
         }
         assert_eq!(sweep(expiry - Duration::from_millis(1)), None);
         assert_eq!(pools.lock().unwrap()[brief].request(STEP, unexpected_clock), Some(HeapRequest::Existing(7, 0, 0)));
         assert_eq!(sweep(expiry), None, "spare in use again");
-        assert!(pools.lock().unwrap()[brief].put_back(Kind::Brief, 0, 0, STEP, || expiry).is_none());
+        assert!(pools.lock().unwrap()[brief].put_back(0, 0, STEP, || expiry).is_none());
         assert_eq!(sweep(expiry), None, "old deadline was cancelled");
         assert_eq!(sweep(expiry + Duration::from_secs(30)), Some(7));
         assert_eq!(sweep(expiry + Duration::from_secs(60)), None);
@@ -784,13 +963,20 @@ mod tests {
             let mut table = pools.lock().unwrap();
             let pool = &mut table[Kind::Brief as usize];
             pool.heaps.push(Some(Heap { heap: Probe(Arc::downgrade(&pools)), free: Free::first_taken(HEAP, STEP) }));
-            assert!(pool.put_back(Kind::Brief, 0, 0, STEP, || start).is_none());
+            assert!(pool.put_back(0, 0, STEP, || start).is_none());
         }
         let mut retired = false;
-        sweep_brief(&pools, start + Duration::from_secs(30), |heap| {
-            drop(heap);
-            retired = true;
-        });
+        sweep_idle(
+            &pools,
+            start + SPARE_IDLE,
+            None,
+            || panic!("Brief-only expiry must not query cardmem"),
+            |kind, heap| {
+                assert_eq!(kind, Kind::Brief);
+                drop(heap);
+                retired = true;
+            },
+        );
         assert!(retired);
     }
 
@@ -927,9 +1113,21 @@ mod tests {
     /// without a D3D12 device.
     #[test]
     fn uploaded_copies_are_card_heap_pieces_up_to_the_largest() {
+        // Avoid allocating two device heaps at once with the shadow test.
         let _card_pool = super::CARD_POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Trimming visits every pool, and other tests can initialize the
+        // host that supplies the budget. Give this test its own pools.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "uploaded_copies_are_card_heap_pieces_up_to_the_largest",
+            &[],
+            check_uploaded_copies,
+        );
+    }
+
+    fn check_uploaded_copies() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice,
@@ -937,7 +1135,7 @@ mod tests {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
-            eprintln!("no D3D12 device: skipped");
+            eprintln!("skipped: no host GPU here");
             return;
         }
         let device = device.expect("a device");
@@ -951,6 +1149,10 @@ mod tests {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             )
         };
+        // An empty heap expires after `SPARE_IDLE` under pressure. Keep a neighbour
+        // live so the address comparison tests reuse within the same heap.
+        let neighbour = copy(STEP).expect("a live piece in the card heap");
+        let tight = Some(spare_budget(8 * GIB, 4 * GIB, 0, 0, false));
         for size in [STEP, 3 * STEP, MOST] {
             let placed = copy(size).expect("placed in a card heap");
             // SAFETY: a live buffer.
@@ -960,11 +1162,27 @@ mod tests {
             // SAFETY: as above.
             let at = unsafe { placed.GetGPUVirtualAddress() };
             drop(placed);
+            sweep_idle(&POOLS, Instant::now() + SPARE_IDLE, None, || tight, release);
+            assert_eq!(live_heap_count(&pools()), 1, "the heap must still be live");
             let again = copy(size).expect("placed again");
             // SAFETY: as above.
             assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
         }
         assert!(copy(MOST + STEP).is_none(), "past the largest piece: committed by the caller");
+        drop(neighbour);
+        let (_, idle_since) = pools()[Kind::Card as usize]
+            .idle_spare
+            .expect("sole empty Card spare recorded");
+        sweep_idle(
+            &POOLS,
+            idle_since + SPARE_IDLE - Duration::from_millis(1),
+            None,
+            || tight,
+            release,
+        );
+        assert_eq!(live_heap_count(&pools()), 1, "hysteresis retains Card spare before 30s");
+        sweep_idle(&POOLS, idle_since + SPARE_IDLE, None, || tight, release);
+        assert_eq!(live_heap_count(&pools()), 0, "the idle Card spare expires after 30s under pressure");
     }
 
     #[test]
@@ -1052,5 +1270,544 @@ mod tests {
             placed_buffer_initial_state(Kind::ReadBack, D3D12_RESOURCE_STATE_COMMON),
             D3D12_RESOURCE_STATE_COPY_DEST
         );
+    }
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    fn spare_budget(
+        budget: u64,
+        used: u64,
+        non_local_budget: u64,
+        non_local_used: u64,
+        spill_pressure: bool,
+    ) -> SpareBudget {
+        let local = crate::cardmem::Figures { budget, system: budget, used };
+        let card_spare_ceiling = if spill_pressure {
+            crate::cardmem::SPARE_LEAST
+        } else {
+            (local.target().saturating_sub(used) / 2)
+                .clamp(crate::cardmem::SPARE_LEAST, crate::cardmem::SPARE_MOST)
+        };
+        SpareBudget {
+            local,
+            card_spare_ceiling,
+            non_local_budget,
+            non_local_used,
+        }
+    }
+
+    fn empty_pools() -> [Pool<u8>; KINDS] {
+        [const { Pool::new() }; KINDS]
+    }
+
+    fn live_heap_count<T>(pools: &[Pool<T>; KINDS]) -> usize {
+        pools.iter().map(|p| p.heaps.iter().flatten().count()).sum()
+    }
+
+    #[test]
+    fn card_spare_hysteresis_retains_before_30s_and_expires_after_30s_under_pressure() {
+        let start = Instant::now();
+        let cases = [
+            ("8 GiB local budget", Some(spare_budget(8 * GIB, 4 * GIB, 16 * GIB, GIB, false))),
+            ("24 GiB over target", Some(spare_budget(23400 * MIB, 23000 * MIB, 16 * GIB, 2 * GIB, false))),
+        ];
+        for (label, tight) in cases {
+            let pools = test_pools();
+            {
+                let mut table = pools.lock().unwrap();
+                let card = &mut table[Kind::Card as usize];
+                card.heaps.push(Some(Heap { heap: 10u8, free: Free::first_taken(HEAP, STEP) }));
+                // Sole empty Card heap is retained immediately on put_back (no per-frame churn).
+                assert!(card.put_back(0, 0, STEP, || start).is_none(), "{label}: put_back must keep sole spare");
+                assert_eq!(card.idle_spare, Some((0, start)));
+
+                // Excess empty Card heap is released immediately without shifting the 1st spare's clock.
+                card.heaps.push(Some(Heap { heap: 11u8, free: Free::first_taken(HEAP, STEP) }));
+                assert_eq!(
+                    card.put_back(1, 0, STEP, unexpected_clock).map(|h| h.heap),
+                    Some(11),
+                    "{label}: excess empty heap must still release immediately"
+                );
+                assert_eq!(card.idle_spare, Some((0, start)));
+            }
+
+            // Before SPARE_IDLE, sweep_idle keeps the spare and never samples cardmem.
+            for elapsed in [Duration::ZERO, Duration::from_secs(15), SPARE_IDLE - Duration::from_millis(1)] {
+                sweep_idle(
+                    &pools,
+                    start + elapsed,
+                    None,
+                    || panic!("{label}: must not sample cardmem before SPARE_IDLE"),
+                    |kind, h| panic!("{label}: spare {kind:?}/{} expired early at {elapsed:?}", h.heap),
+                );
+            }
+
+            // Frame-boundary reuse at t+29s cancels the old deadline and restarts the 30s window.
+            let reuse_at = start + Duration::from_secs(29);
+            {
+                let mut table = pools.lock().unwrap();
+                let card = &mut table[Kind::Card as usize];
+                assert_eq!(card.request(STEP, unexpected_clock), Some(HeapRequest::Existing(10, 0, 0)));
+                assert_eq!(card.idle_spare, None);
+                assert!(card.put_back(0, 0, STEP, || reuse_at).is_none());
+                assert_eq!(card.idle_spare, Some((0, reuse_at)));
+            }
+            sweep_idle(
+                &pools,
+                start + SPARE_IDLE,
+                None,
+                || panic!("{label}: must not sample cardmem after deadline restart"),
+                |_, h| panic!("{label}: restarted spare {} expired on old deadline", h.heap),
+            );
+            sweep_idle(
+                &pools,
+                reuse_at + SPARE_IDLE - Duration::from_millis(1),
+                None,
+                || panic!("{label}: must not sample cardmem 1ms before restarted expiry"),
+                |_, h| panic!("{label}: restarted spare {} expired 1ms early", h.heap),
+            );
+
+            // Once continuously idle for >= 30s under pressure, the Card spare is evicted.
+            let mut retired = Vec::new();
+            sweep_idle(
+                &pools,
+                reuse_at + SPARE_IDLE,
+                None,
+                || tight,
+                |kind, h| retired.push((kind, h.heap)),
+            );
+            assert_eq!(retired, vec![(Kind::Card, 10)], "{label}: spare must expire at 30s");
+            let table = pools.lock().unwrap();
+            assert_eq!(live_heap_count(&table), 0);
+            assert_eq!(table[Kind::Card as usize].idle_spare, None);
+        }
+    }
+
+    #[test]
+    fn card_spare_stays_retained_past_30s_with_generous_headroom() {
+        let start = Instant::now();
+        let ample_cases = [
+            Some(spare_budget(15200 * MIB, 10000 * MIB, 16 * GIB, 2 * GIB, false)),
+            Some(spare_budget(23400 * MIB, 12000 * MIB, 32 * GIB, 4 * GIB, false)),
+            None,
+        ];
+        for budget in ample_cases {
+            let pools = test_pools();
+            {
+                let mut table = pools.lock().unwrap();
+                for (idx, kind) in ALL_KINDS.into_iter().enumerate() {
+                    let pool = &mut table[kind as usize];
+                    pool.heaps.push(Some(Heap { heap: idx as u8, free: Free::first_taken(HEAP, STEP) }));
+                    assert!(pool.put_back(0, 0, STEP, || start).is_none());
+                }
+            }
+            let mut retired = Vec::new();
+            sweep_idle(&pools, start + SPARE_IDLE, None, || budget, |kind, h| retired.push((kind, h.heap)));
+            assert_eq!(retired, vec![(Kind::Brief, 4)]);
+            retired.clear();
+            sweep_idle(
+                &pools,
+                start + Duration::from_secs(300),
+                None,
+                || budget,
+                |kind, h| retired.push((kind, h.heap)),
+            );
+            assert!(retired.is_empty(), "Card and host-visible spares stay retained past 30s");
+            let table = pools.lock().unwrap();
+            assert_eq!(live_heap_count(&table), 4);
+            assert!(table[Kind::Card as usize].heaps[0].is_some());
+        }
+    }
+
+    #[test]
+    fn sweep_idle_samples_budget_and_drops_card_heap_outside_pool_lock() {
+        use std::sync::{Arc, Weak};
+        struct Probe(Weak<Mutex<[Pool<Probe>; KINDS]>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let Some(pools) = self.0.upgrade() else { return };
+                assert!(pools.try_lock().is_ok(), "Card heap dropped under the pool lock");
+            }
+        }
+
+        let pools = Arc::new(test_pools());
+        let start = Instant::now();
+        {
+            let mut table = pools.lock().unwrap();
+            let card = &mut table[Kind::Card as usize];
+            card.heaps.push(Some(Heap { heap: Probe(Arc::downgrade(&pools)), free: Free::first_taken(HEAP, STEP) }));
+            assert!(card.put_back(0, 0, STEP, || start).is_none());
+        }
+        let tight = Some(spare_budget(8 * GIB, 4 * GIB, 16 * GIB, GIB, false));
+        let mut sampled_outside_lock = false;
+        let mut retired = false;
+        sweep_idle(
+            &pools,
+            start + SPARE_IDLE,
+            None,
+            || {
+                assert!(pools.try_lock().is_ok(), "cardmem sampled under the pool lock");
+                sampled_outside_lock = true;
+                tight
+            },
+            |kind, heap| {
+                assert_eq!(kind, Kind::Card);
+                drop(heap);
+                retired = true;
+            },
+        );
+        assert!(sampled_outside_lock);
+        assert!(retired);
+    }
+
+    #[test]
+    fn tight_local_budget_releases_device_local_spares_but_keeps_host_visible_spares() {
+        // Small local budgets expire Card/Brief spares after SPARE_IDLE; ample
+        // non-local headroom keeps Upload/ReadBack/Shared spares even on an 8 GiB GPU.
+        let start = Instant::now();
+        for (budget, used) in [
+            (5226 * MIB, 3000 * MIB),
+            (7100 * MIB, 4500 * MIB),
+            (8 * GIB, 4 * GIB),
+        ] {
+            let b = Some(spare_budget(budget, used, 16 * GIB, GIB, false));
+            let mut pools = empty_pools();
+            for (idx, kind) in ALL_KINDS.into_iter().enumerate() {
+                pools[kind as usize].heaps.push(Some(Heap {
+                    heap: idx as u8,
+                    free: Free::first_taken(HEAP, STEP),
+                }));
+                assert!(
+                    pools[kind as usize].put_back(0, 0, STEP, || start).is_none(),
+                    "put_back must retain sole empty {:?} spare immediately",
+                    kind
+                );
+            }
+            assert!(
+                trim_pools(&mut pools, b, None, start + SPARE_IDLE - Duration::from_millis(1)).is_empty(),
+                "spares must survive until SPARE_IDLE elapses"
+            );
+            let released: Vec<_> = trim_pools(&mut pools, b, None, start + SPARE_IDLE)
+                .into_iter()
+                .map(|(k, h)| (k, h.heap))
+                .collect();
+            assert_eq!(
+                released,
+                vec![(Kind::Card, 0), (Kind::Brief, 4)],
+                "tight local budget {} MiB must expire device-local spares after 30s while keeping host-visible spares",
+                budget >> 20
+            );
+            assert_eq!(live_heap_count(&pools), 3, "host-visible spares remain with ample non-local headroom");
+        }
+    }
+
+    #[test]
+    fn low_headroom_and_spill_pressure_release_empty_spares_including_previously_parked() {
+        let start = Instant::now();
+        let ample_16g = Some(spare_budget(15200 * MIB, 10000 * MIB, 16 * GIB, 2 * GIB, false));
+        let mut pools = empty_pools();
+        // Start with ample headroom: put_back retains every sole empty spare.
+        for (idx, kind) in ALL_KINDS.into_iter().enumerate() {
+            pools[kind as usize].heaps.push(Some(Heap {
+                heap: idx as u8,
+                free: Free::first_taken(HEAP, STEP),
+            }));
+            assert!(pools[kind as usize].put_back(0, 0, STEP, || start).is_none());
+        }
+        assert_eq!(live_heap_count(&pools), KINDS);
+
+        // At 35s under ample headroom, only Brief expires; Card + host-visible spares stay live.
+        let ample_trimmed: Vec<_> = trim_pools(&mut pools, ample_16g, None, start + Duration::from_secs(35))
+            .into_iter()
+            .map(|(k, h)| (k, h.heap))
+            .collect();
+        assert_eq!(ample_trimmed, vec![(Kind::Brief, 4)]);
+        assert_eq!(live_heap_count(&pools), 4);
+
+        // Headroom drops below 1 GiB on 16 GB card (target 14725 MiB, used 14000 MiB => 725 MiB room):
+        // the previously parked Card spare (already idle >= 30s) is now evicted immediately.
+        let tight_16g = Some(spare_budget(15200 * MIB, 14000 * MIB, 16 * GIB, 2 * GIB, false));
+        let trimmed: Vec<_> = trim_pools(&mut pools, tight_16g, None, start + Duration::from_secs(40))
+            .into_iter()
+            .map(|(kind, heap)| (kind, heap.heap))
+            .collect();
+        assert_eq!(trimmed, vec![(Kind::Card, 0)]);
+        assert_eq!(live_heap_count(&pools), 3);
+
+        // Spill pressure on a 16 GB card (75% local used + tight shared segment)
+        // must also disallow retaining any kind past SPARE_IDLE.
+        let spill_16g = Some(spare_budget(16 * GIB, 12 * GIB, 8 * GIB, 7800 * MIB, true));
+        for kind in ALL_KINDS {
+            assert!(!should_retain_spare(kind, spill_16g), "spill pressure must drop {:?} spare", kind);
+        }
+
+        // Over target on a 24 GB card retains a freshly emptied Card heap before 30s, then expires it at 30s.
+        let over_24g = Some(spare_budget(23400 * MIB, 23000 * MIB, 16 * GIB, 2 * GIB, false));
+        let parked_at = start + Duration::from_secs(40);
+        pools[Kind::Card as usize].heaps[0] = Some(Heap {
+            heap: 42,
+            free: Free::first_taken(HEAP, STEP),
+        });
+        assert!(pools[Kind::Card as usize].put_back(0, 0, STEP, || parked_at).is_none());
+        assert!(trim_pools(&mut pools, over_24g, None, parked_at + SPARE_IDLE - Duration::from_millis(1)).is_empty());
+        let evicted: Vec<_> = trim_pools(&mut pools, over_24g, None, parked_at + SPARE_IDLE)
+            .into_iter()
+            .map(|(k, h)| (k, h.heap))
+            .collect();
+        assert_eq!(evicted, vec![(Kind::Card, 42)]);
+        assert_eq!(live_heap_count(&pools), 3);
+    }
+
+    #[test]
+    fn non_local_pressure_releases_host_visible_spares_while_keeping_device_local_spares() {
+        // Ample local VRAM (8 GiB used of 16 GiB) without spill pressure, but
+        // DXGI non-local segment has only 256 MiB remaining.
+        let non_local_tight = Some(spare_budget(16 * GIB, 8 * GIB, 8 * GIB, 8 * GIB - 256 * MIB, false));
+        assert!(should_retain_spare(Kind::Card, non_local_tight));
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Brief] {
+            assert!(
+                !should_retain_spare(kind, non_local_tight),
+                "tight non-local segment must disallow indefinite {:?} spare",
+                kind
+            );
+        }
+
+        let start = Instant::now();
+        let mut pools = empty_pools();
+        for (idx, kind) in ALL_KINDS.into_iter().enumerate() {
+            pools[kind as usize].heaps.push(Some(Heap {
+                heap: idx as u8,
+                free: Free::first_taken(HEAP, STEP),
+            }));
+            assert!(pools[kind as usize].put_back(0, 0, STEP, || start).is_none());
+        }
+        assert!(trim_pools(&mut pools, non_local_tight, None, start + SPARE_IDLE - Duration::from_millis(1)).is_empty());
+        let trimmed: Vec<_> = trim_pools(&mut pools, non_local_tight, None, start + SPARE_IDLE)
+            .into_iter()
+            .map(|(k, h)| (k, h.heap))
+            .collect();
+        assert_eq!(
+            trimmed,
+            vec![(Kind::Upload, 1), (Kind::ReadBack, 2), (Kind::Shared, 3), (Kind::Brief, 4)]
+        );
+        assert_eq!(live_heap_count(&pools), 1);
+        assert!(pools[Kind::Card as usize].heaps[0].is_some());
+    }
+
+    #[test]
+    fn ample_headroom_retains_one_spare_per_kind_and_releases_second_empty_heap() {
+        // 16 GB and 24 GB GPUs with ample headroom, plus no-figures fallback.
+        let start = Instant::now();
+        let cases = [
+            Some(spare_budget(15200 * MIB, 10000 * MIB, 16 * GIB, 2 * GIB, false)),
+            Some(spare_budget(23400 * MIB, 12000 * MIB, 32 * GIB, 4 * GIB, false)),
+            None,
+        ];
+        for budget in cases {
+            let mut pools = empty_pools();
+            for (idx, kind) in ALL_KINDS.into_iter().enumerate() {
+                let first_id = (idx * 2) as u8;
+                let second_id = first_id + 1;
+                pools[kind as usize].heaps.push(Some(Heap {
+                    heap: first_id,
+                    free: Free::first_taken(HEAP, STEP),
+                }));
+                pools[kind as usize].heaps.push(Some(Heap {
+                    heap: second_id,
+                    free: Free::first_taken(HEAP, STEP),
+                }));
+                // First heap empties: retained as the sole spare for this kind.
+                assert!(
+                    pools[kind as usize].put_back(0, 0, STEP, || start).is_none(),
+                    "first empty {:?} heap should stay as spare",
+                    kind
+                );
+                // Second heap empties: released immediately so at most 1 spare is kept.
+                assert_eq!(
+                    pools[kind as usize].put_back(1, 0, STEP, unexpected_clock).map(|h| h.heap),
+                    Some(second_id),
+                    "second empty {:?} heap must be released",
+                    kind
+                );
+                assert!(pools[kind as usize].heaps[0].is_some());
+                assert!(pools[kind as usize].heaps[1].is_none());
+            }
+            assert_eq!(live_heap_count(&pools), KINDS);
+            let expired: Vec<_> = trim_pools(&mut pools, budget, None, start + SPARE_IDLE)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(expired, vec![Kind::Brief]);
+            assert_eq!(live_heap_count(&pools), 4);
+        }
+    }
+
+    #[test]
+    fn non_empty_heaps_with_live_pieces_are_never_released_under_pressure() {
+        let start = Instant::now();
+        let tight = Some(spare_budget(7100 * MIB, 7000 * MIB, 4 * GIB, 4 * GIB, true));
+        let mut pools = empty_pools();
+        for (idx, kind) in ALL_KINDS.into_iter().enumerate() {
+            let mut free = Free::first_taken(HEAP, STEP);
+            let (at2, n2) = free.fit(2 * STEP).expect("room for second piece");
+            free.take(at2, n2, 2 * STEP);
+            pools[kind as usize].heaps.push(Some(Heap {
+                heap: idx as u8,
+                free,
+            }));
+            // Free only the first piece: second piece (2 * STEP) is still live.
+            assert!(
+                pools[kind as usize].put_back(0, 0, STEP, unexpected_clock).is_none(),
+                "non-empty {:?} heap must not be released while a piece is live",
+                kind
+            );
+            assert!(pools[kind as usize].heaps[0].is_some());
+        }
+        // Explicit trim under maximum pressure must also leave every non-empty heap intact.
+        assert!(trim_pools(&mut pools, tight, None, start + Duration::from_secs(60)).is_empty());
+        assert_eq!(live_heap_count(&pools), KINDS);
+
+        // Once the final live piece is returned, each heap parks and expires after SPARE_IDLE.
+        for kind in ALL_KINDS {
+            assert!(pools[kind as usize].put_back(0, STEP, 2 * STEP, || start).is_none());
+        }
+        assert!(trim_pools(&mut pools, tight, None, start + SPARE_IDLE - Duration::from_millis(1)).is_empty());
+        let expired: Vec<_> = trim_pools(&mut pools, tight, None, start + SPARE_IDLE)
+            .into_iter()
+            .map(|(k, h)| (k, h.heap))
+            .collect();
+        assert_eq!(
+            expired,
+            vec![
+                (Kind::Card, 0),
+                (Kind::Upload, 1),
+                (Kind::ReadBack, 2),
+                (Kind::Shared, 3),
+                (Kind::Brief, 4),
+            ]
+        );
+        assert_eq!(live_heap_count(&pools), 0);
+    }
+
+    #[test]
+    fn pre_grow_trim_skips_growing_kind_and_reclaims_other_idle_spares() {
+        let start = Instant::now();
+        let tight = Some(spare_budget(8 * GIB, 6 * GIB, 8 * GIB, 2 * GIB, false));
+        let mut pools = empty_pools();
+        for (idx, kind) in ALL_KINDS.into_iter().enumerate() {
+            pools[kind as usize].heaps.push(Some(Heap {
+                heap: idx as u8,
+                free: Free::first_taken(HEAP, STEP),
+            }));
+            assert!(pools[kind as usize].put_back(0, 0, STEP, || start).is_none());
+        }
+        // Growing `Kind::Card` respects hysteresis before SPARE_IDLE, then trims empty
+        // device-local spares from other kinds (`Brief`) without discarding `Kind::Card`
+        // or host-visible spares that still have ample non-local headroom.
+        assert!(
+            trim_pools(&mut pools, tight, Some(Kind::Card), start + SPARE_IDLE - Duration::from_millis(1)).is_empty()
+        );
+        let trimmed: Vec<_> = trim_pools(&mut pools, tight, Some(Kind::Card), start + SPARE_IDLE)
+            .into_iter()
+            .map(|(k, h)| (k, h.heap))
+            .collect();
+        assert_eq!(trimmed, vec![(Kind::Brief, 4)]);
+        assert!(pools[Kind::Card as usize].heaps[0].is_some());
+        assert_eq!(live_heap_count(&pools), 4);
+    }
+
+    #[test]
+    fn reallocated_sole_empty_heap_is_not_released_by_trim_under_pressure() {
+        // Simulates the window between checking `due_idle_kinds`
+        // (releasing `POOLS` to sample `cardmem`) and re-acquiring `POOLS` to
+        // trim: if another thread takes a piece from that heap meanwhile,
+        // `trim_pools` must keep it intact (and even if returned before trim,
+        // its 30s idle clock has restarted).
+        let start = Instant::now();
+        let tight = Some(spare_budget(8 * GIB, 7 * GIB, 8 * GIB, 7 * GIB, true));
+        let mut pools = empty_pools();
+        pools[Kind::Card as usize].heaps.push(Some(Heap {
+            heap: 99,
+            free: Free::first_taken(HEAP, STEP),
+        }));
+        assert!(pools[Kind::Card as usize].put_back(0, 0, STEP, || start).is_none());
+        // Another thread allocates a piece from the empty heap before trim runs.
+        assert_eq!(
+            pools[Kind::Card as usize].request(STEP, unexpected_clock),
+            Some(HeapRequest::Existing(99, 0, 0))
+        );
+        assert!(trim_pools(&mut pools, tight, None, start + SPARE_IDLE).is_empty());
+        assert!(pools[Kind::Card as usize].heaps[0].is_some());
+
+        // If that piece is returned at `start + 25s`, the 30s timer restarts.
+        let returned_at = start + Duration::from_secs(25);
+        assert!(pools[Kind::Card as usize].put_back(0, 0, STEP, || returned_at).is_none());
+        assert!(trim_pools(&mut pools, tight, None, start + SPARE_IDLE).is_empty());
+        let trimmed = trim_pools(&mut pools, tight, None, returned_at + SPARE_IDLE);
+        assert!(matches!(trimmed.as_slice(), [(Kind::Card, Heap { heap: 99, .. })]));
+    }
+
+    #[test]
+    fn pressure_cancels_the_brief_deadline_before_slot_reuse() {
+        let start = Instant::now();
+        let due = start + SPARE_IDLE;
+        let tight = Some(spare_budget(8 * GIB, 4 * GIB, 0, 0, false));
+        for kind in [Kind::Brief, Kind::Card] {
+            let pools = test_pools();
+            {
+                let mut table = pools.lock().unwrap();
+                let pool = &mut table[kind as usize];
+                pool.heaps.push(Some(Heap { heap: 7u8, free: Free::first_taken(HEAP, STEP) }));
+                assert!(pool.put_back(0, 0, STEP, || start).is_none());
+                assert_eq!(pool.idle_spare, Some((0, start)));
+                let trimmed = trim_pools(&mut table, tight, None, due);
+                assert_eq!(
+                    trimmed.iter().map(|(k, h)| (*k, h.heap)).collect::<Vec<_>>(),
+                    vec![(kind, 7)]
+                );
+                assert_eq!(table[kind as usize].idle_spare, None);
+                table[kind as usize].heaps[0] = Some(Heap { heap: 8, free: Free::first_taken(HEAP, STEP) });
+            }
+            sweep_idle(&pools, due, None, || tight, |_, _| panic!("new {kind:?} heap still in use"));
+            assert!(pools.lock().unwrap()[kind as usize].put_back(0, 0, STEP, || due).is_none());
+            sweep_idle(&pools, due, None, || tight, |_, _| panic!("new {kind:?} spare inherited the old deadline"));
+            let mut retired = None;
+            sweep_idle(&pools, due + SPARE_IDLE, None, || tight, |k, h| {
+                assert_eq!(k, kind);
+                retired = Some(h.heap);
+            });
+            assert_eq!(retired, Some(8));
+        }
+    }
+
+    #[test]
+    fn budget_and_headroom_boundaries_gate_spare_retention_precisely() {
+        // `Brief` always expires after `SPARE_IDLE` regardless of budget.
+        assert!(!should_retain_spare(Kind::Brief, None));
+        assert!(!should_retain_spare(
+            Kind::Brief,
+            Some(spare_budget(24 * GIB, 4 * GIB, 32 * GIB, 4 * GIB, false))
+        ));
+
+        // Budget boundary at 10 GiB (`SPARE_BUDGET_MIN`).
+        let just_below = Some(spare_budget(SPARE_BUDGET_MIN - 1, 0, 0, 0, false));
+        let at_min = Some(spare_budget(SPARE_BUDGET_MIN, 0, 0, 0, false));
+        assert!(!should_retain_spare(Kind::Card, just_below));
+        assert!(should_retain_spare(Kind::Card, at_min));
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert!(should_retain_spare(kind, just_below));
+            assert!(should_retain_spare(kind, at_min));
+        }
+
+        // Half of the room under target must cover the four standard spares (512 MiB).
+        let budget = 16 * GIB;
+        let target = crate::cardmem::Figures { budget, system: budget, used: 0 }.target();
+        let with_room = |room| Some(spare_budget(budget, target - room, 0, 0, false));
+        assert!(should_retain_spare(Kind::Card, with_room(GIB)));
+        assert!(!should_retain_spare(Kind::Card, with_room(GIB - 1)));
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert!(should_retain_spare(kind, with_room(GIB - 1)));
+        }
     }
 }
