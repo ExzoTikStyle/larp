@@ -517,6 +517,10 @@ mod mock_host {
             std::mem::take(&mut self.compute_state.lock().unwrap_or_else(|e| e.into_inner()).waits)
         }
 
+        pub(super) fn take_graphics_waits(&self) -> Vec<(usize, u64)> {
+            std::mem::take(&mut self.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).waits)
+        }
+
         pub(super) fn assert_no_unexpected_calls(&self) {
             assert_eq!(UNEXPECTED_CALLS.load(Ordering::SeqCst), 0, "unexpected D3D12 COM vtable call");
         }
@@ -733,6 +737,41 @@ fn run_own_cast_failure_and_synchronous_timing_leave_no_flight() {
     assert_eq!(submissions(), (55, 55));
     assert_window_idle();
     host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn synchronous_frame_generation_waits_for_pending_early_heap_copies() {
+    let _state = StateGuard::enter(55, 55);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
+    host.copy_sent.store(1, Ordering::Release);
+    let copy_fence = host.copy_fence.as_raw() as usize;
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+    let list = mock_host::new_mock_graphics_list();
+
+    host.send_frame(list.cast().unwrap(), &caller, 1, false, None).unwrap();
+
+    assert_eq!(host.take_graphics_waits(), vec![(copy_fence, 1)]);
+    host.assert_no_unexpected_calls();
+}
+
+#[test]
+fn early_feed_skips_while_a_submitter_is_registered() {
+    let _state = StateGuard::enter(55, 55);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let guard = enter_submit_guard();
+    let mut taken = false;
+
+    host.try_feed_early(|_| {
+        taken = true;
+        None
+    });
+
+    assert!(!taken, "early feed must not run while a synchronous submission is active");
+    drop(guard);
+    assert_eq!(registering_count(), 0);
 }
 
 #[test]

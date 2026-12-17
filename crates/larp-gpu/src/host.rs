@@ -419,7 +419,7 @@ impl Drop for IdleRetireGateGuard {
 ///   is visible to the post-CAS `STARTED <= FINISHED` check.
 /// - While `retire_gate_count > 0`, no new submitter can pass [`enter_submit_guard`]'s gate CAS,
 ///   so [`STARTED`] cannot advance and no new submission can begin using host resources until
-///   [`IdleRetireGateGuard`] drops strictly after `drop(object)` completes.
+///   [`IdleRetireGateGuard`] drops strictly after the inline idle drop completes.
 #[inline]
 fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     if STARTED.load(Ordering::SeqCst) > FINISHED.load(Ordering::SeqCst) {
@@ -4808,9 +4808,9 @@ impl Host {
         &self,
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     ) {
-        // Most attempts end here, with a submission of the title's running:
-        // asked without the lock first, which submissions want.
-        if started() > finished() {
+        // A live flight or a registered synchronous submitter can still read
+        // title memory. The latter has not advanced STARTED yet.
+        if started() > finished() || reg_count(REGISTERING.load(Ordering::SeqCst)) != 0 {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }
@@ -4819,10 +4819,11 @@ impl Host {
             return;
         };
         let _lock = TextureLock::new(lock);
-        // The copy queue waiting for graphics here can form a cycle. Leave
-        // writes staged until normal submission if any older reader is live.
+        // Recheck after taking the lock: a synchronous submitter may have
+        // registered between the first check and this one. Leave writes staged
+        // until normal submission if any older reader is live.
         let prior = started();
-        if prior > finished() {
+        if prior > finished() || reg_count(REGISTERING.load(Ordering::SeqCst)) != 0 {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }
@@ -18122,15 +18123,26 @@ impl Host {
         if !ahead {
             // SAFETY: private auto-reset event, closed after the wait.
             let event = unsafe { CreateEventW(None, false, false, None) }?;
-            // The marker follows the graphics-turn wait and immediately precedes queue work.
-            let signal = self.with_queue_before(graphics, || {
-                if let Some(work) = reflex.as_ref() {
-                    work.start();
-                }
-            }, |queue| unsafe {
+            // Drain any early feed that began before this ActiveGuard. Later
+            // feeds see REGISTERING until the caller fence has completed.
+            let submitted = lock_submitted(&self.submitted);
+            self.behind_copies(graphics);
+            // Match the async path: reserve the turn under the submission lock, then
+            // release it before work.start, which may wait on another submitter.
+            let turn = self.graphics_turn.reserve();
+            drop(submitted);
+            if take_submit_start_pending() {
+                crate::reflex::submit_started();
+            }
+            if let Some(work) = reflex.as_ref() {
+                work.start();
+            }
+            let queue = &self.queues[graphics];
+            let signal = unsafe {
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 queue.Signal(fence, value)
-            });
+            };
+            drop(turn);
             let finish = reflex.and_then(crate::reflex::FrameWork::into_finish);
             let completion = crate::reflex::before_fence(signal, finish, |()| {
                 // SAFETY: both the event and caller fence stay live through the wait.
@@ -18153,6 +18165,8 @@ impl Host {
         // below, even when an earlier flight or later compute finishes first.
         let mut submitted = lock_submitted(&self.submitted);
         let number = active.advance_started();
+        // As in `execute_own`; before the turn, which `behind_copies` takes.
+        self.behind_copies(graphics);
         submitted[graphics] += 1;
         let mark = submitted[graphics];
         let turn = self.graphics_turn.reserve();
@@ -18216,6 +18230,9 @@ impl Host {
         let mut pre = PreSend::default();
         self.object_send(number, &mut pre);
         self.pre_send(number, &mut pre);
+        // An early heap feed may have stamped its staging with this number
+        // (`try_feed_early`): it is reused once this submission finishes.
+        self.behind_copies(crate::queues::GRAPHICS);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
