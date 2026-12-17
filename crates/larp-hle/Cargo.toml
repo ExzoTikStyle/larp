@@ -66,6 +66,8 @@ loom = "0.7"
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
+# Experimental XMA packet cursor; keep disabled until representative playback A/B data exists.
+xma-packet-cursor = []
 
 [lints]
 workspace = true

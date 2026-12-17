@@ -754,6 +754,8 @@ fn give_buffers(mut buffers: VoiceBuffers) {
 
 struct Voice {
     decoder: Option<xma::Decoder>,
+    #[cfg(feature = "xma-packet-cursor")]
+    packet_cursor: xma::PacketCursor,
     pcm: VecDeque<i16>,
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
@@ -763,6 +765,17 @@ struct Voice {
     ended: bool,
     trace: Trace,
 }
+
+#[cfg(feature = "xma-packet-cursor")]
+#[inline]
+fn reset_packet_cursor(voice: &mut Voice) {
+    voice.packet_cursor = xma::PacketCursor::default();
+}
+
+#[cfg(not(feature = "xma-packet-cursor"))]
+#[inline]
+fn reset_packet_cursor(_: &mut Voice) {}
+
 
 const SLOT_INACTIVE: u8 = 0;
 const SLOT_ACTIVE: u8 = 1;
@@ -970,6 +983,8 @@ impl Xma {
         let VoiceBuffers { pcm, scratch, frame_buf } = buffers;
         *voice = Some(Voice {
             decoder,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm,
             scratch,
             frame_buf,
@@ -1185,6 +1200,8 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
+        // A refill can reuse the same storage and bit offset.
+        reset_packet_cursor(voice);
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: what the decoder carries goes to the overlap
             // buffer for the context after this one (the decoder keeps it
@@ -1212,6 +1229,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let Some(data_slice) = heap_slice(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        reset_packet_cursor(voice);
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -1220,7 +1238,11 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    #[cfg(feature = "xma-packet-cursor")]
+    let frame = voice.packet_cursor.read_frame_into(data, at, &mut voice.frame_buf);
+    #[cfg(not(feature = "xma-packet-cursor"))]
+    let frame = xma::read_frame_into(data, at, &mut voice.frame_buf);
+    let Some(frame) = frame else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -1248,6 +1270,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
     let looping = loops > 0 && ends_loop;
     if looping {
+        reset_packet_cursor(voice);
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
         voice.scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
@@ -2409,6 +2432,8 @@ mod tests {
     fn queued_voice(blocks: usize) -> Voice {
         Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
@@ -2761,6 +2786,8 @@ mod tests {
         context.set(8, overlap_apu);
         let mut voice = Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
@@ -2907,6 +2934,41 @@ mod tests {
         ApuFree(buffer);
     }
 
+    #[cfg(feature = "xma-packet-cursor")]
+    #[test]
+    fn xma_refill_at_the_same_address_and_offset_starts_a_new_packet_walk() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut apu, 0x800, 0x800, 1), S_OK);
+        let packet = heap_slice(apu, xma::PACKET_BYTES).unwrap();
+        packet.write_at(0, &silent_stream()[..xma::PACKET_BYTES]);
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 1 | 1 << 20);
+        context.set(1, 3 << 27);
+        context.set(5, apu);
+        let ring = Mutex::new(Taken::default());
+        let mut decoding = DecoderContext::new(context, &ring);
+        let mut voice = queued_voice(0);
+        voice.ended = false;
+        assert!(decode(&mut decoding, &mut voice));
+        assert_eq!(context.field(2, 0, 26), 63);
+
+        // The refilled packet has only one start, exactly where the old
+        // input had two frames left. The second frame is now padding.
+        decoding.set_field(0, 20, 1, 0);
+        decode(&mut decoding, &mut voice);
+        assert!(voice.ended);
+        packet.write_at(0, &(1u32 << 26 | 31 << 11).to_be_bytes());
+        decoding.set_field(0, 20, 1, 1);
+        assert!(decode(&mut decoding, &mut voice));
+        assert_eq!(voice.trace.frames, 2);
+        assert_eq!(voice.trace.bad_frames, 0);
+        assert_eq!(context.field(2, 0, 26), 0);
+        assert_eq!(context.field(0, 20, 1), 0);
+        ApuFree(input);
+    }
+
     /// A loop over the first two frames, which ends after the second
     /// frame's second subframe and starts two subframes into the first.
     /// Each end of the loop is cut in its own frame.
@@ -2936,6 +2998,8 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
@@ -3101,6 +3165,8 @@ mod tests {
 
         let mut voice = Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm,
             scratch: Vec::new(),
             frame_buf: Vec::new(),
@@ -3166,6 +3232,8 @@ mod tests {
 
         let mut voice = Voice {
             decoder: None,
+            #[cfg(feature = "xma-packet-cursor")]
+            packet_cursor: xma::PacketCursor::default(),
             pcm: VecDeque::from(vec![123i16; SAMPLES_PER_BLOCK]),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
