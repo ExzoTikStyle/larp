@@ -875,6 +875,8 @@ pub(crate) struct Ngx {
     /// The preset `LARP_DLSS_PRESET` names for every mode, if it names one.
     preset_override: Option<u32>,
     negate_jitter: bool,
+    #[cfg(test)]
+    evaluation_us: Option<u64>,
 }
 
 impl Ngx {
@@ -1255,6 +1257,8 @@ pub fn prepare() -> Result<String, String> {
         arch,
         preset_override,
         negate_jitter,
+        #[cfg(test)]
+        evaluation_us: None,
     });
     if let Some((available, old_driver, init_result)) = rr_missing {
         tracing::info!(
@@ -1302,6 +1306,8 @@ struct Feature {
     /// reconstruction (either way, for one frame too) starts the feature
     /// that takes over anew.
     history: crate::ffx::History,
+    /// Start of this feature's last evaluation, under the same NGX lock as `history`.
+    last_evaluation_us: AtomicU64,
     /// Per-feature RR history invalidation token shared with every deferred
     /// prelude recorded for this feature so a skipped prelude on one context
     /// restarts only this feature's history.
@@ -2003,6 +2009,7 @@ fn make_feature(ngx: &Ngx, ctx: &Context, list: *mut c_void, shape: Shape) -> Op
         handle: handle as usize,
         params: params as usize,
         history: crate::ffx::History::default(),
+        last_evaluation_us: AtomicU64::new(0),
         rr_history: crate::rr::HistoryToken::new(),
     })
 }
@@ -2204,10 +2211,14 @@ struct Inputs {
     frame_ms: f32,
 }
 
+/// Consecutive dispatches can straddle a pause even when the title reports
+/// a normal frame time. Measure the gap on the host before reusing history.
+const MAX_HISTORY_GAP_US: u64 = 1_000_000;
+
 /// Evaluates `feature` into `list` for `dispatch` under NGX's lock, with the
 /// parameters both kinds take and then `extra`'s, which runs under the same
 /// lock right before the evaluation. The result, and whether the history was
-/// reset (`asked_reset`, or a dispatch the feature missed).
+/// reset (`asked_reset`, a missed dispatch or a long gap).
 fn evaluate(
     ngx: &Ngx,
     feature: &Feature,
@@ -2231,7 +2242,11 @@ fn evaluate(
             );
         }
     }
-    let reset = feature.history.needs_reset(dispatch, asked_reset);
+    let now_us = crate::host::now_us();
+    #[cfg(test)]
+    let now_us = ngx.evaluation_us.unwrap_or(now_us);
+    let reset = feature.history.needs_reset(dispatch, asked_reset)
+        || now_us.saturating_sub(feature.last_evaluation_us.load(Relaxed)) > MAX_HISTORY_GAP_US;
     let Inputs { color, depth, vectors, exposure, out, jitter, scale, render, pre_exposure, frame_ms } = *inputs;
     map.set_resource(c"Color", color);
     map.set_resource(c"Output", out);
@@ -2253,6 +2268,7 @@ fn evaluate(
     // SAFETY: an open host list, a live feature and its map; what `extra` set
     // points at what its caller keeps alive past this call.
     let result = unsafe { (ngx.evaluate)(list, feature.handle as *const c_void, map.params, std::ptr::null()) };
+    feature.last_evaluation_us.store(now_us, Relaxed);
     feature.history.evaluated(dispatch, succeeded(result));
     (result, reset)
 }
@@ -3311,6 +3327,7 @@ mod tests {
                 arch: crate::mfg::Arch::AmpereTuring,
                 preset_override: None,
                 negate_jitter: false,
+                evaluation_us: Some(0),
             }
         }
 
@@ -3384,6 +3401,26 @@ mod tests {
 
     const NO_MASK: super::Reactive =
         super::Reactive { mask: std::ptr::null(), stated: 0, title_inputs: [std::ptr::null(); 4], title_out: std::ptr::null() };
+
+    #[test]
+    fn a_gap_over_one_second_resets_only_the_next_dlss_evaluation() {
+        let (mut ngx, ctx, other) = (fake::ngx(), context(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let mut check = |ctx: &Context, dispatch, now_us, expected| {
+            ngx.evaluation_us = Some(now_us);
+            let done = super::super_resolve(&pass(&ngx, ctx, &list, dispatch), &mut state, &NO_MASK);
+            assert_eq!(done.reset, Some(expected), "dispatch {dispatch}");
+            assert_eq!(fake::given("Reset"), Some(u64::from(expected)), "NGX dispatch {dispatch}");
+        };
+        check(&ctx, 1, 0, true);
+        check(&ctx, 2, 16_000, false);
+        check(&ctx, 3, 1_016_000, false); // Exactly one second.
+        check(&other, 1, 1_900_000, true); // Cannot keep the first context's history alive.
+        check(&ctx, 4, 2_016_001, true);
+        check(&ctx, 5, 2_032_001, false);
+        check(&other, 2, 2_048_001, false);
+    }
 
     #[test]
     fn a_feature_made_on_a_list_lives_until_the_list_is_done_even_if_the_frame_goes_without_it() {
