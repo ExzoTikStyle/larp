@@ -683,6 +683,31 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn wait_for_work<'a>(
+        &'a self,
+        lanes: MutexGuard<'a, Lanes>,
+        idle: std::time::Duration,
+    ) -> MutexGuard<'a, Lanes> {
+        // Only a worker with large buffers needs a timer. Once trimmed,
+        // it goes back to sleeping until notified.
+        if !has_large_scratch() {
+            return self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        }
+        let (lanes, timeout) = self.work.wait_timeout(lanes, idle).unwrap_or_else(|e| e.into_inner());
+        if !timeout.timed_out() {
+            return lanes;
+        }
+        // Free memory outside the scheduler lock. The worker retries
+        // start() under the lock even if work arrived while trimming.
+        drop(lanes);
+        visit_scratch(|buf| {
+            if buf.capacity() > IDLE_SCRATCH_CAP {
+                *buf = Vec::new();
+            }
+        });
+        self.lock()
+    }
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
@@ -714,7 +739,7 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes = scheduler.wait_for_work(lanes, SCRATCH_IDLE);
             continue;
         };
         drop(lanes);
@@ -1517,8 +1542,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             Ok(n)
         })
     })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
+    if let Some(kept) = kept {
+        kept.put();
     }
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1546,6 +1571,23 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 /// Outliers above this cap are dropped after the request finishes so a single
 /// large read never pins memory permanently on the worker thread.
 const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+/// Keep small buffers warm across pauses, but release streaming peaks
+/// after a quiet interval even if the worker never gets another request.
+const IDLE_SCRATCH_CAP: usize = 256 << 10;
+const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn visit_scratch(mut visit: impl FnMut(&mut Vec<u8>)) {
+    ScratchSlot::Read.with(&mut visit);
+    ScratchSlot::Packed.with(&mut visit);
+    store::with_reader_scratch(visit);
+}
+
+fn has_large_scratch() -> bool {
+    let mut large = false;
+    visit_scratch(|buf| large |= buf.capacity() > IDLE_SCRATCH_CAP);
+    large
+}
 
 #[derive(Clone, Copy, Debug)]
 enum ScratchSlot {
@@ -3070,6 +3112,34 @@ mod queue_tests {
     #[test]
     fn plain_file_bounce_buffer_holds_staging_while_later_reads_wait() {
         check_file_batch(&[6 << 20, 6 << 20, 6 << 20], "plain-file-bounce-buffer");
+    }
+
+    #[test]
+    fn idle_worker_releases_large_scratch_and_keeps_small_buffers() {
+        let scheduler = Scheduler {
+            lanes: Mutex::new(test_lanes(32 << 20)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            workers_started: AtomicUsize::new(1),
+        };
+        let large = 1 << 20;
+        drop(ScratchBuf::take(ScratchSlot::Read, large));
+        drop(ScratchBuf::take(ScratchSlot::Packed, large));
+        store::with_reader_scratch(|buf| *buf = vec![0; large]);
+        assert!(has_large_scratch());
+        drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
+        assert!(!has_large_scratch());
+        visit_scratch(|buf| assert_eq!(buf.capacity(), 0));
+
+        let small = ScratchBuf::take(ScratchSlot::Read, 4096);
+        let ptr = small.as_ptr();
+        drop(small);
+        assert!(!has_large_scratch());
+        drop(ScratchBuf::take(ScratchSlot::Packed, large));
+        assert!(has_large_scratch());
+        drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
+        assert_eq!(ScratchBuf::take(ScratchSlot::Read, 4096).as_ptr(), ptr);
+        assert!(!has_large_scratch());
     }
 
     #[test]
