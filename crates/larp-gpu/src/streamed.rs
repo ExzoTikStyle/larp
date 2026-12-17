@@ -164,7 +164,31 @@ impl WindowSlot {
 /// window A are found in the registry through them.
 static WINDOWS: WindowSlot = WindowSlot::new();
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WINDOWS: std::cell::Cell<Option<Windows>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn note_windows(w: Windows) {
+    #[cfg(test)]
+    if let Some(changed) = TEST_WINDOWS.with(|slot| {
+        let Some(prev) = slot.get() else {
+            return None;
+        };
+        let changed = prev != w;
+        if changed {
+            slot.set(Some(w));
+        }
+        Some(changed)
+    }) {
+        if !changed {
+            return;
+        }
+    } else if !WINDOWS.note(w) {
+        return;
+    }
+    #[cfg(not(test))]
     if !WINDOWS.note(w) {
         return;
     }
@@ -179,6 +203,11 @@ fn note_windows(w: Windows) {
 /// The window-B address of title address `at` if it lies in window A (a
 /// write of ours there meets a chunk's final range at that address).
 pub(crate) fn alias(at: usize) -> Option<usize> {
+    #[cfg(test)]
+    if let Some(windows) = TEST_WINDOWS.with(|slot| slot.get()) {
+        let bound = windows.bound(at);
+        return (bound != at).then_some(bound);
+    }
     WINDOWS.alias(at)
 }
 
@@ -369,6 +398,30 @@ pub(crate) fn report(frames: f64) {
             ever(Class::Streamed, EVER_CHANGED),
             ever(Class::Streamed, EVER_UNREADABLE),
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestWindowsGuard {
+    prev: Option<Windows>,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl Drop for TestWindowsGuard {
+    fn drop(&mut self) {
+        TEST_WINDOWS.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Temporarily installs the current thread pager windows for unit tests and
+/// restores the previous thread-local override on drop.
+#[cfg(test)]
+pub(crate) fn test_set_windows(w: Windows) -> TestWindowsGuard {
+    let prev = TEST_WINDOWS.with(|slot| slot.replace(Some(w)));
+    TestWindowsGuard {
+        prev,
+        _not_send: std::marker::PhantomData,
     }
 }
 

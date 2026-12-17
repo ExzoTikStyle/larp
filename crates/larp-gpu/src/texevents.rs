@@ -4069,14 +4069,20 @@ pub(crate) fn ours(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
-        let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
-        with_registry(|r| {
-            let hit = r.meeting(start, end);
-            if hit.is_empty() {
-                return;
-            }
-            with_queue(|q| {
+    let (start, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    let alias = crate::streamed::alias(at).map(|from| {
+        let start = from as u64;
+        (start, start.saturating_add(len as u64))
+    });
+    with_registry(|r| {
+        // Keep both virtual views under one registry/queue lock pair.
+        let hit = r.meeting(start, end);
+        let alias_hit = alias.map(|(start, end)| (start, end, r.meeting(start, end)));
+        if hit.is_empty() && alias_hit.as_ref().map_or(true, |(_, _, hit)| hit.is_empty()) {
+            return;
+        }
+        with_queue(|q| {
+            for (_start, _end, hit) in std::iter::once((start, end, hit)).chain(alias_hit) {
                 for a in hit {
                     let Some(e) = r.entries.get(&a) else { continue };
                     add(OWN_WRITES, 1);
@@ -4087,7 +4093,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                         (a, e.serial),
                         None,
                         crate::frame::current(),
-                        format!("write {start:#x}+{:#x}", end - start),
+                        format!("write {_start:#x}+{:#x}", _end - _start),
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
@@ -4096,9 +4102,9 @@ pub(crate) fn ours(at: usize, len: usize) {
                         frame: crate::frame::current(),
                     });
                 }
-            });
+            }
         });
-    }
+    });
 }
 
 /// Why the video write-back did nothing (`tex_bink_writeback_frame_planes`,
@@ -6496,6 +6502,106 @@ pub mod mips {
             );
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) struct TestEntryGuard {
+    address: u64,
+}
+
+#[cfg(test)]
+impl Drop for TestEntryGuard {
+    fn drop(&mut self) {
+        with_registry(|r| r.remove_entry(self.address));
+        with_queue(|q| q.pending.retain(|p| p.late.address != self.address));
+    }
+}
+
+/// Registers a minimal GPU-free placed texture entry covering `[address, address + len)`
+/// for unit tests of [`ours`]; removes the entry and any queued uploads on drop.
+#[cfg(test)]
+pub(crate) fn test_register_entry(address: u64, len: u64) -> TestEntryGuard {
+    let layout = larp_formats::texture::Layout::new(&larp_formats::texture::Desc {
+        dimension: larp_formats::texture::Dimension::Tex2d,
+        width: 16,
+        height: 16,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: larp_formats::texture::Swizzle::LINEAR,
+    })
+    .expect("valid linear 2D test layout");
+    let shape = Arc::new(Shape {
+        layout,
+        base: 0,
+        held: 0,
+        levels: 1,
+        size: len as usize,
+        runs: vec![(0, len)],
+        len,
+        desc: [0; 14],
+        footprints: OnceLock::new(),
+    });
+    let hosted = Arc::new(Hosted {
+        desc: D3D12_RESOURCE_DESC::default(),
+        title: [0; 14],
+        made: OnceLock::new(),
+        making: HostedMaking::default(),
+        ahead: OnceLock::new(),
+        kind: NEW,
+        ready: AtomicBool::new(false),
+        sent: AtomicU64::new(0),
+        placement: OnceLock::new(),
+        #[cfg(test)]
+        on_drop: None,
+        queued: Default::default(),
+        left: AtomicBool::new(false),
+        entries: Default::default(),
+        rest: SHADER_READ,
+        viewed: Mutex::new(Vec::new()),
+        first_view: OnceLock::new(),
+        #[cfg(feature = "diagnostics")]
+        present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+    });
+    let serial = SERIAL.fetch_add(1, Relaxed);
+    with_registry(|r| {
+        hosted.enter();
+        r.entries.insert(
+            address,
+            Entry {
+                key: [0; 14],
+                first: 0,
+                serial,
+                kind: NEW,
+                shape,
+                hosted,
+                hash: None,
+                frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            },
+        );
+    });
+    TestEntryGuard { address }
+}
+
+/// Number of queued [`ours`] uploads currently pending for `address`.
+#[cfg(test)]
+pub(crate) fn test_pending_count(address: u64) -> usize {
+    with_queue(|q| q.pending.iter().filter(|p| p.late.address == address).count())
+}
+
+/// Drains queued uploads for `address` from the pending queue, returning the
+/// drained count.
+#[cfg(test)]
+pub(crate) fn test_drain_pending(address: u64) -> usize {
+    with_queue(|q| {
+        let before = q.pending.len();
+        q.pending.retain(|p| p.late.address != address);
+        before - q.pending.len()
+    })
 }
 
 #[cfg(test)]

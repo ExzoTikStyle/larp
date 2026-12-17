@@ -115,25 +115,25 @@ static NOT_FED: AtomicBool = AtomicBool::new(false);
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
 pub fn hooked() {
-    HOOKED.store(true, Ordering::Relaxed);
+    set_hooked(true);
 }
 
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 pub fn on() -> bool {
-    HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
+    is_hooked() && !is_not_fed()
 }
 
 /// A title buffer `[start, start + len)` of the graphics heap is asked for
 /// a copy (`crate::shadow`): whether the heap is fed. Says once why not.
 pub(crate) fn feeding(start: u64, len: u64) -> bool {
-    if NOT_FED.load(Ordering::Acquire) {
+    if is_not_fed() {
         return false;
     }
     if made() {
         return true;
     }
-    if !HOOKED.load(Ordering::Relaxed) {
+    if !is_hooked() {
         refused(
             start,
             len,
@@ -152,14 +152,14 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
 /// The heap is not fed from now on, for `why`: each title buffer in it has
 /// a host copy of its own, as other title memory (said once).
 pub(crate) fn refused(start: u64, len: u64, why: &str) {
-    if !NOT_FED.swap(true, Ordering::AcqRel) {
+    if mark_not_fed() {
         tracing::warn!("the title's graphics heap {start:#x}+{len:#x} is not fed, its buffers have host copies of their own: {why}");
     }
 }
 
 /// Whether the card buffer is made ([`fill`]).
 pub(crate) fn made() -> bool {
-    RANGE[1].load(Ordering::Acquire) != 0
+    watch_range().1 != 0
 }
 
 /// A title buffer `[start, start + len)` of the graphics heap that the fed
@@ -576,6 +576,84 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct TestWatchState {
+    start: u64,
+    end: u64,
+    hooked: bool,
+    not_fed: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WATCH_STATE: std::cell::Cell<Option<TestWatchState>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn watch_range() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(state) = TEST_WATCH_STATE.with(|slot| slot.get()) {
+        return (state.start, state.end);
+    }
+    (
+        RANGE[0].load(Ordering::Acquire),
+        RANGE[1].load(Ordering::Acquire),
+    )
+}
+
+#[inline]
+fn is_hooked() -> bool {
+    #[cfg(test)]
+    if let Some(state) = TEST_WATCH_STATE.with(|slot| slot.get()) {
+        return state.hooked;
+    }
+    HOOKED.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn is_not_fed() -> bool {
+    #[cfg(test)]
+    if let Some(state) = TEST_WATCH_STATE.with(|slot| slot.get()) {
+        return state.not_fed;
+    }
+    NOT_FED.load(Ordering::Acquire)
+}
+
+fn set_hooked(value: bool) {
+    #[cfg(test)]
+    if TEST_WATCH_STATE.with(|slot| {
+        if let Some(mut state) = slot.get() {
+            state.hooked = value;
+            slot.set(Some(state));
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
+    HOOKED.store(value, Ordering::Relaxed);
+}
+
+#[inline]
+fn mark_not_fed() -> bool {
+    #[cfg(test)]
+    if let Some(was_not_fed) = TEST_WATCH_STATE.with(|slot| {
+        let Some(mut state) = slot.get() else {
+            return None;
+        };
+        let was_not_fed = state.not_fed;
+        state.not_fed = true;
+        slot.set(Some(state));
+        Some(was_not_fed)
+    }) {
+        return !was_not_fed;
+    }
+    !NOT_FED.swap(true, Ordering::AcqRel)
+}
+
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -974,8 +1052,8 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Whether title memory `[at, at + len)` lies in the fed heap (two loads).
 pub(crate) fn holds(at: u64, len: u64) -> bool {
-    let end = RANGE[1].load(Ordering::Acquire);
-    end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+    let (start, end) = watch_range();
+    end != 0 && at >= start && at.saturating_add(len) <= end
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -995,11 +1073,10 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
 /// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
 /// releasing `RANGE[1]`.
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
-    let end = RANGE[1].load(Ordering::Acquire);
+    let (start, end) = watch_range();
     if end == 0 {
         return None;
     }
-    let start = RANGE[0].load(Ordering::Acquire);
     let fed = FED.get()?;
     Some((fed.buffer.clone(), start, end - start))
 }
@@ -1126,7 +1203,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, stop) = watch_range();
+    let (start, stop) = (start as usize, stop as usize);
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
@@ -1207,7 +1285,8 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// in the fed heap goes up to the card buffer as an announcement does, since
 /// title memory is the truth of every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, end) = watch_range();
+    let (start, end) = (start as usize, end as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
@@ -2346,6 +2425,45 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             crate::host::retire(q.buffer);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) struct TestRangeGuard {
+    prev: Option<TestWatchState>,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl Drop for TestRangeGuard {
+    fn drop(&mut self) {
+        TEST_WATCH_STATE.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Temporarily exposes `[start, end)` as the fed-heap address range so GPU-free
+/// unit tests can observe [`layer_wrote`] notifications via [`test_dropped_counts`].
+/// Restores the prior thread-local test state on drop.
+#[cfg(test)]
+pub(crate) fn test_watch_range(start: usize, end: usize) -> TestRangeGuard {
+    let prev = TEST_WATCH_STATE.with(|slot| {
+        slot.replace(Some(TestWatchState {
+            start: start as u64,
+            end: end as u64,
+            hooked: true,
+            not_fed: false,
+        }))
+    });
+    TestRangeGuard {
+        prev,
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// Cumulative `(events, bytes)` recorded by [`written`] when no card buffer is
+/// installed yet (`DROPPED`), for delta assertions in GPU-free unit tests.
+#[cfg(test)]
+pub(crate) fn test_dropped_counts() -> (u64, u64) {
+    (COUNTS[DROPPED].load(Ordering::Relaxed), COUNTS[DROPPED + 1].load(Ordering::Relaxed))
 }
 
 #[cfg(test)]

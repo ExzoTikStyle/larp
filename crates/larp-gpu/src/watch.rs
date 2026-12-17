@@ -1502,8 +1502,8 @@ pub(crate) fn writing(at: usize, len: usize) -> Writing {
     Writing(at, len)
 }
 
-/// Our write into title memory that [`writing`] opened: dropped once the
-/// bytes are in.
+/// Our write into title memory that [`writing`] or [`our_write`] opened:
+/// dropped once the bytes are in.
 pub(crate) struct Writing(usize, usize);
 
 impl Drop for Writing {
@@ -1531,10 +1531,10 @@ fn write_begins(at: usize, len: usize) {
 }
 
 /// A write of ours into title memory `[at, at + len)` is done (after
-/// [`write_begins`]): the consumers that take the bytes at their own pace
-/// are told. Each reads title memory when it acts, so told before the bytes
-/// are in, one that acts meanwhile takes them half written and nothing
-/// tells it again.
+/// [`write_begins`] or [`our_write`]): the consumers that take the bytes at
+/// their own pace are told. Each reads title memory when it acts, so told
+/// before the bytes are in, one that acts meanwhile takes them half written
+/// and nothing tells it again.
 fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
@@ -1565,19 +1565,20 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     crate::finals::written(at, len, true);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
-    #[cfg(feature = "diagnostics")]
-    unobserve(at, end);
-    let r = write();
-    drop(g);
-    // In the heap fed in the card's memory: the bytes go up to it too.
-    crate::heapfeed::layer_wrote(at, len);
+    // Consumers that read title memory asynchronously (`crate::texevents`,
+    // `crate::heapfeed`): told on drop after the inner block releases
+    // `GUARDS`, on both normal return and unwind (`write()` is not
+    // transactional, so partial writes must still be reported).
+    let _told = Writing(at, len);
+    let r = {
+        let mut g = guards();
+        open(&mut g, at, end);
+        #[cfg(feature = "diagnostics")]
+        unobserve(at, end);
+        write()
+    };
+    drop(_told);
     r
 }
 
@@ -3084,5 +3085,430 @@ mod tests {
         }
         let (sent, _) = heapfeed::take_for_send(4).expect("a title copy into the fed heap queued no copy");
         assert_eq!(uploaded(&sent, 0x400, 0x440), Some(vec![0x5C; 0x40]), "the title copy went up as written");
+    }
+
+    /// Serializes `our_write` tests that inspect global `GUARDS`, `texevents`,
+    /// `heapfeed`, and `streamed` state.
+    static OUR_WRITE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Bounded wait for synchronization in concurrency tests so a broken lock
+    /// or notification order fails instead of hanging.
+    const TEST_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+    #[test]
+    fn our_write_notifies_texevents_and_heapfeed_only_after_write_completes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::mpsc;
+
+        let _serial = OUR_WRITE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        const LEN: usize = 256;
+        let target: Arc<Vec<AtomicU8>> = Arc::new((0..LEN).map(|_| AtomicU8::new(0x11)).collect());
+        let decoy: Arc<Vec<AtomicU8>> = Arc::new((0..LEN).map(|_| AtomicU8::new(0x22)).collect());
+        let target_addr = target.as_ptr() as usize;
+        let decoy_addr = decoy.as_ptr() as usize;
+
+        let _tex_target = crate::texevents::test_register_entry(target_addr as u64, LEN as u64);
+        let _tex_decoy = crate::texevents::test_register_entry(decoy_addr as u64, LEN as u64);
+        let heap_before = crate::heapfeed::test_dropped_counts();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (waiter_ready_tx, waiter_ready_rx) = mpsc::channel();
+        let (waiter_done_tx, waiter_done_rx) = mpsc::channel();
+
+        let target_writer = Arc::clone(&target);
+        let writer = std::thread::spawn(move || {
+            let _heap_range =
+                crate::heapfeed::test_watch_range(target_addr, target_addr + LEN);
+            our_write(target_addr, LEN, || {
+                // Write only the first half, then pause so consumers would see
+                // torn/half-written data if notified prematurely.
+                for byte in &target_writer[..LEN / 2] {
+                    byte.store(0xAA, Ordering::Release);
+                }
+                entered_tx.send(()).expect("test consumer waiting on entered_rx");
+                resume_rx.recv_timeout(TEST_WAIT_BOUND).expect("test consumer resumes writer");
+                for byte in &target_writer[LEN / 2..] {
+                    byte.store(0xBB, Ordering::Release);
+                }
+                0xC0DE_u32
+            })
+        });
+
+        entered_rx.recv_timeout(TEST_WAIT_BOUND).expect("writer entered closure");
+
+        // While `write()` is paused mid-write:
+        // 1. `GUARDS` must remain held so no other thread can re-guard blocks.
+        assert_eq!(read_only_why(target_addr, LEN), 1, "GUARDS must stay held across write()");
+        // 2. Neither `texevents` nor `heapfeed` may be notified yet.
+        assert_eq!(
+            crate::texevents::test_pending_count(target_addr as u64),
+            0,
+            "texevents must not be notified before write() completes"
+        );
+        assert_eq!(crate::texevents::test_pending_count(decoy_addr as u64), 0);
+        assert_eq!(
+            crate::heapfeed::test_dropped_counts(),
+            heap_before,
+            "heapfeed must not be notified before write() completes"
+        );
+
+        // Spawn a waiter that attempts to re-acquire `GUARDS` while `write()` is still paused.
+        let guard_waiter = std::thread::spawn(move || {
+            waiter_ready_tx.send(()).expect("main waiting for waiter start");
+            let _g = guards();
+            waiter_done_tx.send(()).expect("main waiting for guard re-acquisition");
+        });
+        waiter_ready_rx.recv_timeout(TEST_WAIT_BOUND).expect("guard waiter started");
+
+        // Release `write()` to finish the second half and exit `our_write`.
+        resume_tx.send(()).expect("writer waiting on resume_rx");
+        assert_eq!(writer.join().expect("writer thread finished"), 0xC0DE_u32);
+        waiter_done_rx.recv_timeout(TEST_WAIT_BOUND).expect("GUARDS must be re-acquirable after our_write");
+        guard_waiter.join().expect("guard waiter thread finished");
+
+        // After `our_write` returns: zero locks held, both consumers notified, complete bytes visible.
+
+        assert_eq!(
+            crate::texevents::test_drain_pending(target_addr as u64),
+            1,
+            "texevents must be notified once after write() completes"
+        );
+        assert_eq!(crate::texevents::test_pending_count(decoy_addr as u64), 0, "decoy texevents must stay untouched");
+
+        let observed: Vec<u8> = target.iter().map(|b| b.load(Ordering::Acquire)).collect();
+        let mut expected = vec![0xAA; LEN / 2];
+        expected.extend(std::iter::repeat_n(0xBB, LEN / 2));
+        assert_eq!(observed, expected, "consumer must observe complete written payload");
+
+        let heap_after = crate::heapfeed::test_dropped_counts();
+        assert_eq!(
+            (heap_after.0 - heap_before.0, heap_after.1 - heap_before.1),
+            (1, LEN as u64),
+            "heapfeed must be notified once for the written byte count"
+        );
+
+        // Decoy write outside the fed-heap range notifies only its own texevents entry, not heapfeed.
+        our_write(decoy_addr, LEN, || {
+            for byte in decoy.iter() {
+                byte.store(0x33, Ordering::Release);
+            }
+        });
+        assert_eq!(crate::texevents::test_drain_pending(decoy_addr as u64), 1);
+        assert_eq!(crate::texevents::test_pending_count(target_addr as u64), 0);
+        assert_eq!(crate::heapfeed::test_dropped_counts(), heap_after, "write outside heap range must not notify heapfeed");
+    }
+
+    /// Two OS virtual views of one 64 KiB physical file-mapping section, cleaned
+    /// up on drop even if a test fails.
+    struct AliasedViews {
+        mapping: windows_sys::Win32::Foundation::HANDLE,
+        view_a: usize,
+        view_b: usize,
+    }
+
+    impl AliasedViews {
+        fn new() -> Self {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Memory::{
+                CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
+                UnmapViewOfFile,
+            };
+            // SAFETY: anonymous page-file-backed section of `BLOCK` bytes owned by this test.
+            let mapping = unsafe {
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null())
+            };
+            assert!(!mapping.is_null(), "CreateFileMappingW failed");
+            // SAFETY: valid mapping handle; two independent views of the same `BLOCK` bytes.
+            let va = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, BLOCK) };
+            if va.Value.is_null() {
+                // SAFETY: `mapping` is a valid handle created above.
+                unsafe { CloseHandle(mapping) };
+                panic!("first MapViewOfFile failed");
+            }
+            // SAFETY: valid mapping handle; second view of the same `BLOCK` bytes.
+            let vb = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, BLOCK) };
+            if vb.Value.is_null() {
+                // SAFETY: `va` and `mapping` were successfully created above.
+                unsafe {
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: va.Value });
+                    CloseHandle(mapping);
+                }
+                panic!("second MapViewOfFile failed");
+            }
+            Self { mapping, view_a: va.Value as usize, view_b: vb.Value as usize }
+        }
+    }
+
+    impl Drop for AliasedViews {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            let block_a = self.view_a / BLOCK;
+            let block_b = self.view_b / BLOCK;
+            {
+                let mut g = guards();
+                g.protected.remove(&block_a);
+                g.protected.remove(&block_b);
+                g.clean.remove(&block_a);
+                g.clean.remove(&block_b);
+                g.alias.remove(&block_a);
+                g.alias.remove(&block_b);
+                g.alias_of.remove(&block_a);
+                g.alias_of.remove(&block_b);
+            }
+            // SAFETY: views and mapping handle were created by `AliasedViews::new` and are released once here.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view_a as *mut _ });
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view_b as *mut _ });
+                CloseHandle(self.mapping);
+            }
+        }
+    }
+
+    #[test]
+    fn our_write_alias_range_opens_guards_and_notifies_alias_after_write() {
+        use std::sync::mpsc;
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let _serial = OUR_WRITE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let views = AliasedViews::new();
+        const LEN: usize = 256;
+
+        // Seed the shared physical pages with initial sentinel bytes.
+        // SAFETY: `views.view_a` is a writable mapped view of `BLOCK` >= `LEN` bytes owned by this test.
+        unsafe { std::ptr::write_bytes(views.view_a as *mut u8, 0x11, LEN) };
+
+        let block_a = views.view_a / BLOCK;
+        let block_b = views.view_b / BLOCK;
+        assert_ne!(block_a, block_b, "two OS views must occupy distinct virtual blocks");
+
+        // Guard `block_b` and register `block_a` as its read-only alias, mirroring `protect_aliases`.
+        assert!(set_block(block_b, PAGE_READONLY), "protecting view_b read-only");
+        assert!(set_block(block_a, PAGE_READONLY), "protecting alias view_a read-only");
+        {
+            let mut g = guards();
+            g.protected.insert(block_b);
+            g.clean.insert(block_b);
+            g.alias.entry(block_a).or_default().insert(block_b);
+            g.alias_of.entry(block_b).or_default().insert(block_a);
+        }
+
+        // Map `view_a` (window A) -> `view_b` (window B) in `streamed` so `texevents::ours`
+        // resolves writes through the alias range.
+        let windows = crate::streamed::Windows {
+            cpu: views.view_a,
+            size: BLOCK,
+            gpu: views.view_b,
+        };
+        let decoy = [0u8; LEN];
+        let decoy_addr = decoy.as_ptr() as u64;
+        let _tex_alias = crate::texevents::test_register_entry(views.view_b as u64, LEN as u64);
+        let _tex_decoy = crate::texevents::test_register_entry(decoy_addr, LEN as u64);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (waiter_ready_tx, waiter_ready_rx) = mpsc::channel();
+        let (waiter_done_tx, waiter_done_rx) = mpsc::channel();
+
+        let view_a = views.view_a;
+        let writer = std::thread::spawn(move || {
+            let _windows = crate::streamed::test_set_windows(windows);
+            our_write(view_a, LEN, || {
+                // Both `view_a` and `view_b` must already be opened `PAGE_READWRITE` here.
+                // SAFETY: `view_a` is mapped `BLOCK` >= `LEN` bytes and opened writable by `our_write`;
+                // this thread is the sole writer until `writer.join()`.
+                unsafe { std::ptr::write_bytes(view_a as *mut u8, 0xAA, LEN / 2) };
+                entered_tx.send(()).expect("main waiting on entered_rx");
+                resume_rx.recv_timeout(TEST_WAIT_BOUND).expect("main resumes writer");
+                // SAFETY: second half of `[view_a, view_a + LEN)`, sole writer until `writer.join()`.
+                unsafe { std::ptr::write_bytes((view_a + LEN / 2) as *mut u8, 0xBB, LEN / 2) };
+            });
+        });
+
+        entered_rx.recv_timeout(TEST_WAIT_BOUND).expect("writer entered closure");
+        assert_eq!(read_only_why(views.view_b, LEN), 1, "GUARDS must remain held across alias write()");
+        assert_eq!(
+            crate::texevents::test_pending_count(views.view_b as u64),
+            0,
+            "aliased texevents entry must not be notified while write() is paused"
+        );
+        assert_eq!(crate::texevents::test_pending_count(decoy_addr), 0);
+
+        let guard_waiter = std::thread::spawn(move || {
+            waiter_ready_tx.send(()).expect("main waiting for waiter start");
+            let g = guards();
+            assert!(!g.protected.contains(&block_b), "guarded target block must be opened");
+            assert!(!g.clean.contains(&block_b), "guarded target block must no longer be clean");
+            assert!(!g.alias.contains_key(&block_a), "alias link must be released");
+            assert!(!g.alias_of.contains_key(&block_b), "reverse alias link must be released");
+            waiter_done_tx.send(()).expect("main waiting for guard waiter");
+        });
+        waiter_ready_rx.recv_timeout(TEST_WAIT_BOUND).expect("guard waiter started");
+
+        resume_tx.send(()).expect("writer waiting on resume_rx");
+        writer.join().expect("alias writer finished without faulting");
+        waiter_done_rx.recv_timeout(TEST_WAIT_BOUND).expect("guard re-acquisition succeeded after alias write");
+        guard_waiter.join().expect("guard waiter finished");
+
+        assert_eq!(
+            crate::texevents::test_drain_pending(views.view_b as u64),
+            1,
+            "aliased texevents entry must be notified once after write() completes"
+        );
+        assert_eq!(crate::texevents::test_pending_count(decoy_addr), 0);
+
+        // Read through the aliased view `view_b` after join: must see complete bytes written via `view_a`.
+        // SAFETY: `views.view_b` is mapped for `BLOCK` >= `LEN` bytes and writer thread has joined.
+        let observed = unsafe { std::slice::from_raw_parts(views.view_b as *const u8, LEN) };
+        let mut expected = vec![0xAA; LEN / 2];
+        expected.extend(std::iter::repeat_n(0xBB, LEN / 2));
+        assert_eq!(observed, expected.as_slice(), "aliased view must expose complete written bytes");
+    }
+
+    #[test]
+    fn our_write_panic_releases_guards_and_notifies_consumers_after_partial_write() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let _serial = OUR_WRITE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const LEN: usize = 256;
+        let target: Vec<AtomicU8> = (0..LEN).map(|_| AtomicU8::new(0x11)).collect();
+        let decoy: Vec<AtomicU8> = (0..LEN).map(|_| AtomicU8::new(0x22)).collect();
+        let target_addr = target.as_ptr() as usize;
+        let decoy_addr = decoy.as_ptr() as usize;
+
+        let _tex = crate::texevents::test_register_entry(target_addr as u64, LEN as u64);
+        let _tex_decoy = crate::texevents::test_register_entry(decoy_addr as u64, LEN as u64);
+        let _heap = crate::heapfeed::test_watch_range(target_addr, target_addr + LEN);
+        let heap_before = crate::heapfeed::test_dropped_counts();
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            our_write(target_addr, LEN, || {
+                for byte in &target[..LEN / 2] {
+                    byte.store(0xAA, Ordering::Release);
+                }
+                assert_eq!(
+                    crate::texevents::test_pending_count(target_addr as u64),
+                    0,
+                    "texevents must not be notified before write() exits"
+                );
+                assert_eq!(
+                    crate::heapfeed::test_dropped_counts(),
+                    heap_before,
+                    "heapfeed must not be notified before write() exits"
+                );
+                panic!("simulated write closure panic");
+            });
+        }));
+        assert!(outcome.is_err(), "panic must propagate out of our_write");
+
+        // `GUARDS` must be released on unwind and recoverable on another thread.
+        let reacquired = std::thread::spawn(|| {
+            let _g = guards();
+            true
+        })
+        .join()
+        .expect("guards() must recover cleanly after panic unwind");
+        assert!(reacquired);
+
+        // The closure is not transactional: partial bytes remain visible and both
+        // consumers must be notified once after unwind.
+        let observed: Vec<u8> = target.iter().map(|b| b.load(Ordering::Acquire)).collect();
+        let mut partial = vec![0xAA; LEN / 2];
+        partial.extend(std::iter::repeat_n(0x11, LEN / 2));
+        assert_eq!(observed, partial, "partial bytes must remain visible after unwind");
+        assert_eq!(
+            crate::texevents::test_drain_pending(target_addr as u64),
+            1,
+            "partial write must notify texevents once after unwind"
+        );
+        assert_eq!(
+            crate::texevents::test_pending_count(decoy_addr as u64),
+            0,
+            "decoy texevents must stay untouched"
+        );
+        let heap_after_panic = crate::heapfeed::test_dropped_counts();
+        assert_eq!(
+            (heap_after_panic.0 - heap_before.0, heap_after_panic.1 - heap_before.1),
+            (1, LEN as u64),
+            "partial write must notify heapfeed once after unwind"
+        );
+
+        // Positive control: a subsequent normal `our_write` succeeds and notifies both consumers.
+        our_write(target_addr, LEN, || {
+            for byte in &target {
+                byte.store(0xCC, Ordering::Release);
+            }
+        });
+        assert_eq!(crate::texevents::test_drain_pending(target_addr as u64), 1);
+        assert_eq!(crate::texevents::test_pending_count(decoy_addr as u64), 0);
+        let observed: Vec<u8> = target.iter().map(|b| b.load(Ordering::Acquire)).collect();
+        assert_eq!(observed, vec![0xCC; LEN]);
+        let heap_after = crate::heapfeed::test_dropped_counts();
+        assert_eq!((heap_after.0 - heap_after_panic.0, heap_after.1 - heap_after_panic.1), (1, LEN as u64));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
+    fn our_write_uploads_complete_bytes_to_fed_heap_after_write_completes() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "our_write_uploads_complete_bytes_to_fed_heap_after_write_completes",
+            &[],
+            our_write_uploads_complete_bytes_to_fed_heap_after_write_completes_body,
+        );
+    }
+
+    fn our_write_uploads_complete_bytes_to_fed_heap_after_write_completes_body() {
+        use std::sync::mpsc;
+        use crate::heapfeed;
+
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU here");
+            return;
+        }
+        let heap = vec![0x11u8; 64 << 10].leak();
+        let start = heap.as_ptr() as usize;
+        heapfeed::hooked();
+        assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(heap)));
+        drop(heapfeed::take_for_send(1).expect("the first fill queued"));
+
+        const OFF: usize = 0x500;
+        const LEN: usize = 0x80;
+        let at = start + OFF;
+        let _tex = crate::texevents::test_register_entry(at as u64, LEN as u64);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            our_write(at, LEN, || {
+                // SAFETY: inside the leaked test heap; this thread is sole writer until `writer.join()`.
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0xD1, LEN / 2) };
+                entered_tx.send(()).expect("main waiting on entered_rx");
+                resume_rx.recv_timeout(TEST_WAIT_BOUND).expect("main resumes writer");
+                // SAFETY: second half inside the leaked test heap; sole writer until `writer.join()`.
+                unsafe { std::ptr::write_bytes((at + LEN / 2) as *mut u8, 0xD2, LEN / 2) };
+            });
+        });
+
+        entered_rx.recv_timeout(TEST_WAIT_BOUND).expect("writer entered closure");
+        assert_eq!(read_only_why(at, LEN), 1, "GUARDS held across write()");
+        assert_eq!(crate::texevents::test_pending_count(at as u64), 0, "no texevents notification mid-write");
+        assert!(heapfeed::take_for_send(2).is_none(), "no fed-heap copy queued mid-write");
+
+        resume_tx.send(()).expect("writer waiting on resume_rx");
+        writer.join().expect("writer finished");
+
+        assert_eq!(crate::texevents::test_drain_pending(at as u64), 1);
+        let (sent, _) = heapfeed::take_for_send(3).expect("our_write queued fed-heap upload after completion");
+        let mut expected = vec![0xD1; LEN / 2];
+        expected.extend(std::iter::repeat_n(0xD2, LEN / 2));
+        assert_eq!(
+            uploaded(&sent, OFF as u64, (OFF + LEN) as u64),
+            Some(expected),
+            "fed-heap upload must carry complete written bytes"
+        );
     }
 }
