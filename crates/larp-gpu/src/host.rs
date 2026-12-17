@@ -20694,6 +20694,7 @@ impl Host {
             return Some(buffer);
         }
         crate::made::at("read-back buffer", size);
+        let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Pc, size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -20724,12 +20725,16 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                note_buffer("read-back", b, size);
-            }),
+            Ok(()) => {
+                let b = buffer?;
+                reservation.commit();
+                crate::hostmem::committed(pool, &heap, &b);
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Low);
+                note_buffer("read-back", &b, size);
+                Some(b)
+            }
             Err(e) => {
+                drop(reservation);
                 tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
                 None
             }
@@ -20760,6 +20765,7 @@ impl Host {
             }
         }
         crate::made::at("upload buffer", size);
+        let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Pc, size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -20796,15 +20802,16 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                    note_buffer("upload", b, size);
-                })?,
-                data.cast(),
-            )),
+            Ok(()) => {
+                let b = buffer?;
+                reservation.commit();
+                crate::hostmem::committed(pool, &heap, &b);
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Low);
+                note_buffer("upload", &b, size);
+                Some((b, data.cast()))
+            }
             Err(e) => {
+                drop(reservation);
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None
             }
@@ -27986,6 +27993,7 @@ impl Host {
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Pc, size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -28025,15 +28033,16 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                    note_buffer("shared", b, size);
-                })?,
-                data.cast(),
-            )),
+            Ok(()) => {
+                let b = buffer?;
+                reservation.commit();
+                crate::hostmem::committed(pool, &heap, &b);
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Low);
+                note_buffer("shared", &b, size);
+                Some((b, data.cast()))
+            }
             Err(e) => {
+                drop(reservation);
                 tracing::warn!(error = %e, size, "host buffers: no shared buffer");
                 None
             }
@@ -28048,6 +28057,17 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
+    /// [`Host::card_mapped_buffer`] consuming an already checked card-memory
+    /// reservation from `crate::cardmem` so committed bytes are not reserved twice.
+    pub(crate) fn card_mapped_buffer_with_reservation(
+        &self,
+        pool: Pool,
+        size: u64,
+        reservation: crate::admission::Reservation<'static>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.card_mapped_buffer_as_inner(pool, size, false, Some(reservation))
+    }
+
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
     /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
@@ -28058,6 +28078,28 @@ impl Host {
         pool: Pool,
         size: u64,
         uav: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.card_mapped_buffer_as_inner(pool, size, uav, None)
+    }
+
+    /// [`Host::card_mapped_buffer_as`] consuming an already checked card-memory
+    /// reservation from `crate::cardmem` so committed bytes are not reserved twice.
+    pub(crate) fn card_mapped_buffer_as_with_reservation(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+        reservation: crate::admission::Reservation<'static>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.card_mapped_buffer_as_inner(pool, size, uav, Some(reservation))
+    }
+
+    fn card_mapped_buffer_as_inner(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+        reservation: Option<crate::admission::Reservation<'static>>,
     ) -> Option<(ID3D12Resource, *mut u8)> {
         #[derive(Clone, Copy)]
         enum Kind {
@@ -28108,6 +28150,14 @@ impl Host {
                 None
             }
         }))?;
+        let reservation = match reservation {
+            Some(r) => {
+                debug_assert_eq!(r.place(), crate::hostmem::Place::Card);
+                debug_assert_eq!(Some(r.bytes()), crate::admission::committed_buffer_bytes(size));
+                r
+            }
+            None => crate::admission::begin_committed_buffer(crate::hostmem::Place::Card, size)?,
+        };
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -28166,19 +28216,20 @@ impl Host {
             })
         };
         match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &reported_heap, b);
-                    if let Some(heap) = &placed_heap {
-                        crate::residency::set_heap(&self.device, heap, crate::residency::Priority::Elevated);
-                    } else {
-                        crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
-                    }
-                    note_buffer("mapped in the card's memory", b, size);
-                })?,
-                data.cast(),
-            )),
+            Ok(()) => {
+                let b = buffer?;
+                reservation.commit();
+                crate::hostmem::committed(pool, &reported_heap, &b);
+                if let Some(heap) = &placed_heap {
+                    crate::residency::set_heap(&self.device, heap, crate::residency::Priority::Elevated);
+                } else {
+                    crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Elevated);
+                }
+                note_buffer("mapped in the card's memory", &b, size);
+                Some((b, data.cast()))
+            }
             Err(e) => {
+                drop(reservation);
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
             }
@@ -28204,9 +28255,39 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_inner(pool, size, None)
+    }
+
+    /// [`Host::uav_buffer`] consuming an already checked card-memory
+    /// reservation from `crate::cardmem` so committed bytes are not reserved twice.
+    #[track_caller]
+    pub(crate) fn uav_buffer_with_reservation(
+        &self,
+        pool: Pool,
+        size: u64,
+        reservation: crate::admission::Reservation<'static>,
+    ) -> Option<ID3D12Resource> {
+        self.uav_buffer_inner(pool, size, Some(reservation))
+    }
+
+    #[track_caller]
+    fn uav_buffer_inner(
+        &self,
+        pool: Pool,
+        size: u64,
+        reservation: Option<crate::admission::Reservation<'static>>,
+    ) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        let reservation = match reservation {
+            Some(r) => {
+                debug_assert_eq!(r.place(), crate::hostmem::Place::Card);
+                debug_assert_eq!(Some(r.bytes()), crate::admission::committed_buffer_bytes(size));
+                r
+            }
+            None => crate::admission::begin_committed_buffer(crate::hostmem::Place::Card, size)?,
+        };
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -28238,12 +28319,16 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
-                note_buffer("unordered access", b, size);
-            }),
+            Ok(()) => {
+                let b = buffer?;
+                reservation.commit();
+                crate::hostmem::committed(pool, &heap, &b);
+                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Elevated);
+                note_buffer("unordered access", &b, size);
+                Some(b)
+            }
             Err(e) => {
+                drop(reservation);
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
                 None
             }
@@ -28272,6 +28357,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let mut committed_reservation = None;
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
@@ -28280,6 +28366,8 @@ impl Host {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
+                committed_reservation =
+                    Some(crate::admission::begin_committed_buffer(crate::hostmem::Place::Card, size)?);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 device.CreateCommittedResource3(
                     &heap,
@@ -28292,6 +28380,9 @@ impl Host {
                     &mut buffer,
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
+                        if let Some(reservation) = committed_reservation.take() {
+                            reservation.commit();
+                        }
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
                         crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
@@ -28302,6 +28393,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(error) => {
+                drop(committed_reservation);
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
                 None
             }
@@ -28321,8 +28413,10 @@ impl Host {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        let total = lead.checked_add(size)?;
+        let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Card, total)?;
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: lead.saturating_add(size).max(1),
+            SizeInBytes: total.max(1),
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -28336,13 +28430,15 @@ impl Host {
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
+                drop(reservation);
                 tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
                 return None;
             }
         };
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        reservation.commit();
         crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
-        let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
@@ -28356,6 +28452,7 @@ impl Host {
         crate::made::at("card heap", bytes);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Card, bytes)?;
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: bytes.max(1),
             Properties: D3D12_HEAP_PROPERTIES {
@@ -28370,12 +28467,14 @@ impl Host {
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
+                reservation.commit();
                 crate::hostmem::heap(pool, &heap);
                 // As the shader-writable buffers placed in it would be, committed.
                 crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
                 Some(heap)
             }
             None => {
+                drop(reservation);
                 tracing::warn!(error = ?made.err(), bytes, "host buffers: no heap in the card's memory for buffers");
                 None
             }

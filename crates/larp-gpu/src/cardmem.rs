@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`reserve_place_copy`], asked when a copy is made);
+//!   ([`reserve_committed_card_copy`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -130,14 +130,16 @@ pub(crate) struct Snapshot {
     /// Bytes in use in the same segment at this look.
     pub(crate) non_local_used: u64,
     non_local_tight: bool,
+    discrete: bool,
 }
 
 impl Snapshot {
-    fn from_video_memory(
+    pub(crate) fn from_video_memory(
         [system, used, non_local_budget, non_local_used]: [u64; 4],
         asked: u64,
         uma: Option<bool>,
     ) -> Self {
+        let discrete = uma == Some(false);
         Self {
             local: Figures {
                 budget: if asked == 0 { system } else { system.min(asked) },
@@ -146,17 +148,23 @@ impl Snapshot {
             },
             non_local_budget,
             non_local_used,
-            // UMA may report the same RAM in both segments. Only a known
-            // discrete adapter can supply a second pressure signal.
-            non_local_tight: uma == Some(false)
-                && non_local_budget != 0
-                && non_local_used >= non_local_budget - non_local_budget / NON_LOCAL_MARGIN_DIVISOR,
+            non_local_tight: is_non_local_tight(discrete, non_local_budget, non_local_used),
+            discrete,
         }
     }
 
-    fn spill_cap(self, used: u64) -> Option<u64> {
+    /// Spill cap when `used` and optional `pending_pc` bytes push a discrete
+    /// adapter's shared memory into the last 5%.
+    pub(crate) fn spill_cap_with_pending(self, used: u64, pending_pc: u64) -> Option<u64> {
         let threshold = self.local.budget - self.local.budget / 4;
-        (self.non_local_tight && self.local.budget != 0 && used >= threshold).then_some(threshold)
+        let non_local_used = self.non_local_used.saturating_add(pending_pc);
+        let tight = self.non_local_tight
+            || is_non_local_tight(self.discrete, self.non_local_budget, non_local_used);
+        (tight && self.local.budget != 0 && used >= threshold).then_some(threshold)
+    }
+
+    fn spill_cap(self, used: u64) -> Option<u64> {
+        self.spill_cap_with_pending(used, 0)
     }
 
     fn spill_pressure(self) -> bool {
@@ -169,9 +177,18 @@ impl Snapshot {
 
     // Refusing a copy can send it to the already tight shared segment.
     // Let one request cross 75% within the normal 80% limit.
-    fn placement_cap(self, used_before_request: u64) -> u64 {
-        self.spill_cap(used_before_request).unwrap_or_else(|| self.local.budget / 10 * 8)
+    pub(crate) fn placement_cap_with_pending(self, used_before_request: u64, pending_pc: u64) -> u64 {
+        self.spill_cap_with_pending(used_before_request, pending_pc)
+            .unwrap_or_else(|| self.local.budget / 10 * 8)
     }
+}
+
+fn is_non_local_tight(discrete: bool, non_local_budget: u64, non_local_used: u64) -> bool {
+    // UMA may report the same RAM in both segments. Only a known
+    // discrete adapter can supply a second pressure signal.
+    discrete
+        && non_local_budget != 0
+        && non_local_used >= non_local_budget - non_local_budget / NON_LOCAL_MARGIN_DIVISOR
 }
 
 /// Treat the last 5% of the shared budget as headroom for required uploads.
@@ -226,6 +243,7 @@ struct Look {
     heaps: u64,
     placed_look: u64,
     room_look: u64,
+    sample_gen: u64,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -235,6 +253,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     heaps: 0,
     placed_look: 0,
     room_look: 0,
+    sample_gen: 0,
 });
 
 /// The card's room under the target at the last look, with the count of
@@ -298,6 +317,7 @@ fn look_state() -> Look {
     let Some(host) = crate::host::host_if_initialized() else {
         return Look {
             placed_look: (PLACED_SINCE.load_acquire() >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK,
+            sample_gen: crate::admission::sample_gen(),
             ..Look::default()
         };
     };
@@ -311,9 +331,17 @@ fn look_state() -> Look {
     // during video_memory() may be absent from that sample. Carry its
     // charge until the next look. LOOK keeps new snapshots behind the read.
     l.placed_look = reset_placed_word(&PLACED_SINCE);
-    l.figures = host.video_memory().map(|v| Snapshot::from_video_memory(v, asked, host.uma_classification()));
+    let sample = crate::admission::begin_sample();
+    let video_memory = host.video_memory();
+    let sample_gen = sample.finish(video_memory.is_some());
+    l.figures = video_memory.map(|v| Snapshot::from_video_memory(v, asked, host.uma_classification()));
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    l.room_look = publish_room(&ROOM_LOOK, l.figures.map(|s| s.local.target().saturating_sub(s.local.used)));
+    let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
+    l.room_look = publish_room(
+        &ROOM_LOOK,
+        l.figures.map(|s| s.local.target().saturating_sub(s.local.used.saturating_add(pending_card))),
+    );
+    l.sample_gen = sample_gen;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|s| s.local.over_target()) {
@@ -377,9 +405,9 @@ fn headroom_of(figures: Option<Figures>) -> Option<u64> {
     figures.filter(|f| f.budget != 0).map(|f| f.target().saturating_sub(f.used))
 }
 
-fn figures_with_look() -> (Option<Snapshot>, u64) {
+fn figures_with_looks() -> (Option<Snapshot>, u64, u64) {
     let l = look_state();
-    (l.figures, l.placed_look)
+    (l.figures, l.placed_look, l.sample_gen)
 }
 
 /// The figures and the count published by the same look in [`room`], even
@@ -630,14 +658,196 @@ pub fn texture_drop_status() -> String {
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// what those heaps grew by and any pre-driver committed card allocations
+/// since the frame's look, stays at or under the target. With no figures, they
+/// may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let l = look_state();
     let Some(snapshot) = l.figures else { return true };
-    let f = snapshot.local;
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(l.heaps));
-    f.used + grown + bytes <= f.target()
+    let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
+    let allowed = may_grow_at(snapshot.local, grown, pending_card, bytes);
+    count_growth_refusal(&COUNT, bytes, allowed);
+    allowed
+}
+
+fn may_grow_at(f: Figures, grown: u64, pending_card: u64, bytes: u64) -> bool {
+    f.used
+        .checked_add(grown)
+        .and_then(|u| u.checked_add(pending_card))
+        .and_then(|u| u.checked_add(bytes))
+        .is_some_and(|total| total <= f.target())
+}
+
+fn current_placed_bytes(placed: &impl PlacedWord, expected_look: u64) -> Option<u64> {
+    let placed_word = placed.load_acquire();
+    let live_look = (placed_word >> PLACED_UNITS_BITS) & PLACED_LOOK_MASK;
+    (live_look == (expected_look & PLACED_LOOK_MASK))
+        .then_some((placed_word & PLACED_UNITS_MASK).saturating_mul(PLACED_UNIT))
+}
+
+/// Reserves the 64 KiB-aligned committed footprint for `size` bytes on
+/// `Place::Card` before driver creation, retrying across concurrent look
+/// refreshes (`StaleLook`). Dropping without `commit()` rolls back the bytes.
+pub(crate) fn reserve_committed_card(size: u64) -> Option<crate::admission::Reservation<'static>> {
+    let bytes = crate::admission::committed_buffer_bytes(size)?;
+    reserve_committed_card_with(crate::admission::tracker(), &PLACED_SINCE, figures_with_looks, bytes)
+}
+
+fn reserve_committed_card_with<'a, W: PlacedWord>(
+    tracker: &'a crate::admission::Tracker,
+    placed: &W,
+    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64, u64),
+    bytes: u64,
+) -> Option<crate::admission::Reservation<'a>> {
+    for _ in 0..8 {
+        let (figures, expected_look, expected_sample_gen) = snapshot();
+        let Some(placed_bytes) = current_placed_bytes(placed, expected_look) else {
+            continue;
+        };
+        match tracker.try_reserve_card(expected_sample_gen, figures, placed_bytes, bytes) {
+            crate::admission::ReserveAttempt::Reserved(res) => return Some(res),
+            crate::admission::ReserveAttempt::OverBudget => return None,
+            crate::admission::ReserveAttempt::StaleLook => {}
+        }
+    }
+    None
+}
+
+/// Reserves both the committed pre-driver footprint (`admission::Tracker`) and
+/// the combined cold copy cap (`COPY_BYTES`) for a cold placeable copy of
+/// `size` bytes, respecting pressure and pending non-local spill headroom.
+pub(crate) fn reserve_committed_card_copy(
+    size: u64,
+) -> Option<(crate::admission::Reservation<'static>, CopyCharge<'static>)> {
+    let aligned_bytes = crate::admission::committed_buffer_bytes(size)?;
+    reserve_committed_card_copy_with(
+        crate::admission::tracker(),
+        &PLACED_SINCE,
+        &COPY_BYTES,
+        figures_with_looks,
+        aligned_bytes,
+        size,
+        pressure_level(),
+    )
+}
+
+fn reserve_committed_card_copy_with<'a, W: PlacedWord>(
+    tracker: &'a crate::admission::Tracker,
+    placed: &W,
+    copies: &'a W,
+    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64, u64),
+    aligned_bytes: u64,
+    copy_bytes: u64,
+    pressure: u32,
+) -> Option<(crate::admission::Reservation<'a>, CopyCharge<'a, W>)> {
+    if pressure >= MOST_PRESSURE {
+        return None;
+    }
+    for _ in 0..8 {
+        let (figures, expected_look, expected_sample_gen) = snapshot();
+        if figures.is_some_and(|s| copies_blocked_at(s.local, pressure)) {
+            return None;
+        }
+        let max = crate::shadow::COPIES_PLACEABLE_MOST;
+        let cap = figures.map_or(max, |s| copies_placeable_cap_for(s.local, max));
+        let Some(placed_bytes) = current_placed_bytes(placed, expected_look) else {
+            continue;
+        };
+        let charge = charge_copy(copies, copy_bytes, cap)?;
+        match tracker.try_reserve_card_with(
+            expected_sample_gen,
+            figures,
+            placed_bytes,
+            aligned_bytes,
+            |f, used_before, pending_pc, req| fits_cold_at_used(f, used_before, pending_pc, req, pressure),
+        ) {
+            crate::admission::ReserveAttempt::Reserved(res) => return Some((res, charge)),
+            crate::admission::ReserveAttempt::OverBudget => return None,
+            crate::admission::ReserveAttempt::StaleLook => {}
+        }
+    }
+    None
+}
+
+/// Reserves both the committed pre-driver footprint (`admission::Tracker`) and
+/// the in-flight hot shader-write budget (`HOT_INFLIGHT_BYTES` + `shadow::CARDED`)
+/// for a hot card copy of `size` bytes, without double-charging `PLACED_SINCE`.
+pub(crate) fn reserve_committed_card_hot(
+    size: u64,
+) -> Option<(HotPlaceReservation<'static>, crate::admission::Reservation<'static>)> {
+    let aligned_bytes = crate::admission::committed_buffer_bytes(size)?;
+    reserve_committed_card_hot_with_keep(
+        crate::admission::tracker(),
+        &PLACED_SINCE,
+        &HOT_INFLIGHT_BYTES,
+        figures_with_looks,
+        aligned_bytes,
+        size,
+        crate::shadow::hot_card_bytes_into,
+    )
+}
+
+fn reserve_committed_card_hot_with_keep<'a, W: PlacedWord, H: HotInflightLock, T>(
+    tracker: &'a crate::admission::Tracker,
+    placed: &'a W,
+    hot_inflight: &'a H,
+    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64, u64),
+    aligned_bytes: u64,
+    hot_bytes_req: u64,
+    mut hot_bytes: impl FnMut(&mut Vec<T>) -> u64,
+) -> Option<(HotPlaceReservation<'a, W, H>, crate::admission::Reservation<'a>)> {
+    for _ in 0..8 {
+        let (figures, expected_look, expected_sample_gen) = snapshot();
+        let Some(placed_bytes) = current_placed_bytes(placed, expected_look) else {
+            continue;
+        };
+        let admission_res = match tracker.try_reserve_card_with(
+            expected_sample_gen,
+            figures,
+            placed_bytes,
+            aligned_bytes,
+            |f, used_before, _pending_pc, req| fits_hot_at_used(f.local, used_before, req),
+        ) {
+            crate::admission::ReserveAttempt::Reserved(res) => res,
+            crate::admission::ReserveAttempt::OverBudget => return None,
+            crate::admission::ReserveAttempt::StaleLook => continue,
+        };
+        let budget = figures.map_or(0, |s| s.local.budget);
+        let mut guard = HotPlaceReservation {
+            #[cfg(test)]
+            placed,
+            #[cfg(test)]
+            place: None,
+            #[cfg(not(test))]
+            _placed: std::marker::PhantomData,
+            hot_inflight,
+            bytes: 0,
+        };
+        // Declared strictly before acquiring `hot_inflight` (and after `guard`
+        // and `admission_res` are bound so `keep_alive` drops first) so any
+        // `Arc<T>` upgraded inside `hot_bytes` drops strictly after BOTH
+        // `CARDED` and `HOT_INFLIGHT_BYTES` unlock, even on unwind.
+        let mut keep_alive: Vec<T> = Vec::new();
+        let admitted = hot_inflight.lock_inflight(|inflight| {
+            let Some(new_inflight) = inflight.checked_add(hot_bytes_req) else {
+                return false;
+            };
+            let committed_hot = hot_bytes(&mut keep_alive);
+            if fits_hot_cap(budget, committed_hot, new_inflight) {
+                *inflight = new_inflight;
+                true
+            } else {
+                false
+            }
+        });
+        if admitted {
+            guard.bytes = hot_bytes_req;
+            return Some((guard, admission_res));
+        }
+        return None;
+    }
+    None
 }
 
 /// Minimum and maximum card-memory budget reserved for copies with recent
@@ -741,20 +951,43 @@ fn may_place_at(
             <= copies_placeable_cap_for(s.local, crate::shadow::COPIES_PLACEABLE_MOST)
 }
 
-fn fits_cold_budget(s: Snapshot, placed: u64, bytes: u64, pressure: u32) -> bool {
+fn fits_cold_at_used(s: Snapshot, used_before: u64, pending_pc: u64, bytes: u64, pressure: u32) -> bool {
     if copies_blocked_at(s.local, pressure) {
         return false;
     }
-    let used_before = s.local.used.saturating_add(placed);
-    used_before.saturating_add(bytes) <= s.placement_cap(used_before)
+    used_before
+        .checked_add(bytes)
+        .is_some_and(|total| total <= s.placement_cap_with_pending(used_before, pending_pc))
 }
 
+#[cfg(test)]
+fn fits_cold_budget(s: Snapshot, placed: u64, bytes: u64, pressure: u32) -> bool {
+    let Some(used_before) = s.local.used.checked_add(placed) else {
+        return false;
+    };
+    fits_cold_at_used(s, used_before, 0, bytes, pressure)
+}
+
+fn fits_hot_at_used(f: Figures, used_before: u64, bytes: u64) -> bool {
+    !f.over_budget()
+        && (f.budget == 0
+            || used_before
+                .checked_add(bytes)
+                .is_some_and(|total| total <= f.budget))
+}
+
+#[cfg(test)]
 fn fits_hot_budget(f: Figures, placed: u64, bytes: u64) -> bool {
-    !f.over_budget() && (f.budget == 0 || f.used.saturating_add(placed).saturating_add(bytes) <= f.budget)
+    let Some(used_before) = f.used.checked_add(placed) else {
+        return false;
+    };
+    fits_hot_at_used(f, used_before, bytes)
 }
 
 fn fits_hot_cap(budget: u64, committed_hot: u64, new_inflight: u64) -> bool {
-    committed_hot.saturating_add(new_inflight) <= hot_copy_cap(budget)
+    committed_hot
+        .checked_add(new_inflight)
+        .is_some_and(|total| total <= hot_copy_cap(budget))
 }
 
 /// Whether a hot shader-write copy of `bytes` may be placed on the card under
@@ -764,27 +997,6 @@ fn fits_hot_cap(budget: u64, committed_hot: u64, new_inflight: u64) -> bool {
 #[cfg(test)]
 pub(crate) fn may_place_hot_at(f: Figures, placed: u64, bytes: u64, hot_bytes: u64) -> bool {
     fits_hot_budget(f, placed, bytes) && fits_hot_cap(f.budget, hot_bytes, bytes)
-}
-
-/// Staging and cold copies drop their token on successful allocation and
-/// explicitly return it with [`release_place`] on failure.
-pub(crate) struct AllocationPlace(Option<PlaceReservation>);
-
-impl Drop for AllocationPlace {
-    fn drop(&mut self) {
-        if let Some(res) = self.0.take() {
-            if std::thread::panicking() {
-                release_place_word(&PLACED_SINCE, res);
-            } else {
-                commit_place_word(&PLACED_SINCE, res);
-            }
-        }
-    }
-}
-
-/// Reserves card memory until the staging allocation completes.
-pub(crate) fn reserve_place(bytes: u64) -> Option<AllocationPlace> {
-    reserve_place_with(&PLACED_SINCE, figures_with_look, bytes).map(|res| AllocationPlace(Some(res)))
 }
 
 // A single admission point for card mirrors and mapped windows. The charge
@@ -814,13 +1026,7 @@ pub(crate) fn charge_hot_copy(bytes: u64) -> Option<CopyCharge<'static>> {
     charge_copy(&COPY_BYTES, bytes, crate::shadow::COPIES_PLACEABLE_MOST)
 }
 
-/// Reserves both the placement budget and the combined copy cap. Dropping
-/// the charge refunds the latter even if allocation or publication fails.
-pub(crate) fn reserve_place_copy(bytes: u64) -> Option<(AllocationPlace, CopyCharge<'static>)> {
-    let (place, charge) = reserve_copy_with(&PLACED_SINCE, &COPY_BYTES, figures_with_look, bytes, pressure_level())?;
-    Some((AllocationPlace(Some(place)), charge))
-}
-
+#[cfg(test)]
 fn reserve_copy_with<'a, W: PlacedWord>(
     placed: &W,
     copies: &'a W,
@@ -837,7 +1043,10 @@ fn reserve_copy_with<'a, W: PlacedWord>(
         let cap = figures.map_or(max, |s| copies_placeable_cap_for(s.local, max));
         let charge = charge_copy(copies, bytes, cap)?;
         match try_reserve_for_look_with(
-            placed, look, figures, bytes,
+            placed,
+            look,
+            figures,
+            bytes,
             &|s, before, req| fits_cold_budget(s, before, req, pressure),
         ) {
             ReserveAttempt::Reserved(place) => return Some((place, charge)),
@@ -846,22 +1055,6 @@ fn reserve_copy_with<'a, W: PlacedWord>(
         }
     }
     None
-}
-
-/// Reserves `bytes` for a hot shader-write card copy within [`hot_copy_cap`],
-/// strictly gated on `used + placed + bytes <= budget` and serializing
-/// in-flight hot accounting under [`HOT_INFLIGHT_BYTES`] until the returned
-/// RAII [`HotPlaceReservation`] is committed via [`HotPlaceReservation::commit_hot`]
-/// after winning publication and registering in `shadow::CARDED`, or rolled back
-/// on drop.
-pub(crate) fn reserve_place_hot(bytes: u64) -> Option<HotPlaceReservation<'static>> {
-    reserve_place_hot_with_keep(
-        &PLACED_SINCE,
-        &HOT_INFLIGHT_BYTES,
-        figures_with_look,
-        bytes,
-        crate::shadow::hot_card_bytes_into,
-    )
 }
 
 #[cfg(test)]
@@ -882,6 +1075,7 @@ pub(crate) fn reserve_place_hot_for_test<'a>(
         non_local_budget: 0,
         non_local_used: 0,
         non_local_tight: false,
+        discrete: false,
     };
     reserve_place_hot_with(placed, hot_inflight, || (Some(sample), 0), bytes, hot_bytes)
 }
@@ -899,6 +1093,7 @@ fn reserve_place_hot_with<'a, W: PlacedWord, H: HotInflightLock>(
     })
 }
 
+#[cfg(test)]
 fn reserve_place_hot_with_keep<'a, W: PlacedWord, H: HotInflightLock, T>(
     placed: &'a W,
     hot_inflight: &'a H,
@@ -960,19 +1155,14 @@ fn reserve_place_hot_with_keep<'a, W: PlacedWord, H: HotInflightLock, T>(
     None
 }
 
-/// Refunds an unsuccessful staging or cold copy allocation, across looks.
-pub(crate) fn release_place(mut place: AllocationPlace) {
-    if let Some(res) = place.0.take() {
-        release_place_word(&PLACED_SINCE, res);
-    }
-}
-
+#[cfg(test)]
 enum ReserveAttempt {
     Reserved(PlaceReservation),
     OverBudget,
     StaleLook,
 }
 
+#[cfg(test)]
 fn try_reserve_for_look_with(
     placed: &impl PlacedWord,
     expected_look: u64,
@@ -1012,7 +1202,6 @@ fn try_reserve_for_look_with(
     });
     match updated {
         Ok(_) => ReserveAttempt::Reserved(PlaceReservation {
-            #[cfg(test)]
             look: expected_look,
             units,
         }),
@@ -1021,17 +1210,38 @@ fn try_reserve_for_look_with(
     }
 }
 
+#[cfg(test)]
 fn reserve_place_with<W: PlacedWord>(
     placed: &W,
-    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64),
+    snapshot: impl FnMut() -> (Option<Snapshot>, u64),
     bytes: u64,
 ) -> Option<PlaceReservation> {
-    let allow = |f: Snapshot, placed_before, req| {
-        let used_before_request = f.local.used.saturating_add(placed_before);
-        used_before_request.saturating_add(req) <= f.placement_cap(used_before_request)
-    };
+    reserve_place_with_pending(placed, snapshot, || (0, 0), bytes)
+}
+
+#[cfg(test)]
+fn reserve_place_with_pending<W: PlacedWord>(
+    placed: &W,
+    mut snapshot: impl FnMut() -> (Option<Snapshot>, u64),
+    mut pending: impl FnMut() -> (u64, u64),
+    bytes: u64,
+) -> Option<PlaceReservation> {
     for _ in 0..8 {
         let (figures, expected_look) = snapshot();
+        let (pending_card, pending_pc) = pending();
+        let allow = |f: Snapshot, placed_before, req| {
+            let Some(used_before_request) = f
+                .local
+                .used
+                .checked_add(pending_card)
+                .and_then(|u| u.checked_add(placed_before))
+            else {
+                return false;
+            };
+            used_before_request
+                .checked_add(req)
+                .is_some_and(|total| total <= f.placement_cap_with_pending(used_before_request, pending_pc))
+        };
         match try_reserve_for_look_with(placed, expected_look, figures, bytes, &allow) {
             ReserveAttempt::Reserved(res) => return Some(res),
             ReserveAttempt::OverBudget => return None,
@@ -1045,10 +1255,12 @@ fn reserve_place_with<W: PlacedWord>(
 // removes both charges. Neither operation depends on the generation: reset
 // carries the pending subset forward, even through generation wrap. Each
 // operation consumes a unique ticket, so neither field can borrow from the next.
+#[cfg(test)]
 fn commit_place_word(placed: &impl PlacedWord, res: PlaceReservation) {
     let _ = placed.update(|cur| cur.checked_sub(res.units << PENDING_SHIFT));
 }
 
+#[cfg(test)]
 fn release_place_word(placed: &impl PlacedWord, res: PlaceReservation) {
     let _ = placed.update(|cur| cur.checked_sub((res.units << PENDING_SHIFT) | res.units));
 }
@@ -1489,31 +1701,34 @@ impl HotInflightLock for Mutex<u64> {
 }
 
 /// A pending placement carried forward until committed or refunded.
+#[cfg(test)]
 #[derive(Debug)]
 struct PlaceReservation {
-    #[cfg(test)]
     look: u64,
     units: u64,
 }
 
 /// Generation-aware RAII rollback guard for a hot card-copy reservation.
 ///
-/// Holds both the pending placement against `PLACED_SINCE` across looks
-/// and the in-flight hot byte claim against
-/// [`HOT_INFLIGHT_BYTES`] until the copy wins publication and is registered in
-/// `shadow::CARDED` ([`HotPlaceReservation::commit_hot`]).
+/// Holds the in-flight hot byte claim against [`HOT_INFLIGHT_BYTES`] until the
+/// copy wins publication and is registered in `shadow::CARDED`
+/// ([`HotPlaceReservation::commit_hot`]).
 ///
 /// Dropping an uncommitted reservation — on allocation failure, panic
-/// unwinding, or losing the `shadow::lookup` publication race — refunds both
-/// the in-flight hot bytes and the outstanding placement in `PLACED_SINCE`.
+/// unwinding, or losing the `shadow::lookup` publication race — refunds the
+/// in-flight hot bytes.
 #[derive(Debug)]
 pub(crate) struct HotPlaceReservation<
     'a,
     W: PlacedWord = AtomicU64,
     H: HotInflightLock = Mutex<u64>,
 > {
+    #[cfg(test)]
     placed: &'a W,
+    #[cfg(test)]
     place: Option<PlaceReservation>,
+    #[cfg(not(test))]
+    _placed: std::marker::PhantomData<&'a W>,
     hot_inflight: &'a H,
     bytes: u64,
 }
@@ -1522,12 +1737,14 @@ impl<W: PlacedWord, H: HotInflightLock> HotPlaceReservation<'_, W, H> {
     /// Commits the hot reservation after winning publication and registering
     /// the copy in `shadow::CARDED`.
     ///
-    /// Releases the in-flight hot byte claim (now represented in `CARDED`)
-    /// while keeping the `PLACED_SINCE` budget reservation active for the
-    /// current look.
-    pub(crate) fn commit_hot(mut self) {
-        if let Some(place) = self.place.take() {
-            commit_place_word(self.placed, place);
+    /// Releases the in-flight hot byte claim (now represented in `CARDED`).
+    pub(crate) fn commit_hot(self) {
+        #[cfg(test)]
+        {
+            let mut this = self;
+            if let Some(place) = this.place.take() {
+                commit_place_word(this.placed, place);
+            }
         }
         // Drop returns the in-flight bytes on both commit and rollback.
     }
@@ -1535,6 +1752,7 @@ impl<W: PlacedWord, H: HotInflightLock> HotPlaceReservation<'_, W, H> {
 
 impl<W: PlacedWord, H: HotInflightLock> Drop for HotPlaceReservation<'_, W, H> {
     fn drop(&mut self) {
+        #[cfg(test)]
         if let Some(place) = self.place.take() {
             release_place_word(self.placed, place);
         }
@@ -1550,7 +1768,7 @@ impl<W: PlacedWord, H: HotInflightLock> Drop for HotPlaceReservation<'_, W, H> {
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of hot shader-write card copies currently reserved by
-/// [`reserve_place_hot`] and not yet committed after `shadow::CARDED`
+/// [`reserve_committed_card_hot`] and not yet committed after `shadow::CARDED`
 /// registration. Serializes hot-cap admission with commits and rollbacks
 /// (leaf lock order: `HOT_INFLIGHT_BYTES` -> `shadow::CARDED`).
 static HOT_INFLIGHT_BYTES: Mutex<u64> = Mutex::new(0);
@@ -1587,7 +1805,10 @@ const KEPT_CEILING: usize = 9;
 const KEPT_CEILING_BYTES: usize = 10;
 const DRAIN_REJECTED: usize = 11;
 const DRIVER_REFUSED: usize = 12;
-const COUNTS: usize = 13;
+/// Texture-heap growth requests refused by the card budget, and their bytes.
+const TEXHEAP_GROWTH_REFUSED: usize = 13;
+const TEXHEAP_GROWTH_REFUSED_BYTES: usize = 14;
+const COUNTS: usize = 15;
 
 /// A failed attempt, separate from a skipped candidate or a cache hit.
 #[derive(Clone, Copy)]
@@ -1672,6 +1893,14 @@ fn count_kept_drop(count: &[AtomicU64; COUNTS], why: KeptDrop, bytes: u64) {
     count[of_bytes].fetch_add(bytes, Relaxed);
 }
 
+/// Counts texture-heap growth requests refused by the card budget.
+fn count_growth_refusal(count: &[AtomicU64; COUNTS], bytes: u64, allowed: bool) {
+    if !allowed {
+        count[TEXHEAP_GROWTH_REFUSED].fetch_add(1, Relaxed);
+        count[TEXHEAP_GROWTH_REFUSED_BYTES].fetch_add(bytes, Relaxed);
+    }
+}
+
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
 /// `kept` bytes of kept textures and the account `a`; the counts are since
 /// the last call.
@@ -1748,7 +1977,7 @@ fn since_line(c: &[u64; COUNTS]) -> String {
         "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
          kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
          of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB; {} heap drains rejected, \
-         {} host texture requests refused",
+         {} host texture requests refused; {} texture-heap growth requests refused ({} MB requested)",
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
@@ -1762,6 +1991,8 @@ fn since_line(c: &[u64; COUNTS]) -> String {
         mb(c[PLACED_SMALL_SAVED]),
         c[DRAIN_REJECTED],
         c[DRIVER_REFUSED],
+        c[TEXHEAP_GROWTH_REFUSED],
+        mb(c[TEXHEAP_GROWTH_REFUSED_BYTES]),
     )
 }
 
@@ -1812,7 +2043,7 @@ mod tests {
         assert_eq!((s.local.system, s.local.budget, s.local.used), (12 * GB, 8 * GB, 6 * GB));
         assert_eq!((s.non_local_budget, s.non_local_used), (10 * GB, 9 * GB));
         assert_eq!(s.local.target(), 7936 * MB);
-        let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15];
+        let counts = [17, 4, 5, 6 * MB, 7, 8, 19, 10, 11 * MB, 12, 13 * MB, 14, 15, 16, 17 * MB];
         assert_eq!(
             format_budget_line(s, "cache 0", "; heaps", counts, [3, 1, 2]),
             "; the card's budget: target 7936 of a budget of 8192 (--card-budget), the use under it by 1792; \
@@ -1820,7 +2051,7 @@ mod tests {
              4 of 17 looks over the target, 5 kept textures dropped for it (6 MB) and 12 for the kept side's \
              ceiling (13 MB), 7 textures placed in a heap made past the target, 8 given a heap of their own; \
              of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; 14 heap drains rejected, \
-             15 host texture requests refused; staging placed: 3 card-mapped, \
+             15 host texture requests refused; 16 texture-heap growth requests refused (17 MB requested); staging placed: 3 card-mapped, \
              1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB"
         );
     }
@@ -2133,6 +2364,15 @@ mod tests {
         assert_eq!(c, want);
     }
 
+    #[test]
+    fn texture_heap_growth_refusals_count_only_denied_requests() {
+        let count: [AtomicU64; COUNTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        count_growth_refusal(&count, 2 << 20, true);
+        count_growth_refusal(&count, 3 << 20, false);
+        assert_eq!(count[TEXHEAP_GROWTH_REFUSED].load(Relaxed), 1);
+        assert_eq!(count[TEXHEAP_GROWTH_REFUSED_BYTES].load(Relaxed), 3 << 20);
+    }
+
     /// The line says the target's drops "for it" and the ceiling's apart,
     /// each with its own MB, among counts that all differ.
     #[test]
@@ -2142,11 +2382,14 @@ mod tests {
         c[KEPT_DROPPED_BYTES] = 11 << 20;
         c[KEPT_CEILING] = 7;
         c[KEPT_CEILING_BYTES] = 13 << 20;
+        c[TEXHEAP_GROWTH_REFUSED] = 17;
+        c[TEXHEAP_GROWTH_REFUSED_BYTES] = 19 << 20;
         let text = since_line(&c);
         assert!(
             text.contains("2 kept textures dropped for it (11 MB) and 7 for the kept side's ceiling (13 MB), "),
             "{text}"
         );
+        assert!(text.contains("17 texture-heap growth requests refused (19 MB requested)"), "{text}");
         assert!(text.starts_with("since the last line: 101 of 100 looks over the target, "), "{text}");
     }
 
@@ -2680,6 +2923,263 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn committed_fallback_in_flight_across_look_refresh_cannot_overshoot_budget() {
+        let tracker = crate::admission::Tracker::new();
+        let s = local_sample(10 * GB, 8 * GB - 80 * MB);
+        let placed = AtomicU64::new(0);
+
+        let guard = tracker.begin_sample();
+        let gen0 = guard.finish(true);
+        let look0 = reset_placed_word(&placed);
+
+        let in_flight = reserve_committed_card_with(&tracker, &placed, || (Some(s), look0, gen0), 64 * MB)
+            .expect("first 64 MiB fits within 80 MiB room");
+
+        // Refresh runs while the committed fallback is still in flight (not yet in DXGI used).
+        let gen1 = tracker.begin_sample().finish(true);
+        let look1 = reset_placed_word(&placed);
+
+        let second = reserve_committed_card_with(&tracker, &placed, || (Some(s), look1, gen1), 32 * MB);
+        assert!(
+            second.is_none(),
+            "second 32 MiB must not overshoot 8 GiB cap while 64 MiB is in flight across refresh"
+        );
+
+        let optional_placed =
+            reserve_place_with_pending(&placed, || (Some(s), look1), || tracker.pending_pair(), 32 * MB);
+        assert!(
+            optional_placed.is_none(),
+            "placed reservation must also see pre-driver committed bytes across refresh"
+        );
+
+        // Failing driver creation releases exact 64 MiB so 32 MiB fits cleanly afterward.
+        drop(in_flight);
+        assert!(
+            reserve_committed_card_with(&tracker, &placed, || (Some(s), look1, gen1), 32 * MB).is_some()
+        );
+    }
+
+    #[test]
+    fn may_grow_at_accounts_pending_card_and_fails_closed_on_overflow() {
+        let f = Figures { budget: 10 * GB, system: 10 * GB, used: 9 * GB };
+        let target = f.target();
+        let room = target - f.used;
+        assert!(may_grow_at(f, room / 2, room / 2, 0));
+        assert!(!may_grow_at(f, room / 2, room / 2, 1));
+        assert!(!may_grow_at(f, u64::MAX, 0, 1));
+        assert!(!may_grow_at(f, 0, u64::MAX, 1));
+        assert!(!may_grow_at(f, 0, 0, u64::MAX));
+    }
+
+    #[test]
+    fn reserve_place_with_pending_respects_committed_card_and_pc_spill() {
+        let s = Snapshot::from_video_memory([8 * GB, 6 * GB, 1000 * MB, 900 * MB], 0, Some(false));
+        let placed = AtomicU64::new(0);
+        assert!(
+            reserve_place_with_pending(&placed, || (Some(s), 0), || (0, 50 * MB), 32 * MB).is_none(),
+            "50 MiB pending PC bytes make shared segment tight and block placement past 75%"
+        );
+        assert_eq!(placed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn committed_card_copy_respects_copy_cap_pressure_and_pending_spill() {
+        let tracker = crate::admission::Tracker::new();
+        let placed = AtomicU64::new(0);
+        let s = Snapshot::from_video_memory([8 * GB, 6 * GB, 1000 * MB, 900 * MB], 0, Some(false));
+        let cap = copies_placeable_cap_for(s.local, crate::shadow::COPIES_PLACEABLE_MOST);
+        let copies = AtomicU64::new(cap - 64 * MB);
+
+        // 1. Pressure >= MOST_PRESSURE refuses immediately without touching copies or tracker.
+        assert!(
+            reserve_committed_card_copy_with(
+                &tracker,
+                &placed,
+                &copies,
+                || (Some(s), 0, 0),
+                64 * MB,
+                64 * MB,
+                MOST_PRESSURE,
+            )
+            .is_none()
+        );
+        assert_eq!(copies.load(Relaxed), cap - 64 * MB);
+        assert_eq!(tracker.pending_bytes(crate::hostmem::Place::Card), 0);
+
+        // 2. Stale sample_gen / OverBudget both refund `copies`.
+        let pc_pending = tracker
+            .begin_committed_buffer(crate::hostmem::Place::Pc, 50 * MB)
+            .expect("pc pending reserves");
+        let mut stale = true;
+        assert!(
+            reserve_committed_card_copy_with(
+                &tracker,
+                &placed,
+                &copies,
+                || {
+                    let was_stale = std::mem::take(&mut stale);
+                    (Some(s), 0, if was_stale { 99 } else { 0 })
+                },
+                32 * MB,
+                32 * MB,
+                0,
+            )
+            .is_none(),
+            "50 MiB pending PC makes shared segment tight at 75% and blocks copy past 75%"
+        );
+        assert_eq!(copies.load(Relaxed), cap - 64 * MB);
+        assert_eq!(tracker.pending_bytes(crate::hostmem::Place::Card), 0);
+        drop(pc_pending);
+
+        // 3. Admits up to copy cap, keeps placed_since untouched (no double charge), and refunds on drop.
+        let (res, charge) = reserve_committed_card_copy_with(
+            &tracker,
+            &placed,
+            &copies,
+            || (Some(s), 0, 0),
+            64 * MB,
+            64 * MB,
+            0,
+        )
+        .expect("64 MiB fits under copy cap and 80% placement cap");
+        assert_eq!(placed.load(Relaxed) & PLACED_UNITS_MASK, 0);
+        assert_eq!(copies.load(Relaxed), cap);
+        assert_eq!(tracker.pending_bytes(crate::hostmem::Place::Card), 64 * MB);
+        assert!(
+            reserve_committed_card_copy_with(
+                &tracker,
+                &placed,
+                &copies,
+                || (Some(s), 0, 0),
+                1,
+                1,
+                0,
+            )
+            .is_none()
+        );
+        drop((res, charge));
+        assert_eq!(copies.load(Relaxed), cap - 64 * MB);
+        assert_eq!(tracker.pending_bytes(crate::hostmem::Place::Card), 0);
+    }
+
+    #[test]
+    fn committed_card_hot_respects_pending_card_and_rolls_back_both_guards() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::{Arc, Mutex, TryLockError, Weak};
+
+        struct Probe {
+            hot_inflight: Arc<Mutex<u64>>,
+            carded: Arc<Mutex<Vec<Weak<Probe>>>>,
+            drops: Arc<AtomicUsize>,
+            saw_lock_held: Arc<AtomicBool>,
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if matches!(self.hot_inflight.try_lock(), Err(TryLockError::WouldBlock))
+                    || matches!(self.carded.try_lock(), Err(TryLockError::WouldBlock))
+                {
+                    self.saw_lock_held.store(true, SeqCst);
+                }
+                self.drops.fetch_add(1, SeqCst);
+            }
+        }
+
+        let tracker = crate::admission::Tracker::new();
+        let placed = AtomicU64::new(0);
+        let hot_inflight = Arc::new(Mutex::new(0u64));
+        let carded: Arc<Mutex<Vec<Weak<Probe>>>> = Arc::new(Mutex::new(Vec::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let saw_lock_held = Arc::new(AtomicBool::new(false));
+        let budget = 8 * GB;
+        let s = local_sample(budget, budget - 96 * MB);
+
+        // 1. In-flight fallback in `admission::Tracker` constrains hot admission under `budget`.
+        let fallback = tracker
+            .begin_committed_buffer(crate::hostmem::Place::Card, 64 * MB)
+            .expect("64 MiB card fallback");
+        assert!(
+            reserve_committed_card_hot_with_keep(
+                &tracker,
+                &placed,
+                &*hot_inflight,
+                || (Some(s), 0, 0),
+                64 * MB,
+                64 * MB,
+                |_: &mut Vec<()>| 0,
+            )
+            .is_none(),
+            "64 MiB fallback + 64 MiB hot would overshoot 96 MiB remaining below budget"
+        );
+        assert_eq!(tracker.pending_bytes(crate::hostmem::Place::Card), 64 * MB);
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+        drop(fallback);
+
+        // 2. Cap refusal drops `keep_alive` off both locks and rolls back `tracker` + `hot_inflight`.
+        let cap8 = hot_copy_cap(budget);
+        let probe = Arc::new(Probe {
+            hot_inflight: Arc::clone(&hot_inflight),
+            carded: Arc::clone(&carded),
+            drops: Arc::clone(&drops),
+            saw_lock_held: Arc::clone(&saw_lock_held),
+        });
+        *carded.lock().unwrap() = vec![Arc::downgrade(&probe)];
+        let mut ext = Some(probe);
+        assert!(
+            reserve_committed_card_hot_with_keep(
+                &tracker,
+                &placed,
+                &*hot_inflight,
+                || (Some(s), 0, 0),
+                64 * MB,
+                64 * MB,
+                |keep_alive| {
+                    crate::shadow::collect_hot_card_bytes(&carded, keep_alive, |_| {
+                        ext.take();
+                        cap8
+                    })
+                },
+            )
+            .is_none()
+        );
+        assert_eq!(drops.load(SeqCst), 1);
+        assert!(!saw_lock_held.load(SeqCst));
+        assert_eq!(tracker.pending_bytes(crate::hostmem::Place::Card), 0);
+        assert_eq!(*hot_inflight.lock().unwrap(), 0);
+        assert_eq!(placed.load(Relaxed) & PLACED_UNITS_MASK, 0);
+
+        // 3. Unwind during `hot_bytes` unlocks both mutexes, drops `keep_alive`, and rolls back `tracker`.
+        let probe2 = Arc::new(Probe {
+            hot_inflight: Arc::clone(&hot_inflight),
+            carded: Arc::clone(&carded),
+            drops: Arc::clone(&drops),
+            saw_lock_held: Arc::clone(&saw_lock_held),
+        });
+        *carded.lock().unwrap() = vec![Arc::downgrade(&probe2)];
+        let mut ext2 = Some(probe2);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = reserve_committed_card_hot_with_keep(
+                &tracker,
+                &placed,
+                &*hot_inflight,
+                || (Some(s), 0, 0),
+                64 * MB,
+                64 * MB,
+                |keep_alive| {
+                    crate::shadow::collect_hot_card_bytes(&carded, keep_alive, |_| {
+                        ext2.take();
+                        panic!("simulated panic in hot_bytes")
+                    })
+                },
+            );
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(drops.load(SeqCst), 2);
+        assert!(!saw_lock_held.load(SeqCst));
+        assert_eq!(tracker.pending_bytes(crate::hostmem::Place::Card), 0);
     }
 
     #[test]

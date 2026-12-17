@@ -424,40 +424,15 @@ fn uma_single_copy() -> bool {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 ///
-/// When placed via the hot shader-write budget (`reserve_place_hot`), also
-/// returns the RAII [`crate::cardmem::HotPlaceReservation`] that must be held
-/// until publication wins and the copy is registered in [`CARDED`], then
+/// When placed via the hot shader-write budget (`reserve_committed_card_hot`),
+/// also returns the RAII [`crate::cardmem::HotPlaceReservation`] that must be
+/// held until publication wins and the copy is registered in [`CARDED`], then
 /// committed via [`crate::cardmem::HotPlaceReservation::commit_hot`].
 fn card_for(size: u64, hot: bool) -> Option<(
     ID3D12Resource,
     Option<crate::cardmem::HotPlaceReservation<'static>>,
     crate::cardmem::CopyCharge<'static>,
 )> {
-    enum CardPlace {
-        Cold(Option<crate::cardmem::AllocationPlace>),
-        Hot(Option<crate::cardmem::HotPlaceReservation<'static>>),
-    }
-    impl CardPlace {
-        fn into_hot_guard(mut self) -> Option<crate::cardmem::HotPlaceReservation<'static>> {
-            match &mut self {
-                Self::Cold(res) => {
-                    res.take();
-                    None
-                }
-                Self::Hot(res) => res.take(),
-            }
-        }
-    }
-    impl Drop for CardPlace {
-        fn drop(&mut self) {
-            if let Self::Cold(res) = self && let Some(place) = res.take() {
-                crate::cardmem::release_place(place);
-            }
-            // `Self::Hot(Some(_))` rolls back both `PLACED_SINCE` and
-            // `HOT_INFLIGHT_BYTES` automatically via `HotPlaceReservation::drop`.
-        }
-    }
-
     let least = CARD_LEAST;
     if size < least || size >= 1 << 30 {
         return None;
@@ -478,24 +453,28 @@ fn card_for(size: u64, hot: bool) -> Option<(
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`reserve_place_copy`, or `reserve_place_hot` for recent shader-write copies),
-    // and [`CARD_MOST`] at most.
-    let (place, charge, most) = if let Some((res, charge)) = crate::cardmem::reserve_place_copy(size) {
-        (CardPlace::Cold(Some(res)), charge, crate::cardmem::copies_card_cap(CARD_MOST))
-    } else if hot && let Some(res) = crate::cardmem::reserve_place_hot(size) {
-        (CardPlace::Hot(Some(res)), crate::cardmem::charge_hot_copy(size)?, CARD_MOST)
-    } else {
-        return None;
-    };
+    // (`reserve_committed_card_copy`, or `reserve_committed_card_hot` for
+    // recent shader-write copies), and [`CARD_MOST`] at most.
+    let (hot_guard, reservation, charge, most) =
+        if let Some((res, charge)) = crate::cardmem::reserve_committed_card_copy(size) {
+            (None, res, charge, crate::cardmem::copies_card_cap(CARD_MOST))
+        } else if hot && let Some((hot_guard, res)) = crate::cardmem::reserve_committed_card_hot(size) {
+            let Some(charge) = crate::cardmem::charge_hot_copy(size) else {
+                return None;
+            };
+            (Some(hot_guard), res, charge, CARD_MOST)
+        } else {
+            return None;
+        };
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Copies, size) else {
+    let Some(buffer) = host.uav_buffer_with_reservation(crate::hostmem::Pool::Copies, size, reservation) else {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     };
-    Some((buffer, place.into_hot_guard(), charge))
+    Some((buffer, hot_guard, charge))
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -584,20 +563,24 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, crate::cardmem::CopyCharge<'static>)> {
     let host = host()?;
     let most = crate::cardmem::copies_mapped_cap(WINDOW_MAPPED_MOST);
-    let Some((res, charge)) = crate::cardmem::reserve_place_copy(size) else {
+    let Some((reservation, charge)) = crate::cardmem::reserve_committed_card_copy(size) else {
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     };
     if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        crate::cardmem::release_place(res);
+        drop(reservation);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
+    let made = host.card_mapped_buffer_as_with_reservation(
+        crate::hostmem::Pool::Copies,
+        size,
+        true,
+        reservation,
+    );
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        crate::cardmem::release_place(res);
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
