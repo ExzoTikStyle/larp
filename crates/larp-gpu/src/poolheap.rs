@@ -1018,7 +1018,10 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
+    if !crate::cardmem::share_pool()
+        && !crate::cardmem::may_share_by_need()
+        && !crate::cardmem::may_share_by_commit()
+    {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -1160,14 +1163,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // read once, so the line states the budget the decision was made on.
     let budget = crate::cardmem::figures().map(|f| f.budget);
     let said = format!(
-        "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB)",
+        "alias pool: {} members, {} MiB with separate allocations ({}% of the card's budget of {} MiB)",
         ones.len(),
         own >> 20,
         (u128::from(own) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
         budget.unwrap_or(0) >> 20,
     );
     let Some(why) = crate::cardmem::share_pool_of(own, budget) else {
-        tracing::info!("{said}: not shared, the card has room for it");
+        tracing::info!("{said}: not shared, neither card budget nor live commit headroom triggered sharing");
         return Err(Why::Room);
     };
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
@@ -1247,7 +1250,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::info!("{said}: shared in {} MB of {} heap(s), {why}", held >> 20, heaps.len());
+    tracing::info!("{said}: shared in {} MiB of {} heap(s), {why}", held >> 20, heaps.len());
     let places = ones
         .iter()
         .enumerate()

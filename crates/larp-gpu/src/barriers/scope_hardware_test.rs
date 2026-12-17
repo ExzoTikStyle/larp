@@ -534,6 +534,9 @@ fn a_placement_of_the_pool_shares_by_its_need_on_hardware() {
         );
         return;
     }
+    // Keep this budget-only probe independent of the live commit threshold
+    // (128 GiB keeps both the < 3 GiB floor and > 50% pool share clear).
+    let _commit_headroom = crate::cardmem::test_commit_headroom(128 << 30);
     // 512 MiB at 8 bytes a texel, as many as come to about a third of the budget.
     const PART: usize = 1 << 30;
     let member = |side: u32| D3D12_RESOURCE_DESC1 {
@@ -561,24 +564,87 @@ fn a_placement_of_the_pool_shares_by_its_need_on_hardware() {
     place_pool(base, many + 2);
     let [first] = TitleTexture::in_pool([(base, &small)]);
     assert!(!first.1.pooled() && !crate::cardmem::share_pool());
+    assert_eq!(crate::cardmem::share_pool_why(), None);
     // Members made later do not change what was decided for this placement.
     let late: Vec<_> = (2..many + 2)
         .map(|part| TitleTexture::made_in_pool(base + part * PART, &large))
         .collect();
     let [second] = TitleTexture::in_pool([(base + PART, &small)]);
     assert!(!second.1.pooled() && !crate::cardmem::share_pool());
+    assert_eq!(crate::cardmem::share_pool_why(), None);
     drop((first, second));
 
     // The next placement holds the large ones from the start.
     place_pool(base, many + 2);
     let [first] = TitleTexture::in_pool([(base, &small)]);
     assert!(first.1.pooled() && crate::cardmem::share_pool());
+    assert_eq!(
+        crate::cardmem::share_pool_why(),
+        Some("memory of their own each would take too much of the card's budget")
+    );
     drop((first, late));
 
     // One with little in it, after it.
     place_pool(base, many + 2);
     let [first] = TitleTexture::in_pool([(base, &small)]);
     assert!(first.1.pooled() && crate::cardmem::share_pool());
+    assert_eq!(
+        crate::cardmem::share_pool_why(),
+        Some("memory of their own each would take too much of the card's budget")
+    );
+
+    // Exercise live commit pressure in a fresh process because the card-budget
+    // decision above is intentionally latched once for this process.
+    let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "barriers::scope_hardware_test::tight_commit_headroom_shares_in_a_fresh_process",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .output()
+        .expect("run isolated commit-headroom probe");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        child.status.success()
+            && stdout.contains("1 passed;")
+            && !stderr.contains("skipped:"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "requires a native non-UMA Windows D3D12 host with a budget of at least 10 GiB and no LARP_ALIAS_SHARE; run in a fresh process"]
+fn tight_commit_headroom_shares_in_a_fresh_process() {
+    let _commit_headroom = crate::cardmem::test_commit_headroom(2 << 30);
+    let Some(host) = host() else {
+        eprintln!("skipped: no D3D12 host with enhanced barriers here");
+        return;
+    };
+    let Some(budget) = crate::cardmem::figures().map(|f| f.budget) else {
+        eprintln!("skipped: the card gives no memory figures");
+        return;
+    };
+    if host.is_uma()
+        || !crate::cardmem::may_share_by_commit()
+        || budget < 10 << 30
+    {
+        eprintln!(
+            "skipped: needs a native non-UMA Windows host with a budget of at least 10 GiB and no LARP_ALIAS_SHARE \
+             (uma={}, wine={}, budget={} MB)",
+            host.is_uma(),
+            crate::host::on_wine(),
+            budget >> 20
+        );
+        return;
+    }
+    assert!(crate::cardmem::share_pool());
+    assert_eq!(
+        crate::cardmem::share_pool_why(),
+        Some("live system commit headroom is under 3 GiB")
+    );
 }
 
 /// The title's members of a pool that shares memory, through the calls the

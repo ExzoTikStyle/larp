@@ -85,8 +85,8 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_DIMENSION, D3D12_TEXTURE_BARRIER, ID3D12DescriptorHeap,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_GLOBAL_BARRIER, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION,
+    D3D12_TEXTURE_BARRIER, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -2033,7 +2033,14 @@ fn zero_textures(list: &HostList, read: &mut Read) {
     // The most one clear of the picked entries takes, from each one's
     // texture: one reservation of this thread's view heap covers every
     // clear of the call ([`reserve_views`], [`clear_range`]).
-    let needed = cleared_slots(&read.textures, &read.zeroed);
+    let needed = cleared_slots(read.zeroed.iter().filter_map(|&i| {
+        let t = &read.textures[i];
+        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+        let texture = unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }?;
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        Some(clear_view_ranges(&desc, t.sub))
+    }));
     // The batches live in this thread's scratch across calls: no call
     // allocates for its clears, the largest a call has needed is kept
     // ([`BatchScratch`]). A call that copies zeros makes those two batches
@@ -2206,29 +2213,30 @@ fn zero_plan(
     Some(())
 }
 
-/// The render target view slots the most one of the clears of `zeroed`
-/// takes: each picked entry's range cut to its texture's mips and slices,
-/// as [`clear_range`] clears it. Entries the batch leaves (deduped, or
-/// left as the title stated) are counted as well: the reservation is the
-/// most a clear of the call could take.
-fn cleared_slots(textures: &[Texture], zeroed: &[usize]) -> usize {
-    use windows::Win32::Graphics::Direct3D12::*;
-    let mut needed = 0usize;
-    for &i in zeroed {
-        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
-        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&textures[i].resource) }) else { continue };
-        // SAFETY: a plain query on a live resource.
-        let desc = unsafe { texture.GetDesc() };
-        let mips = u32::from(desc.MipLevels).max(1);
-        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            1
-        } else {
-            u32::from(desc.DepthOrArraySize).max(1)
-        };
-        let (mip_range, slice_range) = clear_ranges(mips, slices, textures[i].sub);
-        needed = needed.max(mip_range.len() * slice_range.len());
+/// Count depth slices as part of a 3D mip, never as array slices.
+fn clear_view_ranges(desc: &D3D12_RESOURCE_DESC, sub: [u32; 6]) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    clear_ranges(mips, slices, sub)
+}
+
+/// Each view covers the whole selected slice range of one mip. Slots can
+/// be reused between clears, so reserve for the largest range in the batch.
+fn cleared_slots(ranges: impl IntoIterator<Item = (std::ops::Range<u32>, std::ops::Range<u32>)>) -> usize {
+    let mut needed = 0;
+    for (mip_range, slice_range) in ranges {
+        needed = needed.max(if slice_range.is_empty() { 0 } else { mip_range.len() });
     }
     needed
+}
+
+struct RtvViews {
+    // Keeps every handle based on `start` live until this heap is replaced.
+    _heap: ID3D12DescriptorHeap,
+    capacity: u32,
+    start: usize,
+    step: usize,
 }
 
 /// Grows this thread's render target view heap to `capacity` slots, as the
@@ -2239,17 +2247,25 @@ fn reserve_views(capacity: usize) -> Result<(), ()> {
     let Some(host) = crate::host::host() else { return Err(()) };
     RTV_VIEWS.with(|views| {
         let mut views = views.borrow_mut();
-        if views.as_ref().is_none_or(|(_, held)| *held < capacity as u32) {
+        let capacity = u32::try_from(capacity).map_err(|_| ())?.max(16);
+        if views.as_ref().is_none_or(|held| held.capacity < capacity) {
             // SAFETY: a plain creation on our device.
             let made = unsafe {
                 host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: capacity.max(16) as u32,
+                    NumDescriptors: capacity,
                     ..Default::default()
                 })
             };
             let Ok(made) = made else { return Err(()) };
-            *views = Some((made, capacity.max(16) as u32));
+            // SAFETY: the new RTV heap and its creating device are live.
+            let (start, step) = unsafe {
+                (
+                    made.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+                )
+            };
+            *views = Some(RtvViews { _heap: made, capacity, start, step: step as usize });
         }
         Ok(())
     })
@@ -2261,7 +2277,7 @@ fn reserve_views(capacity: usize) -> Result<(), ()> {
 // recorded, as for every non-shader-visible view, so the slots are free
 // again once the call returns.)
 thread_local! {
-    static RTV_VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
+    static RTV_VIEWS: std::cell::RefCell<Option<RtvViews>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The kind of render target view a clear's view of a texture takes:
@@ -2289,63 +2305,72 @@ fn rtv_kind(dimension: D3D12_RESOURCE_DIMENSION, array: bool) -> Option<RtvKind>
     }
 }
 
+/// One clear spans the selected array slices of a mip, or all its depth for 3D.
+fn clear_view(
+    desc: &D3D12_RESOURCE_DESC,
+    kind: RtvKind,
+    mip: u32,
+    slice_range: &std::ops::Range<u32>,
+) -> D3D12_RENDER_TARGET_VIEW_DESC {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
+    match kind {
+        RtvKind::Texture3D => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+            view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
+        }
+        RtvKind::Texture2DArray => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+            view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV {
+                MipSlice: mip,
+                FirstArraySlice: slice_range.start,
+                ArraySize: slice_range.len() as u32,
+                PlaneSlice: 0,
+            };
+        }
+        RtvKind::Texture2D => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+        }
+        RtvKind::Texture1DArray => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+            view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV {
+                MipSlice: mip,
+                FirstArraySlice: slice_range.start,
+                ArraySize: slice_range.len() as u32,
+            };
+        }
+        RtvKind::Texture1D => {
+            view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+            view.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: mip };
+        }
+    }
+    view
+}
+
 /// Clears subresource range `sub` (a [`Texture::sub`]) of render target
 /// `texture`, in RENDER_TARGET, to zero.
 fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
     use windows::Win32::Graphics::Direct3D12::*;
     // SAFETY: a plain query on a live resource.
     let desc = unsafe { texture.GetDesc() };
-    let mips = u32::from(desc.MipLevels).max(1);
-    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
-    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
-    let count = mip_range.len() as u32 * slice_range.len() as u32;
-    if count == 0 {
+    let (mip_range, slice_range) = clear_view_ranges(&desc, sub);
+    if mip_range.is_empty() || slice_range.is_empty() {
         return;
     }
+    let Some(kind) = rtv_kind(desc.Dimension, desc.DepthOrArraySize > 1) else { return };
     let Some(host) = crate::host::host() else { return };
     RTV_VIEWS.with(|views| {
         let held = views.borrow();
-        let Some((heap, _)) = held.as_ref() else { return };
-        // SAFETY: plain queries of a live heap and device.
-        let (start, step) = unsafe {
-            (heap.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
-        };
-        let mut slot = 0usize;
-        for mip in mip_range {
-            for slice in slice_range.clone() {
-                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
-                slot += 1;
-                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
-                match rtv_kind(desc.Dimension, desc.DepthOrArraySize > 1) {
-                    Some(RtvKind::Texture3D) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-                        view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
-                    }
-                    Some(RtvKind::Texture2DArray) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                        view.Anonymous.Texture2DArray =
-                            D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 };
-                    }
-                    Some(RtvKind::Texture2D) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-                        view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
-                    }
-                    Some(RtvKind::Texture1DArray) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
-                        view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1 };
-                    }
-                    Some(RtvKind::Texture1D) => {
-                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
-                        view.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: mip };
-                    }
-                    None => return,
-                }
-                // SAFETY: a slot of our heap no other clear of this call
-                // uses, a live resource and a view of a subresource it has.
-                unsafe {
-                    host.device.CreateRenderTargetView(texture, Some(&view), handle);
-                    list.ClearRenderTargetView(handle, &[0.0; 4], None);
-                }
+        let Some(views) = held.as_ref() else { return };
+        for (slot, mip) in mip_range.enumerate() {
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + slot * views.step };
+            let view = clear_view(&desc, kind, mip, &slice_range);
+            // SAFETY: cleared_slots reserved a slot per mip on this thread;
+            // clear_view_ranges bounds the view to the live texture.
+            unsafe {
+                host.device.CreateRenderTargetView(texture, Some(&view), handle);
+                list.ClearRenderTargetView(handle, &[0.0; 4], None);
             }
         }
     });
@@ -3507,9 +3532,8 @@ mod tests {
         }
     }
 
-    /// The clears of a barrier's range: each named subresource once (each
-    /// takes its own view slot in [`clear_range`], in this order), for all, one
-    /// by index, and a range of mips and slices of an array.
+    /// A barrier covers each named subresource once, whether it selects
+    /// all, one by index, or a range of mips and slices of an array.
     #[test]
     fn each_subresource_of_a_range_is_cleared_once() {
         let pairs = |(m, s): (std::ops::Range<u32>, std::ops::Range<u32>)| {
@@ -3526,6 +3550,66 @@ mod tests {
         // Mips 1-2 of slices 0-2, and a range cut to the texture's.
         assert_eq!(pairs(clear_ranges(4, 3, [1, 2, 0, 3, 0, 0])), [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]);
         assert_eq!(pairs(clear_ranges(4, 3, [3, 5, 2, 9, 0, 0])), [(3, 2)]);
+    }
+
+    #[test]
+    fn array_clear_views_cover_the_selected_slices_of_one_mip() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        for dimension in [D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: dimension,
+                DepthOrArraySize: 8,
+                MipLevels: 4,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ..Default::default()
+            };
+            let kind = rtv_kind(dimension, true).expect("an array has an RTV kind");
+            let (mips, slices) = clear_view_ranges(&desc, [1, 2, 3, 4, 0, 1]);
+            assert_eq!(mips, 1..3);
+            for mip in mips {
+                let view = clear_view(&desc, kind, mip, &slices);
+                assert_eq!(view.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+                if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                    assert_eq!(view.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE1DARRAY);
+                    // SAFETY: clear_view initialized the 1D array member for this dimension.
+                    let a = unsafe { view.Anonymous.Texture1DArray };
+                    assert_eq!((a.MipSlice, a.FirstArraySlice, a.ArraySize), (mip, 3, 4));
+                } else {
+                    assert_eq!(view.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DARRAY);
+                    // SAFETY: clear_view initialized the 2D array member for this dimension.
+                    let a = unsafe { view.Anonymous.Texture2DArray };
+                    assert_eq!((a.MipSlice, a.FirstArraySlice, a.ArraySize, a.PlaneSlice), (mip, 3, 4, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cleared_slots_reserves_one_view_per_nonempty_mip_of_the_largest_clear() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        for (dimension, depth, slices) in [
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, 8),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 8, 8),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 8, 1),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1),
+            (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1, 1),
+        ] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: dimension,
+                DepthOrArraySize: depth,
+                MipLevels: 4,
+                ..Default::default()
+            };
+            let ranges = |sub| clear_view_ranges(&desc, sub);
+            let all = ranges([ALL_SUBRESOURCES, 0, 0, 0, 0, 0]);
+            assert_eq!(all, (0..4, 0..slices));
+            let part = ranges([1, 2, 0, u32::MAX, 0, 1]);
+            assert_eq!(cleared_slots([part.clone()]), 2);
+            assert_eq!(cleared_slots([all, part]), 4);
+            assert_eq!(cleared_slots([ranges([1, 2, slices, 1, 0, 1])]), 0);
+            assert_eq!(cleared_slots([ranges([4, 1, 0, 1, 0, 1])]), 0);
+        }
     }
 
     /// A range's counts may name all that remain: neither runs past its

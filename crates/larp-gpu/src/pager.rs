@@ -169,10 +169,14 @@ const MAX_ORDER: usize = 20;
 const WARM_CAP_NORMAL: u64 = 512 << 20;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
 const WARM_CAP_LOW: u64 = 128 << 20;
+/// Warm buffer floor when live system commit headroom is between [`HEADROOM_CRITICAL`] and
+/// [`HEADROOM_TIGHT`], avoiding `VirtualAlloc`/`VirtualFree` churn during steady play.
+const WARM_CAP_TIGHT: u64 = 64 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
 const WARM_CAP_CRITICAL: u64 = 0;
 const HEADROOM_LOW: u64 = 6 << 30;
-const HEADROOM_CRITICAL: u64 = 3 << 30;
+const HEADROOM_TIGHT: u64 = 3 << 30;
+const HEADROOM_CRITICAL: u64 = 1536 << 20;
 const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
 
 static ARENA_GEN: AtomicU64 = AtomicU64::new(0);
@@ -818,6 +822,7 @@ fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
     match headroom {
         None => WARM_CAP_NORMAL,
         Some(h) if h < HEADROOM_CRITICAL => WARM_CAP_CRITICAL,
+        Some(h) if h < HEADROOM_TIGHT => WARM_CAP_TIGHT,
         Some(h) if h < HEADROOM_LOW => WARM_CAP_LOW,
         Some(_) => WARM_CAP_NORMAL,
     }
@@ -6697,9 +6702,49 @@ mod tests {
         assert_eq!(warm_cap_for_headroom(Some(16 << 30)), WARM_CAP_NORMAL);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW)), WARM_CAP_NORMAL);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1)), WARM_CAP_LOW);
-        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL)), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_TIGHT)), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_TIGHT - 1)), WARM_CAP_TIGHT);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL)), WARM_CAP_TIGHT);
         assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1)), WARM_CAP_CRITICAL);
         assert_eq!(warm_cap_for_headroom(Some(0)), WARM_CAP_CRITICAL);
+    }
+
+    #[test]
+    fn tight_headroom_retains_warm_floor_and_avoids_decommit_churn() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _headroom = with_headroom(Some(HEADROOM_TIGHT - 1));
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        // Between 1.5 GiB and 3 GiB live headroom, freeing a small block keeps it warm (64 MiB floor).
+        let mut map = map_of(&[2 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let first_addr = u64::from_le_bytes(map[24..32].try_into().unwrap()) as usize;
+        let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0);
+        assert_eq!(state().as_ref().expect("open").warm.bytes(), 2 * PAGE as u64);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 2 * PAGE as u64);
+
+        // Next allocation of the same shape reuses the warm block with zero VirtualAlloc commit.
+        let hits0 = FRAME[WARM_HITS].load(Relaxed);
+        let commits0 = FRAME[COMMITS].load(Relaxed);
+        let mut reuse = map_of(&[2 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(reuse.as_mut_ptr()) });
+        assert_eq!(u64::from_le_bytes(reuse[24..32].try_into().unwrap()) as usize, first_addr);
+        assert_eq!(FRAME[WARM_HITS].load(Relaxed), hits0 + 1);
+        assert_eq!(FRAME[COMMITS].load(Relaxed), commits0);
+
+        // Dropping below 1.5 GiB critical headroom drains to 0 and decommits on free.
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(reuse.as_mut_ptr()) };
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0 + 1);
+        assert_eq!(state().as_ref().expect("open").warm.bytes(), 0);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
     }
 
     #[test]
@@ -7029,7 +7074,7 @@ mod tests {
         assert_eq!(REFUSED_TOTAL.load(Relaxed), refused_total0);
         assert_eq!(state().as_ref().expect("open").warm.bytes(), 0);
 
-        // Under critical headroom (< 3 GiB), free_map stages deferred decommit outside locks.
+        // Under critical headroom (< 1.5 GiB), free_map stages deferred decommit outside locks.
         TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
         let decommits_before_crit = FRAME[DECOMMITS].load(Relaxed);
         // SAFETY: live map.
