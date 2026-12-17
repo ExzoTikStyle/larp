@@ -2035,7 +2035,8 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_DELETE, VK_DOWN, VK_INSERT,
+        VK_PRIOR, VK_RETURN,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -2246,7 +2247,106 @@ mod host {
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        SHARED_KEYS.key_states(held)
+    }
+
+    // Both Enter keys share VK_RETURN. With Num Lock off, the keypad also
+    // shares VKs with the navigation cluster. Only the window message tells
+    // us which physical key was pressed. GetAsyncKeyState still gates the VK.
+    fn shared_key(vk: u16) -> bool {
+        matches!(vk, VK_RETURN | VK_PRIOR..=VK_DOWN | VK_INSERT | VK_DELETE)
+    }
+
+    #[derive(Clone, Copy)]
+    struct KeySides {
+        plain: bool,
+        extended: bool,
+    }
+
+    type KeyTable = [KeySides; 256];
+    const NO_KEYS: KeyTable = [KeySides { plain: false, extended: false }; 256];
+    struct SharedKeys(Mutex<Option<KeyTable>>);
+
+    static SHARED_KEYS: SharedKeys = SharedKeys::new();
+
+    /// Remember the extended bit before the window routes keys to the menu.
+    pub(super) fn keyboard_message(message: u32, wparam: usize, lparam: isize) {
+        SHARED_KEYS.message(message, wparam, lparam);
+    }
+
+    impl SharedKeys {
+        const fn new() -> Self {
+            Self(Mutex::new(None))
+        }
+
+        fn message(&self, message: u32, wparam: usize, lparam: isize) {
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            let down = match message {
+                wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => true,
+                wm::WM_KEYUP | wm::WM_SYSKEYUP => false,
+                wm::WM_SETFOCUS => {
+                    *lock(&self.0) = Some(NO_KEYS);
+                    return;
+                }
+                wm::WM_KILLFOCUS => {
+                    *lock(&self.0) = None;
+                    return;
+                }
+                _ => return,
+            };
+            let Ok(vk) = u8::try_from(wparam) else { return };
+            if shared_key(u16::from(vk)) {
+                let mut keys = lock(&self.0);
+                let keys = keys.get_or_insert(NO_KEYS);
+                let sides = &mut keys[usize::from(vk)];
+                if lparam & (1 << 24) != 0 {
+                    sides.extended = down;
+                } else {
+                    sides.plain = down;
+                }
+            }
+        }
+
+        fn sides(&self, vk: u8) -> KeySides {
+            // Polling can beat WM_KEYDOWN. Once the window reports focus
+            // or keys, wait for the extended bit to avoid reporting main
+            // Enter just before keypad Enter.
+            if let Some(keys) = lock(&self.0).as_ref() {
+                return keys[usize::from(vk)];
+            }
+            // Without window messages, assume the main keyboard.
+            let enter = u16::from(vk) == VK_RETURN;
+            KeySides { plain: enter, extended: !enter }
+        }
+
+        fn key_states(&self, held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+            let mut keys = Vec::new();
+            for vk in held {
+                // SAFETY: plain layout query.
+                let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                let key = |scan_code| KeyState {
+                    scan_code,
+                    virtual_key: vk,
+                    // The title reads only scan codes and virtual keys.
+                    ..Default::default()
+                };
+                if !shared_key(u16::from(vk)) || scan == 0 {
+                    keys.push(key(scan));
+                    continue;
+                }
+                // MapVirtualKeyW can return the keypad scan for either key.
+                let sides = self.sides(vk);
+                let base = scan & 0xFF;
+                if sides.plain {
+                    keys.push(key(base));
+                }
+                if sides.extended {
+                    keys.push(key(base | 0xE000));
+                }
+            }
+            keys
+        }
     }
 
     #[cfg(test)]
@@ -2255,7 +2355,7 @@ mod host {
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {
-            let keys = key_states([b'A', b'B', b'Z'].into_iter());
+            let keys = SharedKeys::new().key_states([b'A', b'B', b'Z'].into_iter());
 
             assert_eq!(
                 keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
@@ -2263,18 +2363,102 @@ mod host {
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
         }
-    }
 
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
-        held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-            virtual_key: vk,
-            // shortcut: no characters (code point 0);
-            // the title reads scan codes and virtual keys only.
-            ..Default::default()
-        })
-        .collect()
+        fn read_pair(keys: Vec<KeyState>) -> [(u8, u32); 2] {
+            let reading = Reading {
+                vtable: &READING,
+                refs: AtomicU32::new(1),
+                device: std::ptr::null(),
+                sequence: 1,
+                timestamp: 0,
+                value: Value::Keys(keys),
+            };
+            let mut out = [KeyState::default(); 2];
+            assert_eq!(key_count(&reading), 2);
+            assert_eq!(key_state(&reading, 2, out.as_mut_ptr()), 2);
+            out.map(|key| (key.virtual_key, key.scan_code))
+        }
+
+        #[test]
+        fn extended_scan_codes_survive_keyboard_readings() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            // Set 1 make codes from the Win32 keyboard input table. The key
+            // at 0x35 prints different characters on different layouts.
+            // SAFETY: plain layout query.
+            let slash = unsafe { MapVirtualKeyW(0x35, MAPVK_VSC_TO_VK_EX) } as u16;
+            for (extended, plain, scan) in [
+                (VK_UP, VK_NUMPAD8, 0x48),
+                (VK_DOWN, VK_NUMPAD2, 0x50),
+                (VK_LEFT, VK_NUMPAD4, 0x4B),
+                (VK_RIGHT, VK_NUMPAD6, 0x4D),
+                (VK_INSERT, VK_NUMPAD0, 0x52),
+                (VK_DELETE, VK_DECIMAL, 0x53),
+                (VK_HOME, VK_NUMPAD7, 0x47),
+                (VK_END, VK_NUMPAD1, 0x4F),
+                (VK_PRIOR, VK_NUMPAD9, 0x49),
+                (VK_NEXT, VK_NUMPAD3, 0x51),
+                (VK_RCONTROL, VK_LCONTROL, 0x1D),
+                (VK_RMENU, VK_LMENU, 0x38),
+                (VK_DIVIDE, slash, 0x35),
+            ] {
+                let pair = [extended as u8, plain as u8];
+                let keyboard = SharedKeys::new();
+                let out = read_pair(keyboard.key_states(pair.into_iter()));
+                assert_eq!(out, [(pair[0], 0xE000 | scan), (pair[1], scan)]);
+                keyboard.message(wm::WM_SETFOCUS, 0, 0);
+                keyboard.message(wm::WM_KEYDOWN, usize::from(extended), 1 << 24);
+                keyboard.message(wm::WM_KEYDOWN, usize::from(plain), 0);
+                assert_eq!(read_pair(keyboard.key_states(pair.into_iter())), out);
+                // SAFETY: plain layout query. The non-extended keypad scan
+                // alone cannot recover Num Lock, so check its VK above.
+                let vk = unsafe { MapVirtualKeyW(out[0].1, MAPVK_VSC_TO_VK_EX) };
+                assert_eq!(vk, u32::from(extended));
+            }
+        }
+
+        #[test]
+        fn shared_virtual_keys_keep_both_physical_keys_until_release() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_UP;
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            const EXTENDED: isize = 1 << 24;
+            for (vk, scan, fallback) in [(VK_RETURN, 0x1C, 0x1C), (VK_UP, 0x48, 0xE048)] {
+                let keyboard = SharedKeys::new();
+                let held = || keyboard.key_states(std::iter::once(vk as u8));
+                let message = |msg, flags| keyboard.message(msg, usize::from(vk), flags);
+                let single = |scan_code| {
+                    assert_eq!(
+                        held(),
+                        [KeyState { virtual_key: vk as u8, scan_code, ..Default::default() }]
+                    );
+                };
+                single(fallback);
+                message(wm::WM_SETFOCUS, 0);
+                assert!(held().is_empty());
+                message(wm::WM_KEYDOWN, EXTENDED);
+                single(0xE000 | scan);
+                message(wm::WM_KEYDOWN, 0);
+                message(wm::WM_KEYDOWN, 1 << 30);
+                assert_eq!(
+                    read_pair(held()),
+                    [(vk as u8, scan), (vk as u8, 0xE000 | scan)]
+                );
+                message(wm::WM_KEYUP, EXTENDED);
+                single(scan);
+                message(wm::WM_SYSKEYDOWN, EXTENDED);
+                message(wm::WM_SYSKEYUP, 0);
+                single(0xE000 | scan);
+                message(wm::WM_KEYUP, EXTENDED);
+                assert!(held().is_empty());
+                message(wm::WM_KEYDOWN, EXTENDED);
+                assert!(keyboard.key_states(std::iter::empty()).is_empty());
+                message(wm::WM_KEYDOWN, 0);
+                message(wm::WM_KILLFOCUS, 0);
+                single(fallback);
+            }
+        }
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

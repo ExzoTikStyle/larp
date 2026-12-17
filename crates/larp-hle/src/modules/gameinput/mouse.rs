@@ -3451,6 +3451,7 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    super::host::keyboard_message(message, wparam, lparam);
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
