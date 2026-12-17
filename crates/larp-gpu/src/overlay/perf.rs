@@ -11,11 +11,19 @@
 //! beside it.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
-//! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
+//! notes its time ([`frame`]), and twice a second the panel is made anew from counts kept
 //! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+// Cadence adapted from sousanamain/larp (f1febe15), GPL-3.0-or-later.
+// Both F9 modes sample every frame and refresh the picture twice a second.
+const REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub(super) fn refresh_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= REFRESH)
+}
 
 /// The panel's size: off, small or medium.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,24 +118,18 @@ pub fn toggle() {
     // is not shown after.
     let _sampler = sampler::lock();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
-    if now == Size::Off {
-        super::hide_corner();
-    }
     super::painted::sized(now);
 }
 
 /// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
 pub fn set_size(size: Size) {
-    let t = toggles();
     let _sampler = sampler::lock();
+    let t = toggles();
     let ahead = (size as u32 + 3 - t % 3) % 3;
     if ahead == 0 {
         return;
     }
     TOGGLES.store(t + ahead, Ordering::Release);
-    if size == Size::Off {
-        super::hide_corner();
-    }
     super::painted::sized(size);
 }
 
@@ -236,11 +238,11 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, refresh_due, session, toggles};
     use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,15 +286,13 @@ mod sampler {
     fn graph(columns: u16) -> usize {
         usize::from(columns) * 4
     }
-    /// How often the panel is made anew.
-    const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
     /// The samples of the presents' count the presented rate is over (the
-    /// last second's, at [`REFRESH`]).
-    const PRESENT_SAMPLES: usize = 5;
+    /// last second's, at [`super::REFRESH`]).
+    const PRESENT_SAMPLES: usize = 3;
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
@@ -365,7 +365,7 @@ mod sampler {
             }
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        if !refresh_due(s.refreshed, now) {
             return;
         }
         s.refreshed = Some(now);
@@ -685,6 +685,20 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::{PresentCount, memory_usage_text};
+
+        #[test]
+        fn two_refreshes_span_one_second_of_present_counts() {
+            let start = std::time::Instant::now();
+            let at = |ms| start + std::time::Duration::from_millis(ms);
+            assert!(super::refresh_due(None, start));
+            for ms in [0, 250, 499] {
+                assert!(!super::refresh_due(Some(start), at(ms)));
+            }
+            assert!(super::refresh_due(Some(start), at(500)));
+            assert!(!super::refresh_due(Some(at(500)), at(999)));
+            assert!(super::refresh_due(Some(at(500)), at(1000)));
+            assert_eq!(super::PRESENT_SAMPLES, 3);
+        }
 
         #[test]
         fn memory_usage_text_shows_used_and_total_in_gib() {

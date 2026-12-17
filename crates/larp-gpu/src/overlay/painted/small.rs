@@ -16,8 +16,8 @@ pub(super) fn scale(height: u32) -> f32 {
 
 /// The small panel: one line in the medium panel's style, the frame rate (and with frame
 /// generation the rate shown), then unless hidden the frame time and the 1 % low.
-pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
-    let k = scale(height) * panels::scale();
+pub(super) fn paint(s: &Snapshot, height: u32, panel_scale: f32) -> Canvas {
+    let k = scale(height) * panel_scale;
     let mut parts: Vec<(String, i32, [u8; 3])> = vec![
         (format!("{:.0}", s.fps), 600, O_WHITE),
         ("FPS".into(), 400, O_LABEL),

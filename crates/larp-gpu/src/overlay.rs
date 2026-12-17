@@ -19,7 +19,7 @@ pub mod perf;
 mod painted;
 pub mod panels;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The colour of a span of text.
@@ -154,11 +154,25 @@ enum Place {
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
-/// A place's panel: whether it shows, and the panel with its number (one
-/// more at each show, over all places).
+/// A place's panel: its active visibility epoch (`0` when hidden) and the
+/// panel with its number (one more at each show, over all places).
 struct Slot {
-    shown: AtomicBool,
-    panel: Mutex<Option<(u64, Content)>>,
+    epoch: AtomicU64,
+    panel: Mutex<Option<Shown>>,
+}
+
+impl Slot {
+    const fn empty() -> Self {
+        Self { epoch: AtomicU64::new(0), panel: Mutex::new(None) }
+    }
+}
+
+#[derive(Clone)]
+struct Shown {
+    number: u64,
+    /// First panel after a hide. Reopening must not reuse a previous session.
+    epoch: u64,
+    content: Arc<Content>,
 }
 
 /// Paints a picture for an output `width` x `height`: its size and its
@@ -167,13 +181,13 @@ struct Slot {
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
 /// What a place shows: a panel of text, or a picture painted by its owner.
-#[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Small(painted::Small),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 3] = [const { Slot::empty() }; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -187,17 +201,32 @@ fn put(place: Place, panel: Panel) {
 
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
+    let content = Arc::new(panel);
+    // Writers take CHANGING before the slot. Readers only snapshot the slot.
+    let changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut current = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
+    let epoch = current.as_ref().map_or(number, |old| old.epoch);
+    let old = current.replace(Shown { number, epoch, content });
+    drop(current);
+    // Release pairs with the Acquire loads in record, record_one_with, take_away, and shown.
+    slot.epoch.store(epoch, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
+    drop(changing);
+    drop(old);
 }
 
 fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    let changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &SLOTS[place as usize];
+    // Clear live epoch first so a contending presenter never falls back to a
+    // previous upload during hide; Release pairs with Acquire loads in record,
+    // record_one_with, and shown.
+    slot.epoch.store(0, Ordering::Release);
+    let old = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).take();
+    SHOWN.store(SLOTS.iter().any(|s| s.epoch.load(Ordering::Acquire) != 0), Ordering::Release);
+    drop(changing);
+    drop(old);
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -217,13 +246,7 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
-/// Shows in the corner, from the next present on, the picture `painter` paints.
-pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
-}
-
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
+/// Schedules the corner panel for the next present with a completed picture.
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
 }
@@ -233,8 +256,7 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
-/// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
+/// Schedules the top panel for the next present with a completed picture.
 pub(crate) fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
 }
@@ -619,48 +641,6 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
-/// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture(
-    place: Place,
-    drawn: u64,
-    output: (u32, u32),
-    squeeze_by: (f32, f32),
-    need_rgb: bool,
-    draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
-    let (number, panel) = {
-        let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
-        if *number == drawn {
-            return None;
-        }
-        (*number, panel.clone())
-    };
-    match panel {
-        Content::Panel(panel) => {
-            let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
-        }
-        Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
-            }
-            // Skip allocating/copying RGB when the blend pass consumes RGBA directly.
-            let rgb = if need_rgb {
-                pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
-            } else {
-                Vec::new()
-            };
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
-        }
-    }
-}
-
 /// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
 /// the window stretches the swap chain's buffer to another shape (a monitor wider than
 /// 16:9), and the title's picture is drawn narrower to make up for it
@@ -799,6 +779,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
 }
 
 pub(crate) use copy::record;
+pub use copy::{request_stop, shutdown};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -989,23 +970,898 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of, use_system_font};
+    use super::{
+        Content, Look, PLACES, Panel, Picture, Place, SLOTS, Slot, Texel, encode, raster, scale, size, squeeze,
+        squeeze_of, use_system_font,
+    };
+
+    // Off-thread panel rasterization and encoding adapted from
+    // sousanamain/larp (f1febe15), GPL-3.0-or-later.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Mode {
+        Text,
+        Solid,
+        Blend,
+    }
+
+    /// The same key guards the completed CPU bytes and the GPU upload.
+    /// Each place has its own cache. Scale and HDR paper white use f32 bits.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Output {
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        squeeze: (u32, u32),
+        scale: u32,
+        hdr: Option<u32>,
+        mode: Mode,
+        epoch: u64,
+        language: &'static str,
+    }
+
+    /// Present-target properties known before reading `Slot::panel`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Target {
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        squeeze: (u32, u32),
+        hdr: Option<u32>,
+        language: &'static str,
+    }
+
+    impl Output {
+        /// Whether a previously uploaded picture for `self` remains valid and safe
+        /// to draw for `target` under `live_epoch` when the presenter encounters
+        /// slot or cache contention.
+        fn matches_fallback(&self, target: Target, live_epoch: u64) -> bool {
+            live_epoch != 0
+                && self.epoch == live_epoch
+                && self.width == target.width
+                && self.height == target.height
+                && self.format == target.format
+                && self.squeeze == target.squeeze
+                && self.hdr == target.hdr
+                && self.language == target.language
+        }
+    }
+
+    #[derive(Clone)]
+    struct Job {
+        place: Place,
+        number: u64,
+        content: Arc<Content>,
+        output: Output,
+    }
+
+    struct Encoded {
+        number: u64,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        inset: u32,
+    }
+
+    fn render(job: &Job) -> Option<Encoded> {
+        let o = job.output;
+        let scale = f32::from_bits(o.scale);
+        let painted = |(width, height, pixels): (u32, u32, Vec<[u8; 4]>)| {
+            if width == 0 || height == 0 || pixels.len() != width.checked_mul(height)? as usize {
+                return None;
+            }
+            let rgb = if o.mode == Mode::Blend {
+                Vec::new()
+            } else {
+                pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
+            };
+            Some((Picture { width, height, pixels: rgb, rgba: Some(pixels) }, 0))
+        };
+        let (picture, inset) = match &*job.content {
+            Content::Panel(panel) => {
+                draw_place(job.place, panel, (o.width, o.height), scale, use_system_font(o.language))?
+            }
+            Content::Small(small) => painted(small.paint(o.height, scale))?,
+            Content::Painted(paint) => painted(paint(o.width, o.height)?)?,
+        };
+        let picture = squeeze(picture, o.squeeze.0 as f32 / 4096.0, o.squeeze.1 as f32 / 4096.0);
+        let (width, height) = (picture.width, picture.height);
+        let (bytes, pitch) = if o.mode == Mode::Blend {
+            (picture.rgba?.into_flattened(), width.checked_mul(4)?)
+        } else {
+            let texel = texel(o.format)?;
+            let pitch = width.checked_mul(texel.bytes() as u32)?
+                .checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)?;
+            let mut bytes = vec![0; (pitch as usize).checked_mul(height as usize)?];
+            // SAFETY: pitch covers a row of texels and bytes holds all rows.
+            unsafe { encode(&picture, texel, bytes.as_mut_ptr(), pitch as usize) };
+            (bytes, pitch)
+        };
+        Some(Encoded { number: job.number, bytes, width, height, pitch, inset })
+    }
+
+    /// Only the latest request per place matters. The previous picture may
+    /// stay visible across samples, never across output or mode changes.
+    const RENDER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+    #[derive(Default)]
+    struct Work {
+        wanted: Option<(Output, u64)>,
+        pending: Option<Job>,
+        ready: Option<Arc<Encoded>>,
+        retry_after: Option<std::time::Instant>,
+    }
+
+    impl Work {
+        fn request(&mut self, job: &Job) -> bool {
+            self.request_with_now(job, std::time::Instant::now)
+        }
+
+        fn request_with_now(
+            &mut self,
+            job: &Job,
+            now: impl FnOnce() -> std::time::Instant,
+        ) -> bool {
+            if self.wanted == Some((job.output, job.number)) {
+                let Some(retry_after) = self.retry_after else {
+                    return false;
+                };
+                if now() < retry_after {
+                    return false;
+                }
+            }
+            if self.wanted.is_some_and(|(key, _)| key != job.output) {
+                self.ready = None;
+            }
+            self.wanted = Some((job.output, job.number));
+            self.pending = Some(job.clone());
+            self.retry_after = None;
+            true
+        }
+
+        fn keep_newest(&mut self, result: Encoded) {
+            if self.ready.as_ref().is_none_or(|ready| ready.number < result.number) {
+                self.ready = Some(Arc::new(result));
+            }
+        }
+
+        fn complete(&mut self, job: &Job, result: Option<Encoded>) {
+            self.complete_at(job, result, std::time::Instant::now());
+        }
+
+        fn complete_at(&mut self, job: &Job, result: Option<Encoded>, now: std::time::Instant) {
+            if self.wanted == Some((job.output, job.number)) {
+                if let Some(result) = result {
+                    self.keep_newest(result);
+                    self.retry_after = None;
+                } else {
+                    // Keep the last good picture and retry this request later.
+                    self.retry_after = Some(now + RENDER_RETRY_DELAY);
+                }
+            } else if self.wanted.is_some_and(|(key, _)| key == job.output)
+                && let Some(result) = result
+            {
+                // A stale successful raster is still a usable interim picture.
+                self.keep_newest(result);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct State {
+        places: [Work; PLACES.len()],
+    }
+
+    struct Signal {
+        stopping: OnceLock<()>,
+        wake: mpsc::SyncSender<()>,
+    }
+
+    impl Signal {
+        fn wake(&self) {
+            // A full channel already has a wake queued. The mailbox holds
+            // the jobs, so one wake suffices even for several changes.
+            let _ = self.wake.try_send(());
+        }
+
+        fn stop(&self) {
+            let _ = self.stopping.set(());
+            self.wake();
+        }
+    }
+
+    struct Worker {
+        state: Arc<Mutex<State>>,
+        signal: Arc<Signal>,
+        finished: mpsc::Receiver<()>,
+    }
+
+    impl Worker {
+        fn new(draw: impl Fn(&Job) -> Option<Encoded> + Send + 'static) -> std::io::Result<Self> {
+            let (wake, idle) = mpsc::sync_channel(1);
+            let signal = Arc::new(Signal { stopping: OnceLock::new(), wake });
+            let state = Arc::new(Mutex::new(State::default()));
+            let queue = state.clone();
+            let control = signal.clone();
+            let (done, finished) = mpsc::channel();
+            // Keep the OS default (normal) priority. No device, command list
+            // or mapped pointer crosses the thread boundary. The thread owns
+            // its mailbox and draw closure even if shutdown stops waiting.
+            std::thread::Builder::new().name("larp-overlay".into()).spawn(move || {
+                let mut next = 0;
+                loop {
+                    let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if control.stopping.get().is_some() {
+                        break;
+                    }
+                    // Rotate so a busy progress panel cannot starve F9 or vice versa.
+                    let job = (0..PLACES.len()).find_map(|_| {
+                        next = (next + 1) % PLACES.len();
+                        state.places[next].pending.take()
+                    });
+                    drop(state);
+                    let Some(job) = job else {
+                        if idle.recv().is_err() {
+                            break;
+                        }
+                        continue;
+                    };
+                    let result = draw(&job);
+                    let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    state.places[job.place as usize].complete(&job, result);
+                }
+                drop(draw);
+                drop(queue);
+                let _ = done.send(());
+            })?;
+            Ok(Self { state, signal, finished })
+        }
+
+        fn poll(&self, job: &Job) -> Option<Arc<Encoded>> {
+            let mut state = self.state.try_lock().ok()?;
+            if self.signal.stopping.get().is_some() {
+                return None;
+            }
+            let work = &mut state.places[job.place as usize];
+            let changed = work.request(job);
+            let result = work.ready.clone();
+            drop(state);
+            if changed {
+                self.signal.wake();
+            }
+            result
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.signal.stop();
+        }
+    }
+
+    struct Panels {
+        // Published only after spawn. A shutdown racing startup can close
+        // registration with None without waiting for the presenter.
+        signal: OnceLock<Option<Arc<Signal>>>,
+        worker: Mutex<Option<Worker>>,
+    }
+
+    impl Panels {
+        const fn new() -> Self {
+            Self { signal: OnceLock::new(), worker: Mutex::new(None) }
+        }
+
+        fn latest(&self, job: &Job) -> Option<Arc<Encoded>> {
+            // Lock order: service then mailbox. Present never waits for either.
+            let mut worker = self.worker.try_lock().ok()?;
+            if worker.is_none() && self.signal.get().is_none() {
+                match Worker::new(render) {
+                    Ok(started) => {
+                        // If shutdown won, dropping the unpublished worker
+                        // signals it before it can receive any jobs.
+                        self.signal.set(Some(started.signal.clone())).ok()?;
+                        *worker = Some(started);
+                    }
+                    Err(error) => {
+                        self.request_stop();
+                        tracing::warn!(%error, "overlay: cannot start worker, corner and top panels disabled (said once)");
+                    }
+                }
+            }
+            worker.as_ref()?.poll(job)
+        }
+
+        fn request_stop(&self) {
+            if let Some(signal) = self.signal.get_or_init(|| None) {
+                signal.stop();
+            }
+        }
+
+        fn shutdown(&self) -> Result<(), mpsc::RecvTimeoutError> {
+            self.shutdown_within(STOP_TIMEOUT)
+        }
+
+        fn shutdown_within(&self, timeout: std::time::Duration) -> Result<(), mpsc::RecvTimeoutError> {
+            self.request_stop();
+            // The stop signal also reaches a worker still in use by a
+            // presenter. Never wait for either lock or hold one while waiting.
+            let worker = self.worker.try_lock().ok().and_then(|mut slot| slot.take());
+            if let Some(worker) = worker {
+                worker.finished.recv_timeout(timeout)?;
+            }
+            Ok(())
+        }
+    }
+
+    static PANELS: Panels = Panels::new();
+    const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn latest(job: &Job) -> Option<Arc<Encoded>> {
+        PANELS.latest(job)
+    }
+
+    /// Stops accepting requests and wakes the worker without waiting for it.
+    /// Crash reporting must be able to proceed even if GDI never returns.
+    pub fn request_stop() {
+        PANELS.request_stop();
+    }
+
+    /// Gives the worker a bounded grace period on orderly process exit.
+    /// Hiding F9 only idles it: a toggle can run on the presenting thread.
+    pub fn shutdown() {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = PANELS.shutdown() {
+            tracing::warn!(
+                timeout_ms = STOP_TIMEOUT.as_millis(),
+                "overlay: worker still drawing at exit, continuing shutdown (said once)"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod ahead_tests {
+        use super::super::Shown;
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        const LIMIT: Duration = Duration::from_secs(10);
+
+        fn job() -> Job {
+            Job {
+                place: Place::Corner,
+                number: 1,
+                content: Arc::new(Content::Panel(Panel { columns: 8, rows: vec![] })),
+                output: Output {
+                    width: 1920,
+                    height: 1080,
+                    format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    squeeze: (4096, 4096),
+                    scale: 1.0f32.to_bits(),
+                    hdr: None,
+                    mode: Mode::Text,
+                    epoch: 1,
+                    language: "en",
+                },
+            }
+        }
+
+        fn encoded(number: u64, byte: u8) -> Encoded {
+            Encoded {
+                number,
+                bytes: vec![byte],
+                width: 1,
+                height: 1,
+                pitch: 4,
+                inset: 0,
+            }
+        }
+
+        #[test]
+        fn failed_raster_keeps_last_good_picture_and_retries_with_backoff() {
+            let now = Instant::now();
+            let mut work = Work::default();
+            let mut job = job();
+            assert!(work.request_with_now(&job, || now));
+            work.pending.take();
+            work.complete_at(&job, Some(encoded(1, 1)), now);
+            let last_good = work.ready.clone().unwrap();
+
+            job.number = 2;
+            assert!(work.request_with_now(&job, || now));
+            work.pending.take();
+            work.complete_at(&job, None, now);
+            assert!(Arc::ptr_eq(work.ready.as_ref().unwrap(), &last_good));
+            assert_eq!(work.retry_after, Some(now + RENDER_RETRY_DELAY));
+            assert!(!work.request_with_now(&job, || now + Duration::from_millis(249)));
+
+            assert!(work.request_with_now(&job, || now + RENDER_RETRY_DELAY));
+            assert_eq!(work.pending.as_ref().unwrap().number, 2);
+
+            let mut newer = job.clone();
+            newer.number = 3;
+            assert!(work.request_with_now(&newer, || now + RENDER_RETRY_DELAY));
+            work.complete_at(&job, None, now + RENDER_RETRY_DELAY);
+            assert!(work.retry_after.is_none());
+            assert_eq!(work.pending.as_ref().unwrap().number, 3);
+        }
+
+        #[test]
+        fn stale_success_does_not_replace_newer_ready_picture() {
+            let now = Instant::now();
+            let mut work = Work::default();
+            let first = job();
+            assert!(work.request_with_now(&first, || now));
+            work.pending.take();
+            work.complete_at(&first, Some(encoded(1, 1)), now);
+
+            let mut newer = first.clone();
+            newer.number = 2;
+            assert!(work.request_with_now(&newer, || now));
+            work.pending.take();
+            work.complete_at(&newer, Some(encoded(2, 2)), now);
+
+            work.complete_at(&first, Some(encoded(1, 3)), now);
+            let ready = work.ready.as_ref().unwrap();
+            assert_eq!(ready.number, 2);
+            assert_eq!(ready.bytes, vec![2]);
+        }
+
+        // A presenter may skip a busy mailbox. Retry like successive frames
+        // until this specific request has been accepted.
+        fn submit(worker: &Worker, job: &Job) {
+            let start = Instant::now();
+            loop {
+                worker.poll(job);
+                let state = worker.state.lock().unwrap();
+                if state.places[job.place as usize].wanted == Some((job.output, job.number)) {
+                    return;
+                }
+                assert!(start.elapsed() < LIMIT, "request was never accepted");
+            }
+        }
+
+        fn wait_for(worker: &Worker, job: &Job) -> Arc<Encoded> {
+            let start = Instant::now();
+            loop {
+                if let Some(done) = worker.poll(job) {
+                    assert_eq!(done.number, job.number);
+                    return done;
+                }
+                assert!(start.elapsed() < LIMIT, "no completed panel for {:?}", job.output);
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn every_output_change_invalidates_both_caches_and_schedules_the_same_panel_again() {
+            let base = job();
+            let key = base.output;
+            for output in [
+                Output { width: 1280, ..key },
+                Output { height: 720, ..key },
+                Output { format: DXGI_FORMAT_B8G8R8A8_UNORM, ..key },
+                Output { scale: 0.75f32.to_bits(), ..key },
+                Output { squeeze: (3072, 4096), ..key },
+                Output { squeeze: (4096, 3072), ..key },
+                Output { hdr: Some(150.0f32.to_bits()), ..key },
+                Output { mode: Mode::Blend, ..key },
+                Output { epoch: 2, ..key },
+                Output { language: "ru", ..key },
+            ] {
+                let mut slot = Work::default();
+                let mut drawn: Drawn = Drawn::new(key);
+                drawn.number = base.number;
+                assert!(slot.request(&base));
+                slot.pending.take();
+                slot.complete(&base, render(&base));
+                assert!(!slot.request(&base));
+                assert!(slot.ready.is_some());
+                drawn.for_output(key);
+                assert_eq!(drawn.number, base.number);
+                let changed = Job { output, ..base.clone() };
+                drawn.for_output(output);
+                assert_eq!(drawn.number, 0, "{output:?}");
+                assert!(slot.request(&changed), "{output:?}");
+                slot.complete(&base, render(&base));
+                assert!(slot.ready.is_none(), "late completion for {output:?}");
+                assert_eq!(slot.pending.as_ref().unwrap().output, output);
+            }
+        }
+
+        #[test]
+        fn present_reuses_only_matching_bytes_while_raster_is_blocked_then_wakes_for_resize() {
+            let (started, calls) = mpsc::channel();
+            let (resume, gate) = mpsc::channel();
+            let worker = Worker::new(move |job| {
+                started.send((job.number, job.output.width, std::thread::current().id())).unwrap();
+                if job.number == 2 && job.output.width == 1920 {
+                    gate.recv_timeout(LIMIT).expect("present must not wait for raster");
+                }
+                render(job)
+            }).unwrap();
+            let mut j = job();
+            let first = wait_for(&worker, &j);
+            let (n, width, thread) = calls.recv_timeout(LIMIT).unwrap();
+            assert_eq!((n, width), (1, 1920));
+            assert_ne!(thread, std::thread::current().id());
+            assert_eq!(&first.bytes[..4], &[16, 18, 24, 255]);
+            assert_eq!(first.pitch % 256, 0);
+            assert_eq!(first.bytes.len(), first.pitch as usize * first.height as usize);
+            j.number = 2;
+            submit(&worker, &j);
+            assert_eq!(calls.recv_timeout(LIMIT).unwrap(), (2, 1920, thread));
+            assert!(Arc::ptr_eq(&worker.poll(&j).unwrap(), &first));
+            j.output.width = 1280;
+            assert!(worker.poll(&j).is_none());
+            resume.send(()).unwrap();
+            assert_eq!(calls.recv_timeout(LIMIT).unwrap(), (2, 1280, thread));
+            let resized = wait_for(&worker, &j);
+            assert!(!Arc::ptr_eq(&resized, &first));
+            let _guard = worker.state.lock().unwrap();
+            assert!(worker.poll(&j).is_none(), "busy mailbox must be skipped");
+        }
+
+        fn running(worker: Worker) -> Panels {
+            Panels {
+                signal: OnceLock::from(Some(worker.signal.clone())),
+                worker: Mutex::new(Some(worker)),
+            }
+        }
+
+        #[test]
+        fn shutdown_returns_before_a_blocked_draw_is_released() {
+            for crash in [true, false] {
+                let (started, calls) = mpsc::channel();
+                let (resume, gate) = mpsc::channel();
+                let (returned, result) = mpsc::channel();
+                let worker = Worker::new(move |job| {
+                    started.send(job.number).unwrap();
+                    let _ = gate.recv();
+                    None
+                }).unwrap();
+                let mut j = job();
+                submit(&worker, &j);
+                assert_eq!(calls.recv_timeout(LIMIT), Ok(1));
+                j.number = 2;
+                submit(&worker, &j);
+                let state = worker.state.clone();
+                let signal = worker.signal.clone();
+                let panels = Arc::new(running(worker));
+                let exit = panels.clone();
+                // A crash can interrupt a presenter holding either lock.
+                let service = crash.then(|| panels.worker.lock().unwrap());
+                let mailbox = state.lock().unwrap();
+                std::thread::spawn(move || {
+                    let status = if crash {
+                        exit.request_stop();
+                        Ok(())
+                    } else {
+                        exit.shutdown()
+                    };
+                    let _ = returned.send(status);
+                });
+                // The watchdog only keeps a regression from hanging the suite.
+                // Neither path can rely on the draw returning before it does.
+                let status = result.recv_timeout(LIMIT);
+                drop(mailbox);
+                drop(service);
+                resume.send(()).unwrap();
+                let expected = if crash { Ok(()) } else { Err(mpsc::RecvTimeoutError::Timeout) };
+                assert_eq!(status, Ok(expected), "shutdown waited for the blocked draw");
+                assert!(signal.stopping.get().is_some());
+                assert!(panels.latest(&j).is_none());
+                // Dropping the draw closure disconnects the channel. The
+                // queued second draw must never start after a late return.
+                assert_eq!(calls.recv_timeout(LIMIT), Err(mpsc::RecvTimeoutError::Disconnected));
+            }
+        }
+
+        #[test]
+        fn stop_before_first_present_prevents_worker_startup() {
+            let stopped = Panels::new();
+            stopped.request_stop();
+            let active = Panels::new();
+            let j = job();
+            stopped.latest(&j);
+            active.latest(&j);
+            assert!(stopped.worker.lock().unwrap().is_none());
+            assert!(active.worker.lock().unwrap().is_some());
+            assert_eq!(active.shutdown_within(LIMIT), Ok(()));
+            assert!(active.worker.lock().unwrap().is_none());
+            assert!(active.latest(&j).is_none());
+        }
+
+        #[test]
+        fn orderly_shutdown_releases_an_idle_worker_and_cannot_restart_it() {
+            let (owned, released) = mpsc::channel::<()>();
+            let worker = Worker::new(move |job| {
+                let _keep_alive = &owned;
+                render(job)
+            }).unwrap();
+            wait_for(&worker, &job());
+            let panels = running(worker);
+            assert_eq!(panels.shutdown_within(LIMIT), Ok(()));
+            assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert!(panels.latest(&job()).is_none());
+            assert!(panels.worker.lock().unwrap().is_none());
+            assert_eq!(panels.shutdown_within(LIMIT), Ok(()));
+        }
+
+        #[test]
+        fn idle_worker_wakes_on_format_change_without_another_sample() {
+            let worker = Worker::new(render).unwrap();
+            let mut j = job();
+            let first = wait_for(&worker, &j);
+            j.output.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            let next = wait_for(&worker, &j);
+            assert_eq!(first.number, next.number);
+            assert_eq!(&first.bytes[..4], &[16, 18, 24, 255]);
+            assert_eq!(&next.bytes[..4], &[24, 18, 16, 255]);
+        }
+
+        #[test]
+        fn blended_and_solid_pictures_use_distinct_upload_layouts() {
+            let mut j = job();
+            j.content = Arc::new(Content::Painted(Arc::new(|_, _| Some((1, 1, vec![[5, 6, 7, 42]])))));
+            j.output.mode = Mode::Blend;
+            let blended = render(&j).unwrap();
+            assert_eq!(blended.bytes, [5, 6, 7, 42]);
+            assert_eq!(blended.pitch, 4);
+            j.output.mode = Mode::Solid;
+            let solid = render(&j).unwrap();
+            assert_eq!(&solid.bytes[..4], &[5, 6, 7, 255]);
+            assert_eq!(solid.pitch, 256);
+        }
+
+        fn target() -> Target {
+            Target {
+                width: 1920,
+                height: 1080,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                squeeze: (4096, 4096),
+                hdr: None,
+                language: "en",
+            }
+        }
+
+        fn footprint(number: u64) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: number,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 8,
+                    Height: 8,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            }
+        }
+
+        fn install_upload(d: &mut Drawn<u64>, slot: Arc<u64>, number: u64) {
+            d.buffer = Some((slot, footprint(number)));
+            d.number = number;
+        }
+
+        fn set_slot(slot: &Slot, number: u64, epoch: u64) {
+            *slot.panel.lock().unwrap() = Some(Shown {
+                number,
+                epoch,
+                content: Arc::new(Content::Panel(Panel { columns: 8, rows: vec![] })),
+            });
+            slot.epoch.store(epoch, std::sync::atomic::Ordering::Release);
+        }
+
+        fn record_test(
+            cache: &Mutex<Cache<u64>>,
+            slot: &Slot,
+            place: Place,
+            target: Target,
+            prepare: impl FnOnce(&mut Drawn<u64>, &Job) -> Option<()>,
+        ) -> Option<u64> {
+            record_one_with(
+                cache,
+                slot,
+                place,
+                target,
+                |_| (Mode::Text, 1.0),
+                prepare,
+                |snap| Some(*snap.slot),
+            )
+        }
+
+        #[test]
+        fn slot_contention_keeps_drawing_previous_upload_while_visible_and_hides_on_epoch_change() {
+            use std::sync::atomic::Ordering;
+
+            let slot = Slot::empty();
+            let cache = Mutex::new(Cache::Available(None));
+            let tgt = target();
+
+            set_slot(&slot, 1, 1);
+            let first = record_test(&cache, &slot, Place::Corner, tgt, |d, j| {
+                install_upload(d, Arc::new(101), j.number);
+                Some(())
+            });
+            assert_eq!(first, Some(101));
+
+            // Entry contention while visible in the same epoch keeps drawing the prior upload.
+            let guard = slot.panel.lock().unwrap();
+            assert_eq!(
+                record_test(&cache, &slot, Place::Corner, tgt, |_, _| {
+                    panic!("contended slot must not invoke prepare")
+                }),
+                Some(101)
+            );
+            for changed in [
+                Target { width: 1280, ..tgt },
+                Target { format: DXGI_FORMAT_B8G8R8A8_UNORM, ..tgt },
+                Target { hdr: Some(150.0f32.to_bits()), ..tgt },
+                Target { language: "ru", ..tgt },
+            ] {
+                assert_eq!(
+                    record_test(&cache, &slot, Place::Corner, changed, |_, _| {
+                        panic!("target mismatch under contention must not invoke prepare")
+                    }),
+                    None,
+                    "contended target mismatch must hide stale upload: {changed:?}"
+                );
+            }
+            slot.epoch.store(0, Ordering::Release);
+            assert_eq!(
+                record_test(&cache, &slot, Place::Corner, tgt, |_, _| {
+                    panic!("hidden contended slot must not invoke prepare")
+                }),
+                None
+            );
+            slot.epoch.store(2, Ordering::Release);
+            assert_eq!(
+                record_test(&cache, &slot, Place::Corner, tgt, |_, _| {
+                    panic!("epoch-changed contended slot must not invoke prepare")
+                }),
+                None
+            );
+            slot.epoch.store(1, Ordering::Release);
+            drop(guard);
+
+            // Contention during the post-prepare visibility check draws when epoch still
+            // matches and drops when the slot was hidden or reopened mid-prepare.
+            for (number, upload, epoch_after, expected) in [
+                (2, 102, 1, Some(102)),
+                (3, 103, 0, None),
+                (4, 104, 2, None),
+            ] {
+                set_slot(&slot, number, 1);
+                let (lock_tx, lock_rx) = mpsc::channel();
+                let (locked_tx, locked_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let slot_ref = &slot;
+                let got = std::thread::scope(|s| {
+                    s.spawn(move || {
+                        if lock_rx.recv_timeout(LIMIT).is_err() {
+                            return;
+                        }
+                        let _guard = slot_ref.panel.lock().unwrap();
+                        let _ = locked_tx.send(());
+                        let _ = release_rx.recv_timeout(LIMIT);
+                    });
+                    let got = record_test(&cache, &slot, Place::Middle, tgt, |d, j| {
+                        install_upload(d, Arc::new(upload), j.number);
+                        lock_tx.send(()).unwrap();
+                        locked_rx.recv_timeout(LIMIT).unwrap();
+                        slot.epoch.store(epoch_after, Ordering::Release);
+                        Some(())
+                    });
+                    let _ = release_tx.send(());
+                    got
+                });
+                assert_eq!(got, expected, "post-prepare contention for epoch {epoch_after}");
+            }
+
+            // Explicitly cleared slot never falls back to the cached upload.
+            slot.epoch.store(0, Ordering::Release);
+            *slot.panel.lock().unwrap() = None;
+            assert_eq!(
+                record_test(&cache, &slot, Place::Corner, tgt, |_, _| {
+                    panic!("empty slot must not invoke prepare")
+                }),
+                None
+            );
+        }
+
+        #[test]
+        fn busy_cache_keeps_drawing_previous_upload_for_concurrent_presenter() {
+            use std::sync::atomic::Ordering;
+
+            let slot = Slot::empty();
+            let cache = Mutex::new(Cache::Available(None));
+            let tgt = target();
+
+            // Cold first-frame Busy with no prior upload returns None cleanly.
+            set_slot(&slot, 1, 1);
+            let slot_1 = Arc::new(10u64);
+            let first = record_test(&cache, &slot, Place::Middle, tgt, |d, j| {
+                assert_eq!(
+                    record_test(&cache, &slot, Place::Middle, tgt, |_, _| {
+                        panic!("concurrent Busy presenter must not invoke prepare")
+                    }),
+                    None
+                );
+                install_upload(d, Arc::clone(&slot_1), j.number);
+                Some(())
+            });
+            assert_eq!(first, Some(10));
+
+            // Subsequent update keeps drawing `slot_1` on concurrent Busy presenter
+            // and pins `slot_1` (`strong_count > 1`) until Restore drops.
+            set_slot(&slot, 2, 1);
+            let second = record_test(&cache, &slot, Place::Middle, tgt, |d, j| {
+                assert!(Arc::strong_count(&slot_1) > 1, "Cache::Busy must pin previous upload slot");
+                assert_eq!(
+                    record_test(&cache, &slot, Place::Middle, tgt, |_, _| {
+                        panic!("concurrent Busy presenter must not invoke prepare")
+                    }),
+                    Some(10)
+                );
+                assert_eq!(
+                    record_test(&cache, &slot, Place::Middle, Target { width: 1280, ..tgt }, |_, _| {
+                        panic!("mismatched Busy target must not invoke prepare")
+                    }),
+                    None
+                );
+                assert_eq!(
+                    record_test(
+                        &cache,
+                        &slot,
+                        Place::Middle,
+                        Target { format: DXGI_FORMAT_B8G8R8A8_UNORM, ..tgt },
+                        |_, _| panic!("mismatched Busy format must not invoke prepare"),
+                    ),
+                    None
+                );
+                slot.epoch.store(0, Ordering::Release);
+                assert_eq!(
+                    record_test(&cache, &slot, Place::Middle, tgt, |_, _| {
+                        panic!("hidden Busy slot must not invoke prepare")
+                    }),
+                    None
+                );
+                slot.epoch.store(2, Ordering::Release);
+                assert_eq!(
+                    record_test(&cache, &slot, Place::Middle, tgt, |_, _| {
+                        panic!("reopened Busy slot must not invoke prepare")
+                    }),
+                    None
+                );
+                slot.epoch.store(1, Ordering::Release);
+                install_upload(d, Arc::new(20), j.number);
+                Some(())
+            });
+            assert_eq!(second, Some(20));
+            assert_eq!(Arc::strong_count(&slot_1), 1, "Busy snapshot must release once Restore drops");
+            assert_eq!(
+                record_test(&cache, &slot, Place::Middle, tgt, |_, _| {
+                    panic!("steady frame must reuse upload 20")
+                }),
+                Some(20)
+            );
+        }
+    }
 
     /// A reusable upload buffer with its persistent CPU mapping.
     /// Safe to overwrite only when `Arc::strong_count == 1` (no in-flight
-    /// command list on either the main queue or the frame-gen queue holds it).
+    /// command list on either the main queue or the frame-gen queue, and no
+    /// concurrent `Cache::Busy` snapshot holds it).
     struct UploadSlot {
         resource: ID3D12Resource,
         data: *mut u8,
         capacity: u64,
     }
     // SAFETY: D3D12 resources and persistent upload mappings are free-threaded;
-    // writes happen exclusively under `DRAWN` lock when `strong_count == 1`.
+    // only the presenter owning the pool writes, when `strong_count == 1`.
     unsafe impl Send for UploadSlot {}
     unsafe impl Sync for UploadSlot {}
 
@@ -1014,15 +1870,38 @@ mod copy {
     #[allow(dead_code)]
     pub(crate) struct Held(Arc<UploadSlot>);
 
+    /// Immutable upload state needed by [`record_drawn`] / [`blended`].
+    /// Kept in [`Cache::Busy`] while one presenter owns [`Drawn`] so a concurrent
+    /// presenter can still draw the previous upload and pin its slot (`strong_count > 1`).
+    struct Snapshot<S = UploadSlot> {
+        output: Output,
+        slot: Arc<S>,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        inset: u32,
+        blend: bool,
+    }
+
+    impl<S> Clone for Snapshot<S> {
+        fn clone(&self) -> Self {
+            Self {
+                output: self.output,
+                slot: Arc::clone(&self.slot),
+                footprint: self.footprint,
+                inset: self.inset,
+                blend: self.blend,
+            }
+        }
+    }
+
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
     /// it. Idle buffers are recycled once all command lists referencing them
     /// have retired (`Arc::strong_count == 1`), avoiding per-refresh kernel
     /// resource creation on the Present thread.
-    struct Drawn {
-        output: (u32, u32, i32, (u32, u32)),
-        buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
-        pool: Vec<Arc<UploadSlot>>,
+    struct Drawn<S = UploadSlot> {
+        output: Output,
+        buffer: Option<(Arc<S>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        pool: Vec<Arc<S>>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
@@ -1061,7 +1940,52 @@ mod copy {
         picked
     }
 
-    impl Drawn {
+    impl<S> Drawn<S> {
+        fn new(output: Output) -> Self {
+            Self { output, buffer: None, pool: Vec::new(), number: 0, inset: 0, blend: false }
+        }
+
+        fn for_output(&mut self, output: Output) {
+            if self.output != output {
+                *self = Self::new(output);
+            }
+        }
+
+        fn snapshot(&self) -> Option<Snapshot<S>> {
+            let (slot, footprint) = self.buffer.as_ref()?;
+            Some(Snapshot {
+                output: self.output,
+                slot: Arc::clone(slot),
+                footprint: *footprint,
+                inset: self.inset,
+                blend: self.blend,
+            })
+        }
+    }
+
+    impl Drawn<UploadSlot> {
+        fn upload(&mut self, host: &crate::host::Host, panel: &Encoded) -> Option<()> {
+            let slot = self.take_slot(host, panel.bytes.len() as u64)?;
+            // SAFETY: take_slot returns an exclusive mapping large enough for
+            // all rows. The worker's immutable Vec is a separate allocation.
+            unsafe { std::ptr::copy_nonoverlapping(panel.bytes.as_ptr(), slot.data, panel.bytes.len()) };
+            self.blend = self.output.mode == Mode::Blend;
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: if self.blend { DXGI_FORMAT_R8G8B8A8_UNORM } else { self.output.format },
+                    Width: panel.width,
+                    Height: panel.height,
+                    Depth: 1,
+                    RowPitch: panel.pitch,
+                },
+            };
+            self.buffer = Some((slot, footprint));
+            self.number = panel.number;
+            self.inset = panel.inset;
+            Some(())
+        }
+
         /// Acquires an upload slot of at least `need` bytes, reusing an idle
         /// pooled slot when available instead of calling `CreateCommittedResource`.
         fn take_slot(&mut self, host: &crate::host::Host, need: u64) -> Option<Arc<UploadSlot>> {
@@ -1096,7 +2020,15 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    // One presenter owns the upload pool at a time. Neither presenter holds
+    // a lock across D3D12 calls or waits for the other to return the pool.
+    // While busy, a snapshot of the previous upload lets a concurrent
+    // presenter keep drawing it and pins the slot (`strong_count > 1`).
+    enum Cache<S = UploadSlot> {
+        Available(Option<Drawn<S>>),
+        Busy(Option<Snapshot<S>>),
+    }
+    static DRAWN: [Mutex<Cache>; PLACES.len()] = [const { Mutex::new(Cache::Available(None)) }; PLACES.len()];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1121,11 +2053,11 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
-        let texel = texel(format)?;
+        texel(format)?;
         let buffers: Vec<Held> = PLACES
             .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter(|&&place| SLOTS[place as usize].epoch.load(std::sync::atomic::Ordering::Acquire) != 0)
+            .filter_map(|&place| record_one(host, list, back, format, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1153,90 +2085,171 @@ mod copy {
         }
     }
 
+    enum Checkout<S> {
+        Owned(Option<Drawn<S>>),
+        Busy(Option<Snapshot<S>>),
+    }
+
+    struct Restore<'a, S> {
+        cache: &'a Mutex<Cache<S>>,
+        drawn: Option<Drawn<S>>,
+    }
+
+    impl<S> Drop for Restore<'_, S> {
+        fn drop(&mut self) {
+            let previous = {
+                let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *guard, Cache::Available(self.drawn.take()))
+            };
+            // Drop any replaced `Cache::Busy` snapshot (and COM ref) outside the lock.
+            drop(previous);
+        }
+    }
+
+    fn record_one_with<S, H>(
+        cache: &Mutex<Cache<S>>,
+        slot: &Slot,
+        place: Place,
+        target: Target,
+        style_for: impl FnOnce(&Content) -> (Mode, f32),
+        prepare: impl FnOnce(&mut Drawn<S>, &Job) -> Option<()>,
+        emit: impl FnOnce(Snapshot<S>) -> Option<H>,
+    ) -> Option<H> {
+        let checkout = {
+            let mut guard = match cache.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return None,
+            };
+            match &mut *guard {
+                Cache::Available(drawn) => {
+                    let snapshot = drawn.as_ref().and_then(Drawn::snapshot);
+                    let owned = drawn.take();
+                    *guard = Cache::Busy(snapshot);
+                    Checkout::Owned(owned)
+                }
+                Cache::Busy(snapshot) => Checkout::Busy(snapshot.clone()),
+            }
+        };
+        match checkout {
+            Checkout::Busy(snapshot) => {
+                let snapshot = snapshot?;
+                let live_epoch = slot.epoch.load(std::sync::atomic::Ordering::Acquire);
+                if !snapshot.output.matches_fallback(target, live_epoch) {
+                    return None;
+                }
+                emit(snapshot)
+            }
+            Checkout::Owned(drawn) => {
+                let mut restore = Restore { cache, drawn };
+                let shown = match slot.panel.try_lock() {
+                    Ok(guard) => Some(guard.clone()?),
+                    Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().clone()?),
+                    Err(TryLockError::WouldBlock) => None,
+                };
+                let Some(shown) = shown else {
+                    let snapshot = restore.drawn.as_ref().and_then(Drawn::snapshot)?;
+                    let live_epoch = slot.epoch.load(std::sync::atomic::Ordering::Acquire);
+                    if !snapshot.output.matches_fallback(target, live_epoch) {
+                        return None;
+                    }
+                    return emit(snapshot);
+                };
+                let (mode, scale) = style_for(&shown.content);
+                let output = Output {
+                    width: target.width,
+                    height: target.height,
+                    format: target.format,
+                    squeeze: target.squeeze,
+                    scale: scale.to_bits(),
+                    hdr: target.hdr,
+                    mode,
+                    epoch: shown.epoch,
+                    language: target.language,
+                };
+                let job = Job { place, number: shown.number, content: shown.content, output };
+                let d = restore.drawn.get_or_insert_with(|| Drawn::new(output));
+                d.for_output(output);
+                if d.number != job.number {
+                    prepare(d, &job)?;
+                }
+                // A hide or mode toggle during preparation must not resurrect the previous panel.
+                if slot.epoch.load(std::sync::atomic::Ordering::Acquire) != output.epoch {
+                    return None;
+                }
+                let snapshot = d.snapshot()?;
+                emit(snapshot)
+            }
+        }
+    }
+
     /// [`record`] for the panel at `place`.
-    #[allow(clippy::too_many_arguments)]
     fn record_one(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         format: DXGI_FORMAT,
-        texel: Texel,
         width: u32,
         height: u32,
         place: Place,
     ) -> Option<Held> {
-        let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let sq = squeeze_of(width, height);
-        let output = (width, height, format.0, sq);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
-            *drawn = None;
-        }
-        let d = drawn.get_or_insert_with(|| Drawn {
-            output,
-            buffer: None,
-            pool: Vec::new(),
-            number: 0,
-            inset: 0,
-            blend: false,
-        });
-        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let can_blend = super::blend::ready(host, format);
-        let system_font = use_system_font(larp_core::i18n::language());
-        let draw = |panel: &Panel| {
-            let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
-            Some((squeeze(picture, fx, fy), inset))
+        let target = Target {
+            width,
+            height,
+            format,
+            squeeze: squeeze_of(width, height),
+            hdr: crate::hdr::hdr_active().then(|| crate::hdr::paper_white().to_bits()),
+            language: larp_core::i18n::language(),
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
-                let pitch = u64::from(picture.width) * 4;
-                let need = pitch * u64::from(picture.height);
-                let slot = d.take_slot(host, need)?;
-                // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), slot.data, rgba.len() * 4) };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: picture.width,
-                        Height: picture.height,
-                        Depth: 1,
-                        RowPitch: pitch as u32,
-                    },
+        record_one_with(
+            &DRAWN[place as usize],
+            &SLOTS[place as usize],
+            place,
+            target,
+            |content| {
+                let mode = match content {
+                    Content::Panel(_) => Mode::Text,
+                    _ if super::blend::ready(host, format) => Mode::Blend,
+                    _ => Mode::Solid,
                 };
-                d.buffer = Some((slot, footprint));
-                d.number = number;
-                d.inset = 0;
-                d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
-            }
-            d.blend = false;
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let need = pitch * u64::from(picture.height);
-            let slot = d.take_slot(host, need)?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
-            unsafe { encode(&picture, texel, slot.data, pitch as usize) };
-            d.buffer = Some((slot, footprint));
-            d.number = number;
-            d.inset = inset;
+                let scale = match content {
+                    Content::Small(_) => super::panels::scale(),
+                    _ if place == Place::Middle => 1.0,
+                    _ => corner_scale(height),
+                };
+                (mode, scale)
+            },
+            |d, job| {
+                if place == Place::Middle {
+                    // The interactive menu must reflect each input immediately.
+                    if let Some(done) = render(job) {
+                        d.upload(host, &done)?;
+                    }
+                } else if let Some(done) = latest(job)
+                    && done.number > d.number
+                {
+                    d.upload(host, &done)?;
+                }
+                Some(())
+            },
+            |snapshot| record_drawn(host, list, back, snapshot, place),
+        )
+    }
+
+    fn record_drawn(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        snap: Snapshot,
+        place: Place,
+    ) -> Option<Held> {
+        let Output { width, height, .. } = snap.output;
+        if snap.blend {
+            return blended(host, list, back, snap, place);
         }
-        if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
-        }
-        let (slot, footprint) = d.buffer.as_ref()?;
-        let buffer = &slot.resource;
-        let f = footprint.Footprint;
-        let inset = d.inset;
+        let buffer = &snap.slot.resource;
+        let f = snap.footprint.Footprint;
+        let inset = snap.inset;
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
@@ -1249,7 +2262,7 @@ mod copy {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: snap.footprint },
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
@@ -1261,22 +2274,19 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(Held(Arc::clone(slot)))
+        Some(Held(snap.slot))
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// Blends a painted picture over the middle or the selected corner.
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
-        format: DXGI_FORMAT,
-        width: u32,
-        height: u32,
-        d: &Drawn,
+        snap: Snapshot,
         place: Place,
     ) -> Option<Held> {
-        let (slot, footprint) = d.buffer.as_ref()?;
-        let f = footprint.Footprint;
+        let Output { width, height, format, .. } = snap.output;
+        let f = snap.footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
         }
@@ -1284,8 +2294,8 @@ mod copy {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held(Arc::clone(slot)))
+        super::blend::draw(host, list, back, format, (width, height), &snap.slot.resource, f.RowPitch, at, (f.Width, f.Height))
+            .then(|| Held(snap.slot))
     }
 
 }

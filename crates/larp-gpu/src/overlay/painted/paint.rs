@@ -14,7 +14,6 @@ pub(super) struct Snapshot {
     pub(super) screen_fps: f64,
     /// Whether any frame counts yet (until then the figures show "--").
     pub(super) counted: bool,
-    pub(super) height: u32,
 }
 
 // Palette (sRGB 0..255), the settings menu's.

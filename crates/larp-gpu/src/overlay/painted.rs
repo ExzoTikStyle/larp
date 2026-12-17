@@ -1,5 +1,5 @@
 //! The small performance panel, painted: the frame thread only records frame times ([`frame`]); a
-//! thread of its own paints the panel twice a second (GDI, Windows' own fonts) into a picture the
+//! shared overlay worker paints the latest sample (GDI, Windows' own fonts) into a picture the
 //! overlay blends over the output. The drawing is the author's own, ported from his panels for
 //! VIctory and Darner (`painted/*`).
 
@@ -8,15 +8,11 @@ mod paint;
 mod small;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use paint::Snapshot;
 
-/// How often the panel is painted anew.
-const EVERY: Duration = Duration::from_millis(500);
 /// What the 1 % low is of.
 const MINUTE_MS: f64 = 60_000.0;
 /// After the panel opens, frames are not counted for this long (the first frames after a load or
@@ -25,9 +21,6 @@ const WARM_MS: f64 = 2000.0;
 /// The shortest while a rate is figured over.
 const MIN_RATE_MS: f64 = 100.0;
 
-/// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
-static OUTPUT: AtomicU64 = AtomicU64::new(0);
-
 /// The frames recorded while the panel shows.
 struct Recorder {
     start: Instant,
@@ -35,10 +28,9 @@ struct Recorder {
     minute: VecDeque<(f64, f32)>,
     /// The presents' count and the time at the last paint, and the title's frames since.
     counts: (super::perf::PresentCount, f64, u32),
-    last_paint: f64,
+    last_paint: Option<Instant>,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
-    to_paint: Sender<Snapshot>,
 }
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
@@ -47,7 +39,7 @@ static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 pub(super) fn frame(presents: super::perf::PresentCount) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a present that read it
-    // before F9 turned the panel off must not make a record (and a thread) anew.
+    // before F9 turned the panel off must not make a record anew.
     if super::perf::size() != super::perf::Size::Small {
         return;
     }
@@ -55,9 +47,8 @@ pub(super) fn frame(presents: super::perf::PresentCount) {
         start: Instant::now(),
         minute: VecDeque::new(),
         counts: (presents, 0.0, 0),
-        last_paint: -1e9,
+        last_paint: None,
         last_frame: None,
-        to_paint: painter(),
     });
     let at = Instant::now();
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
@@ -74,25 +65,23 @@ pub(super) fn frame(presents: super::perf::PresentCount) {
         }
     }
     // (Not at the first frames: a rate over a few milliseconds is not one.)
-    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.1 < MIN_RATE_MS {
+    if !super::perf::refresh_due(r.last_paint, at) || now - r.counts.1 < MIN_RATE_MS {
         return;
     }
-    r.last_paint = now;
+    r.last_paint = Some(at);
     let snapshot = r.snapshot(now, presents);
-    let _ = r.to_paint.send(snapshot);
+    super::put_content(super::Place::Corner, super::Content::Small(Small(snapshot)));
 }
 
 /// F9 or the menu changed the panel's size to `size`: the record goes with the panel.
 pub(super) fn sized(size: super::perf::Size) {
-    // Under the record's lock, with the painting thread's showing the picture: what it paints for
-    // the size left is not shown after this.
+    // The sampler lock precedes RECORDER, then the visibility lock. Drop the
+    // old panel on every mode change, even before the first new sample.
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     if size != super::perf::Size::Small {
         *held = None;
     }
-    if size == super::perf::Size::Off {
-        super::hide_corner();
-    }
+    super::hide_corner();
 }
 
 impl Recorder {
@@ -105,7 +94,6 @@ impl Recorder {
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
         let (times, _, amd) = super::perf::generation();
-        let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
@@ -114,49 +102,19 @@ impl Recorder {
             // `PRESENTS` tracks NGX and Streamline; AMD's proxy uses DXGI's `GetLastPresentCount()`.
             screen_fps: if times > 1 { screen.unwrap_or(title) } else { title },
             counted: lows.is_some(),
-
-            height,
         }
     }
 }
 
-fn output() -> (u32, u32) {
-    match OUTPUT.load(Ordering::Relaxed) {
-        0 => (1920, 1080),
-        v => ((v >> 32) as u32, v as u32),
-    }
-}
+/// Immutable statistics. The worker uses the requested output even if the
+/// window changed size between sampling and drawing.
+pub(super) struct Small(Snapshot);
 
-/// A painted picture: its size and straight-alpha pixels.
-type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
-
-/// Starts the painting thread; it ends when the recorder (the sender) goes.
-fn painter() -> Sender<Snapshot> {
-    let (to, from) = std::sync::mpsc::channel::<Snapshot>();
-    let _ = std::thread::Builder::new()
-        .name("larp-perf-panel".into())
-        .spawn(move || paint_loop(from));
-    to
-}
-
-fn paint_loop(from: Receiver<Snapshot>) {
-    while let Ok(mut s) = from.recv() {
-        // Only the newest.
-        while let Ok(newer) = from.try_recv() {
-            s = newer;
-        }
-        if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            continue;
-        }
-        let mut canvas = small::paint(&s, s.height);
+impl Small {
+    pub(super) fn paint(&self, height: u32, scale: f32) -> (u32, u32, Vec<[u8; 4]>) {
+        let mut canvas = small::paint(&self.0, height, scale);
         shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
-        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
-        // Under the record's lock, which a change of size takes: a picture made as the panel is
-        // hidden is not shown after.
-        let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_some() && super::perf::size() == super::perf::Size::Small {
-            super::show_painted_in_corner(shows(strip));
-        }
+        (canvas.w, canvas.h, straight(&canvas.px))
     }
 }
 
@@ -204,30 +162,18 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
         .collect()
 }
 
-/// A painter for the overlay giving `strip`, if it was painted for that output.
-fn shows(strip: Strip) -> super::Painter {
-    let painted_for = output();
-    Arc::new(move |w, h| {
-        OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
-        // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
-        ((w, h) == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.
     fn recorder_with(frames: usize) -> Recorder {
-        let (to_paint, _) = std::sync::mpsc::channel();
         Recorder {
             start: Instant::now(),
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
             counts: (super::super::perf::PresentCount::Layer(0), 0.0, 0),
-            last_paint: -1e9,
+            last_paint: None,
             last_frame: None,
-            to_paint,
         }
     }
 
@@ -265,9 +211,8 @@ mod tests {
                 generation: (2, false),
                 screen_fps: 120.0,
                 counted: true,
-                height: h,
             };
-            let mut canvas = small::paint(&s, h);
+            let mut canvas = small::paint(&s, h, super::super::panels::scale());
             shade(&mut canvas.px, canvas.w, |_| {
                 0.9 * super::super::panels::opacity()
             });
