@@ -1,9 +1,12 @@
 //! Retail call sites, split boundaries and the per-worker bindings skipped by a split.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 static FREE: AtomicUsize = AtomicUsize::new(0);
+
+const PAGE_COUNT: usize = 0x075D_F1C8;
+const UNRESERVED_BUDGET: usize = 0x09C3_D7EC;
 
 const MARKER: usize = 0x0036_9A50;
 const DEPTH: usize = 0x050C_CB70;
@@ -323,9 +326,9 @@ pub(in crate::subrender) extern "system" fn run(list: usize, b: usize, c: usize,
             })
         }
     };
-    state().frame = frame;
+    reset_frame(frame, false);
     let result = super::super::run_phases(list, b, c, d);
-    state().frame = Frame::default();
+    reset_frame(Frame::default(), true);
     flush();
     result
 }
@@ -371,21 +374,83 @@ fn lock(mutex: usize) -> usize {
     original(mutex)
 }
 
+pub(super) fn decode_headroom(page_count: u32, raw_unreserved: i32) -> Headroom {
+    Headroom {
+        page_count,
+        unreserved: raw_unreserved.max(0) as u32,
+    }
+}
+
+/// Reads retail transient-pool capacity (`+0x075D_F1C8` `page_count`) and the
+/// unmoved signed unreserved budget (`+0x09C3_D7EC`, immediately preceding
+/// `subrender_rank_budget` at `+0x09C3_D7F0`).
+///
 /// # Safety
+/// `base` must point to the validated retail title image; both globals are
+/// 4-byte aligned in the retail binary and read atomically as advisory counters.
+unsafe fn headroom(base: usize) -> Headroom {
+    // SAFETY: caller guarantees `base` points to the validated retail image and
+    // both globals are 4-byte aligned retail counters read with Relaxed ordering.
+    unsafe {
+        let page_count = (*((base + PAGE_COUNT) as *const AtomicU32)).load(Ordering::Relaxed);
+        let raw_unreserved =
+            (*((base + UNRESERVED_BUDGET) as *const AtomicI32)).load(Ordering::Relaxed);
+        decode_headroom(page_count, raw_unreserved)
+    }
+}
+
+/// Reads remaining per-task reserved pages and the Bit-25 go-flag
+/// (`0x0200_0000`) from `task + 0x28` (`[0..8]` = allowance, `[8..16]` = used)
+/// for a live entry in the `0x30`-stride task table at `+0x09C3_BE60`.
+///
+/// In retail, bit 25 at `task + 0x28` is the go-flag checked in `0x000049E7`
+/// to bypass the page budget and in flushes via `(word & 0x0E00_0000) == 0x0200_0000`
+/// (`0x04E80466`, `0x043C5CB1`). Actual retirement is byte `task + 0x20` under
+/// `0x09C3D7B0`, which passes rank and pages down via `0x050BB3F0 -> 0x04DEB640`.
+///
+/// # Safety
+/// `task` must point to an entry in the retail `0x30`-stride task table at
+/// `base + 0x09C3_BE60` whose `+0x28` budget word is a 4-byte aligned `AtomicU32`
+/// updated atomically by the title.
+unsafe fn task_budget(task: usize) -> TaskBudget {
+    // SAFETY: caller guarantees `task` is a 0x30-stride table entry whose
+    // +0x28 budget word is a 4-byte aligned AtomicU32 updated atomically as an
+    // advisory counter and go-flag word.
+    let word = unsafe { (*((task + 0x28) as *const AtomicU32)).load(Ordering::Relaxed) };
+    let allowance = (word & 0xFF) as u8;
+    let used = ((word >> 8) & 0xFF) as u8;
+    TaskBudget {
+        reserved_left: allowance.saturating_sub(used),
+        go_flag: (word & 0x0200_0000) != 0,
+    }
+}
+
 /// Called after acquiring the title's worker queue mutex and before
-/// the render thread appends sentinels or the worker pops the head.
-unsafe fn reorder(batch: bool) -> bool {
+/// the render thread appends sentinels (`batch == true`) or the worker pops
+/// `slot(0)` (`batch == false`).
+///
+/// # Safety
+/// Caller must hold the title's worker queue mutex protecting the ring indices
+/// (`+0x09C3_BA30`, `+0x09C3_BE48`) and live task entries up to the first sentinel.
+unsafe fn reorder(batch: bool, stale: (bool, u64)) -> (bool, u64) {
     let base = image();
     let Some(live) = super::super::LIVE.get() else {
-        return false;
+        if stale.0 {
+            state().finish_promoted(stale.0, stale.1);
+        }
+        return (false, 0);
     };
     let workers = super::super::BUILT + live.added.len();
     // SAFETY: the retail queue lock protects these indices and the live
     // task pointers up to the first sentinel. A nonzero dependency points
-    // to the title's aligned semaphore, published by its signalling thread.
+    // to the title's aligned semaphore, published by its signalling thread,
+    // and headroom/task+0x28 reads invoke the helper contracts documented above.
     unsafe {
         with_ring(base + 0x09C3_BA30, base + 0x09C3_BE48, |ring| {
-            state().reorder(ring, workers, batch, |s, task| {
+            let mut s = state();
+            s.finish_promoted(stale.0, stale.1);
+            let headroom = headroom(base);
+            s.reorder(ring, workers, batch, headroom, |s, task| {
                 let addr = (task as *const usize).read();
                 if addr == 0 {
                     return Job {
@@ -397,7 +462,7 @@ unsafe fn reorder(batch: bool) -> bool {
                 // Acquire pairs with the title's semaphore release.
                 let ready = phase.dep == 0
                     || (*(phase.dep as *const AtomicI32)).load(Ordering::Acquire) < 0;
-                s.job(task, addr, phase, base, ready)
+                s.job(task, addr, phase, base, task_budget(task), ready)
             })
         })
     }
@@ -407,7 +472,7 @@ extern "system" fn batch_lock(mutex: usize) -> usize {
     let result = lock(mutex);
     if WAKES.get().len != 0 {
         // SAFETY: this call site has just acquired the queue for the first sentinel.
-        unsafe { reorder(true) };
+        unsafe { reorder(true, (false, 0)) };
         flush();
     }
     result
@@ -415,8 +480,9 @@ extern "system" fn batch_lock(mutex: usize) -> usize {
 
 extern "system" fn pop_lock(mutex: usize) -> usize {
     let result = lock(mutex);
+    let stale = PROMOTED.replace((false, 0));
     // SAFETY: this lock immediately precedes the worker's pop.
-    PROMOTED.set(unsafe { reorder(false) });
+    PROMOTED.set(unsafe { reorder(false, stale) });
     result
 }
 
@@ -452,13 +518,12 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
     if part == Part::A2 {
         signal(Part::A2);
     }
+    let (promoted, gen_id) = PROMOTED.replace((false, 0));
     let mut s = state();
     if let Some(slot) = slot {
         s.timings[slot] = ema(s.timings[slot], elapsed);
     }
-    if PROMOTED.replace(false) {
-        s.promoted = s.promoted.saturating_sub(1);
-    }
+    s.finish_promoted(promoted, gen_id);
     result
 }
 
