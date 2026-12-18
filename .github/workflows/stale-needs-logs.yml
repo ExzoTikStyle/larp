@@ -11,7 +11,7 @@ permissions:
 jobs:
   stale-needs-logs:
     name: Gently remind & close inactive needs-logs issues
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, larp-ops]
     steps:
       - uses: actions/stale@v9
         with:
