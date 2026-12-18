@@ -101,6 +101,8 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod lower_tests;
 /// Wave64 programs on a 64-lane host where not every lane runs: translated; the 16-bit sum
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]

@@ -963,6 +963,28 @@ impl UniformJoins {
     }
 }
 
+// DXIL gives a packed pixel input register one interpolation mode.
+// After all reads are known, an unused float field can follow the live
+// channels without changing how any channel is evaluated.
+pub(super) fn match_unused_interpolation(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        let e = &inputs[i];
+        if e.usage != 0 || e.kind != 0 || e.comp != 9 || e.row.is_none() || e.interp == 0 {
+            continue;
+        }
+        let mut live = inputs.iter().filter(|v| v.row == e.row && v.usage != 0);
+        let Some(first) = live.next() else { continue };
+        let mode = first.interp;
+        if first.kind == 0
+            && first.comp == 9
+            && mode != 0
+            && live.all(|v| v.kind == 0 && v.comp == 9 && v.interp == mode)
+        {
+            inputs[i].interp = mode;
+        }
+    }
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
@@ -8376,6 +8398,9 @@ impl<'a> Lower<'a> {
         let blocks_and_phis = self.s.m.blocks_and_phis();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
+            if self.x.native.stage == HwStage::Ps {
+                match_unused_interpolation(&mut self.s.inputs);
+            }
             self.s.finish()
         };
         Ok(Lowered {
