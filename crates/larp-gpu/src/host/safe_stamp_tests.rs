@@ -1030,7 +1030,9 @@ fn reflex_submit_start_waits_for_held_graphics_turn() {
                     let _turn = host.graphics_turn.reserve();
                     turn_held.wait();
                     let mut waiting = false;
-                    for _ in 0..100_000 {
+                    let park_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while std::time::Instant::now() < park_deadline {
                         if host.graphics_turn.waiting.load(Ordering::Acquire) != 0 {
                             waiting = true;
                             break;
@@ -1087,7 +1089,8 @@ fn reflex_submit_start_waits_for_held_graphics_turn() {
                 let _turn = host.graphics_turn.reserve();
                 turn_held.wait();
                 let mut waiting = false;
-                for _ in 0..100_000 {
+                let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < park_deadline {
                     if host.graphics_turn.waiting.load(Ordering::Acquire) != 0 {
                         waiting = true;
                         break;

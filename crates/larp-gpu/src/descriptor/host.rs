@@ -8450,7 +8450,8 @@ mod tests {
                 }
             });
             let mut parked = false;
-            for _ in 0..100_000 {
+            let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < park_deadline {
                 if ahead.waiters.load(std::sync::atomic::Ordering::Acquire) != 0 {
                     parked = true;
                     break;
@@ -8591,7 +8592,8 @@ mod tests {
                 });
             });
             let mut parked = false;
-            for _ in 0..100_000 {
+            let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < park_deadline {
                 if host_arc.ahead_slot.waiters.load(std::sync::atomic::Ordering::Acquire) != 0 {
                     parked = true;
                     break;

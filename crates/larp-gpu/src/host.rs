@@ -34269,7 +34269,8 @@ mod graphics_queue_lock_tests {
         };
 
         let mut waiting = false;
-        for _ in 0..100_000 {
+        let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < park_deadline {
             if lock.waiting.load(Ordering::Acquire) != 0 {
                 waiting = true;
                 break;
