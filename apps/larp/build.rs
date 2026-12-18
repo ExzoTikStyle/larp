@@ -91,7 +91,8 @@ fn main() {
     }
     let built = replacements();
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    std::fs::write(out.join("shader-replacements.txt"), built.join("\n")).expect("write replacement filenames");
+    shader_sources::write_if_changed(&out.join("shader-replacements.txt"), built.join("\n").as_bytes())
+        .expect("write replacement filenames");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -204,6 +205,7 @@ fn compile(
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
     if !run.status.success() {
+        let _ = std::fs::remove_file(&part);
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
@@ -269,7 +271,8 @@ fn replacements() -> Vec<String> {
         }
     }
     files.sort();
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let mut publisher =
+        shader_sources::OutputPublisher::open(&repo, &out).unwrap_or_else(|e| panic!("{e}"));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
     // The compiler and build script are inputs like an include: an output older
@@ -278,9 +281,21 @@ fn replacements() -> Vec<String> {
         include = include.max(modified(&compiler));
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
+    struct VariantSpec<'a> {
+        path: &'a Path,
+        from: Option<std::time::SystemTime>,
+        to: PathBuf,
+        profile: &'static str,
+        heap_size: Option<u32>,
+        opt_flag: &'static str,
+        define: Option<&'static str>,
+    }
+
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
+    let mut expected_rel = std::collections::BTreeSet::new();
+    let mut sidecars: Vec<(&Path, PathBuf)> = Vec::new();
+    let mut variant_specs: Vec<VariantSpec<'_>> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -306,11 +321,10 @@ fn replacements() -> Vec<String> {
                 ));
                 continue;
             }
-            built.push(format!("{name}.{kind}"));
-            let to = out.join(format!("{name}.{kind}"));
-            if let Err(e) = shader_sources::sync_sidecar(path, &to) {
-                failed.push(e);
-            }
+            let file_name = format!("{name}.{kind}");
+            expected_rel.insert(PathBuf::from(&file_name));
+            built.push(file_name.clone());
+            sidecars.push((path.as_path(), out.join(file_name)));
             continue;
         }
         let from = modified(path);
@@ -359,13 +373,42 @@ fn replacements() -> Vec<String> {
         .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", Some(RT_COUNTS_DEFINE))))
         .collect();
         for (dir, heap_size, opt_flag, define) in variants {
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
-            }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
+            let rel_dir = dir
+                .strip_prefix(&out)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let dxil_name = format!("{name}.dxil");
+            expected_rel.insert(rel_dir.join(&dxil_name));
+            let to = dir.join(dxil_name);
+            variant_specs.push(VariantSpec {
+                path: path.as_path(),
+                from,
+                to,
+                profile,
+                heap_size,
+                opt_flag,
+                define,
+            });
         }
+    }
+    assert!(
+        failed.is_empty(),
+        "replacement shaders:\n{}",
+        failed.join("\n")
+    );
+    publisher
+        .prepare_targets(&expected_rel)
+        .unwrap_or_else(|e| panic!("{e}"));
+    for (from, to) in sidecars {
+        if let Err(e) = shader_sources::sync_sidecar(from, &to) {
+            failed.push(e);
+        }
+    }
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
+    for spec in variant_specs {
+        if modified(&spec.to).is_some_and(|made| Some(made) >= spec.from && Some(made) >= include) {
+            continue;
+        }
+        jobs.push((spec.path, spec.to, spec.profile, spec.heap_size, spec.opt_flag, spec.define));
     }
     if !jobs.is_empty() {
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
@@ -393,6 +436,20 @@ fn replacements() -> Vec<String> {
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
-    assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    assert!(
+        failed.is_empty(),
+        "replacement shaders:\n{}",
+        failed.join("\n")
+    );
+    let pruned = publisher
+        .commit(&expected_rel)
+        .unwrap_or_else(|e| panic!("{e}"));
+    if !pruned.is_empty() {
+        let listed: Vec<String> = pruned.iter().map(|p| p.display().to_string()).collect();
+        println!(
+            "cargo:warning=pruned stale replacement shader outputs: {}",
+            listed.join(", ")
+        );
+    }
     built
 }

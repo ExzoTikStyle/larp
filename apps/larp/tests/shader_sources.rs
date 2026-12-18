@@ -531,3 +531,463 @@ fn sync_sidecar_handles_concurrent_multi_file_batches() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn output_publisher_prunes_only_recorded_outputs_and_preserves_sentinels() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("larp-prune-outputs-{}-{nonce}", std::process::id()));
+    let root = base.join("out");
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Unowned files already present before any build manifest exists must never be deleted.
+    let pre_unowned = root.join("preexisting_unowned.dxil");
+    let sentinel = root.join("sentinel.txt");
+    let custom_dir_file = root.join("custom-notes").join("keep.txt");
+    let staging = root.join(".sync-tmp").join("staging.tmp");
+    std::fs::create_dir_all(custom_dir_file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
+    std::fs::write(&pre_unowned, b"preexisting").unwrap();
+    std::fs::write(&sentinel, b"do-not-delete").unwrap();
+    std::fs::write(&custom_dir_file, b"user-note").unwrap();
+    std::fs::write(&staging, b"in-flight").unwrap();
+
+    let kept_root_dxil = PathBuf::from("0123456789abcdef.compute.dxil");
+    let kept_root_iface = PathBuf::from("0123456789abcdef.compute.interface");
+    let kept_intel = PathBuf::from("intel").join("0123456789abcdef.compute.dxil");
+    let kept_intel_2m = PathBuf::from("intel")
+        .join("heap-2097152")
+        .join("0123456789abcdef.compute.dxil");
+    let stale = [
+        PathBuf::from("deadbeefdeadbeef.compute.dxil"),
+        PathBuf::from("deadbeefdeadbeef.compute.interface"),
+        PathBuf::from("deadbeefdeadbeef.compute.views"),
+        PathBuf::from("intel").join("deadbeefdeadbeef.compute.dxil"),
+        PathBuf::from("nvidia-od").join("191ecaed66eea3b1.compute.dxil"),
+        PathBuf::from("nvidia-od")
+            .join("heap-2097152")
+            .join("191ecaed66eea3b1.compute.dxil"),
+    ];
+
+    let mut v1_keep: BTreeSet<PathBuf> = [
+        kept_root_dxil.clone(),
+        kept_root_iface.clone(),
+        kept_intel.clone(),
+        kept_intel_2m.clone(),
+    ]
+    .into_iter()
+    .collect();
+    v1_keep.extend(stale.iter().cloned());
+
+    {
+        let mut pub1 = shader_sources::OutputPublisher::open(&base, &root).unwrap();
+        pub1.prepare_targets(&v1_keep).unwrap();
+        for rel in &v1_keep {
+            let p = root.join(rel);
+            std::fs::write(&p, b"v1-bytes").unwrap();
+        }
+        let removed1 = pub1.commit(&v1_keep).unwrap();
+        assert!(removed1.is_empty());
+    }
+    assert!(pre_unowned.is_file());
+    assert!(sentinel.is_file());
+    assert!(custom_dir_file.is_file());
+
+    let kept_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(&kept_root_dxil))
+        .unwrap()
+        .set_modified(kept_mtime)
+        .unwrap();
+
+    // v2 drops all `stale` entries. Only previously recorded `stale` files should be pruned.
+    let v2_keep: BTreeSet<PathBuf> = [
+        kept_root_dxil.clone(),
+        kept_root_iface.clone(),
+        kept_intel.clone(),
+        kept_intel_2m.clone(),
+    ]
+    .into_iter()
+    .collect();
+    let mut removed2 = {
+        let mut pub2 = shader_sources::OutputPublisher::open(&base, &root).unwrap();
+        pub2.prepare_targets(&v2_keep).unwrap();
+        pub2.commit(&v2_keep).unwrap()
+    };
+    removed2.sort();
+
+    let mut expected_removed = stale.to_vec();
+    expected_removed.sort();
+    assert_eq!(removed2, expected_removed);
+
+    for rel in &v2_keep {
+        assert_eq!(std::fs::read(root.join(rel)).unwrap(), b"v1-bytes");
+    }
+    assert_eq!(
+        std::fs::metadata(root.join(&kept_root_dxil))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        kept_mtime
+    );
+    assert_eq!(std::fs::read(&pre_unowned).unwrap(), b"preexisting");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do-not-delete");
+    assert_eq!(std::fs::read(&custom_dir_file).unwrap(), b"user-note");
+    assert!(
+        staging.is_file(),
+        ".sync-tmp must not be touched by pruning"
+    );
+    assert!(
+        !root.join("nvidia-od").exists(),
+        "empty stale variant subdirs must be removed"
+    );
+    for rel in &stale {
+        assert!(
+            !root.join(rel).exists(),
+            "stale recorded output {} must be pruned",
+            rel.display()
+        );
+    }
+
+    // Corrupted or foreign manifest header is refused rather than guessing what to delete.
+    let manifest = root.join(".build-state").join("generated-manifest");
+    std::fs::write(&manifest, b"foreign-file\ndeadbeefdeadbeef.compute.dxil\n").unwrap();
+    assert!(shader_sources::OutputPublisher::open(&base, &root).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn create_dir_redirect(link: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map_err(|e| format!("mklink /J failed to start: {e}"))?;
+        if !status.status.success() {
+            return Err(format!(
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).map_err(|e| format!("symlink failed: {e}"))
+    }
+}
+
+#[test]
+fn output_publisher_rejects_redirected_roots_and_link_traversal() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("larp-redirect-test-{}-{nonce}", std::process::id()));
+    let victim = base.join("victim");
+    let victim_state = victim.join(".build-state");
+    std::fs::create_dir_all(&victim_state).unwrap();
+    let victim_dxil = victim.join("0123456789abcdef.compute.dxil");
+    let victim_sentinel = victim.join("sentinel.txt");
+    let victim_manifest = victim_state.join("generated-manifest");
+    std::fs::write(&victim_dxil, b"victim-dxil").unwrap();
+    std::fs::write(&victim_sentinel, b"victim-sentinel").unwrap();
+    std::fs::write(
+        &victim_manifest,
+        b"# larp-shader-replace-manifest-v1\n0123456789abcdef.compute.dxil\n",
+    )
+    .unwrap();
+
+    // 1. Redirected output root directly to victim.
+    let redirected_root = base.join("redirected_out");
+    create_dir_redirect(&redirected_root, &victim).expect("create redirected output root");
+    let err_root = shader_sources::OutputPublisher::open(&base, &redirected_root)
+        .err()
+        .unwrap();
+    assert!(
+        err_root.contains("symlink")
+            || err_root.contains("junction")
+            || err_root.contains("reparse"),
+        "unexpected error: {err_root}"
+    );
+
+    // 2. Redirected ancestor directory above output root.
+    let redirected_parent = base.join("redirected_parent");
+    create_dir_redirect(&redirected_parent, &victim).expect("create redirected ancestor");
+    assert!(
+        shader_sources::OutputPublisher::open(&base, &redirected_parent.join("nested").join("out"))
+            .is_err()
+    );
+
+    // 3. Output root outside expected base or escaping via `..`.
+    assert!(shader_sources::OutputPublisher::open(&base.join("sandbox"), &victim).is_err());
+    assert!(
+        shader_sources::OutputPublisher::open(
+            &base,
+            &base.join("sandbox").join("..").join("victim")
+        )
+        .is_err()
+    );
+
+    // 4. Redirected variant subdirectory inside a valid output root.
+    let real_out = base.join("real_out");
+    std::fs::create_dir_all(&real_out).unwrap();
+    create_dir_redirect(&real_out.join("intel"), &victim)
+        .expect("create redirected variant subdir");
+    let keep: BTreeSet<PathBuf> = [PathBuf::from("intel").join("0123456789abcdef.compute.dxil")]
+        .into_iter()
+        .collect();
+    {
+        let pub_real = shader_sources::OutputPublisher::open(&base, &real_out).unwrap();
+        let err_sub = pub_real.prepare_targets(&keep).unwrap_err();
+        assert!(
+            err_sub.contains("symlink")
+                || err_sub.contains("junction")
+                || err_sub.contains("reparse"),
+            "unexpected subpath error: {err_sub}"
+        );
+    }
+
+    // 5. Redirected `.build-state` inside an otherwise real output root.
+    let link_state_out = base.join("link_state_out");
+    std::fs::create_dir_all(&link_state_out).unwrap();
+    create_dir_redirect(&link_state_out.join(".build-state"), &victim_state)
+        .expect("create redirected .build-state");
+    assert!(shader_sources::OutputPublisher::open(&base, &link_state_out).is_err());
+
+    // 6. Redirected `.sync-tmp` inside an otherwise real output root.
+    let link_staging_out = base.join("link_staging_out");
+    std::fs::create_dir_all(&link_staging_out).unwrap();
+    create_dir_redirect(&link_staging_out.join(".sync-tmp"), &victim)
+        .expect("create redirected .sync-tmp");
+    assert!(shader_sources::OutputPublisher::open(&base, &link_staging_out).is_err());
+
+    // Victim directory contents must remain completely untouched across every rejected attempt.
+    assert_eq!(std::fs::read(&victim_dxil).unwrap(), b"victim-dxil");
+    assert_eq!(std::fs::read(&victim_sentinel).unwrap(), b"victim-sentinel");
+    assert_eq!(
+        std::fs::read_to_string(&victim_manifest).unwrap(),
+        "# larp-shader-replace-manifest-v1\n0123456789abcdef.compute.dxil\n"
+    );
+
+    let _ = std::fs::remove_dir(&redirected_root);
+    let _ = std::fs::remove_dir(&redirected_parent);
+    let _ = std::fs::remove_dir(real_out.join("intel"));
+    let _ = std::fs::remove_dir(link_state_out.join(".build-state"));
+    let _ = std::fs::remove_dir(link_staging_out.join(".sync-tmp"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn output_publisher_preserves_prior_outputs_and_manifest_on_failed_compile() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "larp-failed-compile-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let root = base.join("out");
+
+    let a_dxil = PathBuf::from("0123456789abcdef.compute.dxil");
+    let b_dxil = PathBuf::from("deadbeefdeadbeef.compute.dxil");
+    let a_iface = PathBuf::from("0123456789abcdef.compute.interface");
+    let v1_keep: BTreeSet<PathBuf> = [a_dxil.clone(), b_dxil.clone(), a_iface.clone()]
+        .into_iter()
+        .collect();
+
+    let manifest_path = {
+        let mut p1 = shader_sources::OutputPublisher::open(&base, &root).unwrap();
+        p1.prepare_targets(&v1_keep).unwrap();
+        std::fs::write(root.join(&a_dxil), b"a-v1").unwrap();
+        std::fs::write(root.join(&b_dxil), b"b-v1").unwrap();
+        std::fs::write(root.join(&a_iface), b"iface-v1").unwrap();
+        p1.commit(&v1_keep).unwrap();
+        p1.manifest_path().to_path_buf()
+    };
+    let sentinel = root.join("sentinel.txt");
+    std::fs::write(&sentinel, b"keep-me").unwrap();
+    let v1_manifest_bytes = std::fs::read(&manifest_path).unwrap();
+
+    // v2 drops `b_dxil` and intends to rebuild `a_dxil`, but compilation fails before commit.
+    let v2_keep: BTreeSet<PathBuf> = [a_dxil.clone(), a_iface.clone()].into_iter().collect();
+    let failed_result: Result<(), String> = (|| {
+        let p2 = shader_sources::OutputPublisher::open(&base, &root)?;
+        p2.prepare_targets(&v2_keep)?;
+        Err("injected dxc compile error".to_owned())
+    })();
+    assert!(failed_result.is_err());
+
+    // Prior outputs (including stale `b_dxil`), sentinel, and manifest must remain intact.
+    assert_eq!(std::fs::read(root.join(&a_dxil)).unwrap(), b"a-v1");
+    assert_eq!(std::fs::read(root.join(&b_dxil)).unwrap(), b"b-v1");
+    assert_eq!(std::fs::read(root.join(&a_iface)).unwrap(), b"iface-v1");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep-me");
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), v1_manifest_bytes);
+
+    // Subsequent successful build commits v2 and prunes `b_dxil`.
+    {
+        let mut p3 = shader_sources::OutputPublisher::open(&base, &root).unwrap();
+        p3.prepare_targets(&v2_keep).unwrap();
+        std::fs::write(root.join(&a_dxil), b"a-v2").unwrap();
+        let pruned = p3.commit(&v2_keep).unwrap();
+        assert_eq!(pruned, vec![b_dxil.clone()]);
+    }
+    assert_eq!(std::fs::read(root.join(&a_dxil)).unwrap(), b"a-v2");
+    assert!(!root.join(&b_dxil).exists());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep-me");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn output_publisher_serializes_concurrent_publishers() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
+    use std::time::SystemTime;
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "larp-concurrent-pub-{}-{nonce}",
+        std::process::id()
+    ));
+    let root = base.join("out");
+    std::fs::create_dir_all(&root).unwrap();
+    let sentinel = root.join("sentinel.txt");
+    std::fs::write(&sentinel, b"shared-sentinel").unwrap();
+
+    const WORKERS: usize = 6;
+    let barrier = Barrier::new(WORKERS);
+    let in_flight = AtomicUsize::new(0);
+    let last_winner = Mutex::new(None::<usize>);
+
+    let (base_ref, root_ref, barrier_ref, in_flight_ref, last_winner_ref) =
+        (&base, &root, &barrier, &in_flight, &last_winner);
+    let outcomes: Vec<Result<(), String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..WORKERS)
+            .map(|id| {
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    let mut publisher = shader_sources::OutputPublisher::open(base_ref, root_ref)?;
+                    assert_eq!(
+                        in_flight_ref.fetch_add(1, Ordering::SeqCst),
+                        0,
+                        "concurrent publishers overlapped inside critical section"
+                    );
+                    let common = PathBuf::from("0123456789abcdef.compute.dxil");
+                    let specific = if id % 2 == 0 {
+                        PathBuf::from("intel").join("aaaaaaaaaaaaaaaa.compute.dxil")
+                    } else {
+                        PathBuf::from("nvidia-od").join("bbbbbbbbbbbbbbbb.compute.dxil")
+                    };
+                    let keep: BTreeSet<PathBuf> =
+                        [common.clone(), specific.clone()].into_iter().collect();
+                    publisher.prepare_targets(&keep)?;
+                    std::fs::write(root_ref.join(&common), format!("common-{id}"))
+                        .map_err(|e| e.to_string())?;
+                    std::fs::write(root_ref.join(&specific), format!("specific-{id}"))
+                        .map_err(|e| e.to_string())?;
+                    let _ = publisher.commit(&keep)?;
+                    *last_winner_ref.lock().unwrap() = Some(id);
+                    in_flight_ref.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for outcome in outcomes {
+        outcome.unwrap_or_else(|e| panic!("concurrent publisher failed: {e}"));
+    }
+    let winner = last_winner
+        .into_inner()
+        .unwrap()
+        .expect("at least one publisher committed");
+    let expected_common =
+        std::fs::read_to_string(root.join("0123456789abcdef.compute.dxil")).unwrap();
+    assert_eq!(expected_common, format!("common-{winner}"));
+    if winner % 2 == 0 {
+        assert_eq!(
+            std::fs::read_to_string(root.join("intel").join("aaaaaaaaaaaaaaaa.compute.dxil"))
+                .unwrap(),
+            format!("specific-{winner}")
+        );
+        assert!(
+            !root.join("nvidia-od").exists(),
+            "stale odd variant dir should be pruned"
+        );
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(root.join("nvidia-od").join("bbbbbbbbbbbbbbbb.compute.dxil"))
+                .unwrap(),
+            format!("specific-{winner}")
+        );
+        assert!(
+            !root.join("intel").exists(),
+            "stale even variant dir should be pruned"
+        );
+    }
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"shared-sentinel");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn write_if_changed_skips_matching_bytes_and_updates_stale() {
+    use std::time::{Duration, SystemTime};
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-write-changed-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let dst = root.join("shader-replacements.txt");
+
+    assert!(shader_sources::write_if_changed(&dst, b"aaa\nbbb").unwrap());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"aaa\nbbb");
+
+    let fixed_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&dst)
+        .unwrap()
+        .set_modified(fixed_mtime)
+        .unwrap();
+    assert!(!shader_sources::write_if_changed(&dst, b"aaa\nbbb").unwrap());
+    assert_eq!(std::fs::metadata(&dst).unwrap().modified().unwrap(), fixed_mtime);
+
+    assert!(shader_sources::write_if_changed(&dst, b"bbb").unwrap());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"bbb");
+    assert!(!root.join(".sync-tmp").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
