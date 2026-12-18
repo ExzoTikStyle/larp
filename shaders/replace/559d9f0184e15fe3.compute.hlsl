@@ -2092,6 +2092,7 @@ void comp_main()
             heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5364, _5365)] = asfloat(_5613).xxxx;
         }
     }
+    GroupMemoryBarrierWithGroupSync();
     uint _5692 = _67[0u];
     if (!(256u > _5692))
     {

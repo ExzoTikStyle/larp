@@ -5768,6 +5768,7 @@ void comp_main()
         }
         float _19571 = float(_19166);
         uint _19576 = min((((_118 + 576u) >> 5u) << 2u), 2147483584u);
+        GroupMemoryBarrierWithGroupSync();
         uint _19578 = (_19174 + 2080u) >> 2u;
         precise float _19581 = 0.0039215688593685626983642578125f * _19571;
         uint _19588 = min((((_118 + 608u) >> 5u) << 2u), 2147483584u);

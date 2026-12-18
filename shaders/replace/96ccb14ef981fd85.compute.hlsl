@@ -7301,6 +7301,7 @@ void comp_main()
         }
         uint _22644 = min((((_118 + 576u) >> 5u) << 2u), 2147483584u);
         uint _22649 = min((((_118 + 608u) >> 5u) << 2u), 2147483584u);
+        GroupMemoryBarrierWithGroupSync();
         uint _22651 = (_22213 + 2112u) >> 2u;
         uint _22994;
         uint _22654 = 0u;

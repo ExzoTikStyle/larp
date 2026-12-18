@@ -4455,6 +4455,7 @@ void comp_main()
         uint _17887 = min((((_108 + 608u) >> 5u) << 2u), 2147483584u);
         precise float _17888 = 0.5f + float(_17483);
         uint _17890 = uint(_17888);
+        GroupMemoryBarrierWithGroupSync();
         uint _17895 = 4294967040u + _79[512u];
         bool _17901 = (255u < _79[512u]) ? (!(_826 > _17895)) : true;
         if (!_17901)
