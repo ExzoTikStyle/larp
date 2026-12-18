@@ -1,5 +1,7 @@
 //! Shared plumbing for every larp crate and tool.
 //!
+//! * [`agility`]: Direct3D 12 runtimes, the Agility SDK's and Windows' own,
+//!   and the one a test program that makes devices runs on.
 //! * [`commit`]: Windows' commit limit: refusals recorded for the crash
 //!   report, and the messages that say them.
 //! * [`config`]: where the user's files live (never inside the repository).
@@ -11,6 +13,7 @@
 //! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 //! * [`wine`]: whether the process runs under Wine.
 
+pub mod agility;
 pub mod commit;
 pub mod config;
 pub mod i18n;

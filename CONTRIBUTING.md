@@ -19,6 +19,18 @@ On Windows, verify with both the GNU and MSVC 1.100 toolchains when the change's
 
 If a change touches GPU cache paths, also run `cargo test -p larp-gpu legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` to preserve the adapter, driver, and PIX scoping required by PR #376.
 
+### GPU tests and the Agility SDK
+
+The GPU tests that need Shader Model 6.6, in `larp-gpu` and `larp-shader`, run on Windows' own Direct3D 12 runtime when it has Shader Model 6.6 (Windows 11 does). Windows 10's runtime does not. There, an MSVC test build loads an Agility SDK runtime from `D3D12\` beside the test program, as `larp.exe` does from `bin\D3D12\`. That folder is:
+
+- `target\debug\deps\D3D12\` for a debug build;
+- `target\release\deps\D3D12\` with `--release`;
+- the same under `CARGO_TARGET_DIR`, if you set it.
+
+Put `D3D12Core.dll` and `d3d12SDKLayers.dll` there. Use Agility SDK 1.600 or newer; the tests take an older runtime, or a file whose exported SDK version and file version disagree, for none. Take them from a larp release's `bin\D3D12\`, or from `build\native\bin\x64\` of the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2). Without a supported runtime, those tests skip and print the folder the files go in. `cargo clean` deletes the folder.
+
+The Agility SDK has no WARP of its own, so on Windows 10 the tests skip their WARP runs.
+
 ## Becoming a Triage or Subsystem Maintainer
 Active contributors with a track record of clean, well-tested PRs or accurate log triage may be invited to:
 1. **Triage role:** label issues, request missing `zip-logs`, close verified duplicates.

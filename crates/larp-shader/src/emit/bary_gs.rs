@@ -1136,6 +1136,9 @@ mod tests {
         /// and none reads as zero.
         #[test]
         fn emulated_barycentrics_read_what_native_ones_do() {
+            if larp_core::agility::tests_lack_shader_model_6_6() {
+                return;
+            }
             let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let want = expected();
             let mut ran = 0;

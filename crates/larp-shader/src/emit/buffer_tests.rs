@@ -13,6 +13,10 @@
 //! On Windows, synthetic console programs are translated and run on the
 //! host GPU and on WARP, their results compared bit for bit.
 
+// The test program's Agility SDK exports: here, not in lib.rs, which
+// feeds the translator's cache key (`crate::sources`).
+larp_core::agility_for_tests!();
+
 /// `(Q, r)`: `Q = floor(a * 2^32 / d)` as the translation computes it in
 /// 32 bits, `d = 2^w - 1`, and the remainder of `a * (2^32 mod d)` by `d`.
 fn quotient(a: u32, w: u32) -> (u32, u32) {
@@ -2054,6 +2058,9 @@ pub(super) mod gpu {
 
     #[test]
     fn execz_scalar_and_group_barrier_readback() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for width in [32, 64] {
             let hosts = wave_hosts(width);
@@ -4052,6 +4059,9 @@ pub(super) mod gpu {
     /// Runs on both hardware D3D12 and WARP, checking exact expected View A / View B contents.
     #[test]
     fn uniform_join_matches_widened_fallback_bit_for_bit_on_gpu_and_warp() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
         let body = [
             // Copy initial View A descriptor s[8:11] -> s[12:15] (by loading View A into s[12:15])
@@ -7647,6 +7657,9 @@ pub(super) mod gpu {
     /// `SLOT_STRIDES` strides and `VIEW_INTEGER` bit patterns on both arms on
     /// hardware D3D12 and WARP.
     fn assert_scalar_composite_both_arms(use_phi: bool) {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         use super::super::{VIEW_INTEGER, VIEW_SIGNED};
         let label = if use_phi { "Phi" } else { "Select" };
         let build = |elem: u32, access: [u32; 2], out: [u32; 2]| {
@@ -8019,6 +8032,9 @@ pub(super) mod gpu {
     /// D3D12 and WARP.
     #[test]
     fn resource_heap_view_through_loop_header_phi_patches_back_edge() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let typed_shader = build_loop_header_phi_cs(0x81);
         let indexed_shader = build_loop_header_phi_cs(0x0C);
         let typed_cases: &[([u32; 2], u32, u32)] = &[
@@ -8399,6 +8415,9 @@ pub(super) mod gpu {
     /// descriptor stride and kind on hardware and WARP.
     #[test]
     fn resource_heap_view_through_lane_phi_uses_each_lanes_stride_and_kind() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let typed_cases: &[([u32; 2], u32, u32)] = &[
             ([1, 2], 0xBEEF_1234, 0x4000_3C00), // 4B R16G16_UINT vs 8B R16G16B16A16_FLOAT
             ([2, 1], 0x4000_3C00, 0xBEEF_1234),
@@ -8852,6 +8871,9 @@ pub(super) mod gpu {
     /// `slot_word`, so heap lanes are not asserted against a conflicting stride.)
     #[test]
     fn mixed_heap_and_table_views_omit_slot_strides_and_keep_table_stride() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         for use_phi in [false, true] {
             let kind = if use_phi { "Phi" } else { "Select" };
             let indexed = build_mixed_heap_table_scalar_cs(0x0C, use_phi, true);

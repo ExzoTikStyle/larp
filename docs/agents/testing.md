@@ -51,6 +51,8 @@ A test that needs a GPU skips with a log line when there is no device, or a soft
 
 Accepted: `let Some(host) = host_if_initialized() else { return };` with a message saying why.
 
+A test that needs Shader Model 6.6 first returns if `larp_core::agility::tests_lack_shader_model_6_6()` says so. On Windows 10 with no Agility SDK 1.600-or-newer runtime beside the test program, no device of that program has it ([CONTRIBUTING.md](../../CONTRIBUTING.md#gpu-tests-and-the-agility-sdk)). A crate whose tests make such devices calls `larp_core::agility_for_tests!()` once, in its root or in a test-only module, and delay-loads `d3d12.dll` from its `build.rs` (`crates/larp-shader/build.rs`). Keep both out of files in `larp_shader::sources()`: they are the translator's cache key, and an edit there translates every shader again. larp-shader calls the macro in `emit/buffer_tests.rs`. The device test in `emit/fp16_probe.rs` has no guard yet, and on Windows 10 it fails even with the runtime: WARP there has no SM 6.6. Its guard waits for the next change that has to edit that file anyway.
+
 Rejected: an `.expect("a GPU")` inside a callback the test installs, run on a machine with none: the abort takes every later test with it.
 
 ## Negative tests, consumers and test seams

@@ -479,6 +479,9 @@ fn adapter_name(host: &Host) -> String {
 #[test]
 #[ignore = "requires a D3D12 device with Shader Model 6.6"]
 fn shader_page_boundaries_dispatch() {
+    if larp_core::agility::tests_lack_shader_model_6_6() {
+        return;
+    }
     let host = Host::new().unwrap();
     eprintln!("D3D12 adapter: {}", adapter_name(&host));
     let translate = |input: &[u8]| larp_shader::emit::translate(input).unwrap();

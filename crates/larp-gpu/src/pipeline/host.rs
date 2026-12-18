@@ -2270,6 +2270,9 @@ mod replacement_fallback_tests {
 
     #[test]
     fn refused_replacement_falls_back_to_translated_stage_on_healthy_device() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {

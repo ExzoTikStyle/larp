@@ -3,6 +3,12 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // The tests pick their Direct3D 12 runtime before Windows loads it
+        // (`larp_core::agility_for_tests`).
+        println!("cargo:rustc-link-arg=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg=delayimp.lib");
+    }
     // The directory line covers files added or removed; these name the files
     // compiled below and the header both of them include, so an edit of one
     // reruns the build even where a directory timestamp would not.

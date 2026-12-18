@@ -273,3 +273,6 @@ pub fn host_is_uma() -> bool {
 }
 
 pub mod hud_layout;
+
+#[cfg(test)]
+larp_core::agility_for_tests!();
