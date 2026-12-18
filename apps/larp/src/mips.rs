@@ -63,8 +63,8 @@
 //! bits 0-2, one more when the class key is 0x10000000 or above); a count of
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
@@ -513,11 +513,98 @@ fn wait_before_abort(removed: bool) -> Option<std::time::Duration> {
 /// [`wait_before_abort`]'s wait after a device removal.
 const REMOVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+fn init_entries<V>() -> Mutex<HashMap<u64, V>> {
+    Mutex::new(HashMap::new())
+}
+
+/// Mutex-guarded handle table paired with an atomic entry count so callers skip
+/// locking when no handles are tracked.
+///
+/// Protocol: every insertion/removal mutates the map and publishes `len` (`Release`)
+/// while holding `entries`, before returning the handle or dropping the lock.
+/// Callers reading `len` (`Acquire`) after a handle handoff therefore cannot
+/// observe `0` while that handle remains live in the map (no thread stores `0`
+/// while at least one entry is present). `contains_with` is a diagnostic-only
+/// point-in-time snapshot check for [`readback_once`]'s one-time warning.
+struct TrackedHandles<V> {
+    len: AtomicUsize,
+    entries: LazyLock<Mutex<HashMap<u64, V>>>,
+}
+
+impl<V> TrackedHandles<V> {
+    const fn new() -> Self {
+        Self {
+            len: AtomicUsize::new(0),
+            entries: LazyLock::new(init_entries::<V>),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        // Acquire: pairs with the Release store after insertion/removal under `entries`.
+        self.len.load(Ordering::Acquire) == 0
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        // Acquire: pairs with the Release store after insertion/removal under `entries`.
+        self.len.load(Ordering::Acquire)
+    }
+
+    fn insert(&self, handle: u64, value: V) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_len = entries.len();
+        entries.insert(handle, value);
+        let new_len = entries.len();
+        if new_len != prev_len {
+            // Release: pairs with the Acquire load in `is_empty` so readers after handle publication see > 0.
+            self.len.store(new_len, Ordering::Release);
+        }
+    }
+
+    fn remove(&self, handle: u64) -> Option<V> {
+        self.remove_with(handle, |m| m.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn remove_with<'a>(
+        &'a self,
+        handle: u64,
+        lock: impl FnOnce(&'a Mutex<HashMap<u64, V>>) -> std::sync::MutexGuard<'a, HashMap<u64, V>>,
+    ) -> Option<V> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut entries = lock(&self.entries);
+        let prev_len = entries.len();
+        let removed = entries.remove(&handle);
+        let new_len = entries.len();
+        if new_len != prev_len {
+            // Release: pairs with the Acquire load in `is_empty` after map removal.
+            self.len.store(new_len, Ordering::Release);
+        }
+        removed
+    }
+
+    fn contains(&self, handle: u64) -> bool {
+        self.contains_with(handle, |m| m.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn contains_with<'a>(
+        &'a self,
+        handle: u64,
+        lock: impl FnOnce(&'a Mutex<HashMap<u64, V>>) -> std::sync::MutexGuard<'a, HashMap<u64, V>>,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        lock(&self.entries).contains_key(&handle)
+    }
+}
+
 /// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SMALL: TrackedHandles<u32> = TrackedHandles::new();
 
 /// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CPU_READ: TrackedHandles<()> = TrackedHandles::new();
 
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
@@ -561,7 +648,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
     };
     let handle = layer::hand_out(&range);
     if cpu_read {
-        CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
+        CPU_READ.insert(handle, ());
     }
     handle
 }
@@ -571,7 +658,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
 fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> u64 {
     let handle = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
     if small(size) {
-        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, size);
+        SMALL.insert(handle, size);
         *counter = counter.wrapping_add(size as i32);
     }
     handle
@@ -581,12 +668,21 @@ fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, h
 /// (rounded) bytes: the bytes it was counted at if it is small, None if
 /// not.
 fn release_whole(handle: u64, size: u32) -> Option<u32> {
+    release_whole_in(handle, size, &SMALL, &CPU_READ)
+}
+
+fn release_whole_in(
+    handle: u64,
+    size: u32,
+    small_handles: &TrackedHandles<u32>,
+    cpu_read_handles: &TrackedHandles<()>,
+) -> Option<u32> {
     if !layer::is_handle(handle) {
         warn(Warn::NotHandle, || format!("a whole range given back is no handle ({handle:#x})"));
         return None;
     }
-    let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    let counted = small_handles.remove(handle);
+    cpu_read_handles.remove(handle);
     layer::release(handle);
     match counted {
         Some(bytes) if bytes != size => {
@@ -604,11 +700,15 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
 
 /// Releases an in-place handle.
 fn release_in_place(handle: u64) {
+    release_in_place_in(handle, &CPU_READ);
+}
+
+fn release_in_place_in(handle: u64, cpu_read_handles: &TrackedHandles<()>) {
     if !layer::is_handle(handle) {
         warn(Warn::NotHandle, || format!("an in-place range given back is no handle ({handle:#x})"));
         return;
     }
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    cpu_read_handles.remove(handle);
     layer::release(handle);
 }
 
@@ -1530,7 +1630,7 @@ extern "system" fn readback_once() -> u64 {
             warn(Warn::Reader, || format!("the CPU reader's texture's memory is no handle ({handle:#x})"));
             return 0;
         }
-        if !CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle) {
+        if !CPU_READ.contains(handle) {
             warn(Warn::Reader, || format!("the CPU reader's texture's handle {handle:#x} was not handed out for it"));
         }
         let Some(image) = layer::cpu_image(handle) else {
@@ -2784,4 +2884,461 @@ mod row_tests {
         layer::field_names(handle, false);
         assert_eq!(&*recovered, bytes.as_slice());
     }
+}
+
+#[cfg(test)]
+mod handle_table_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn test_range(kind: Kind, size: u64, cpu_read: bool) -> Range {
+        Range {
+            kind,
+            texinfo: 0x1234_5670,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size,
+            cpu_read,
+            shifted: false,
+            content: Some(layer::Content { path: 0xDEAD_BEEF, index: 7 }),
+        }
+    }
+
+    #[test]
+    fn empty_fast_path_skips_mutex_when_count_is_zero_and_reenters_after_drain() {
+        let small_handles = TrackedHandles::<u32>::new();
+        let cpu_read_handles = TrackedHandles::<()>::new();
+
+        assert!(small_handles.is_empty());
+        assert_eq!(small_handles.len(), 0);
+        assert!(!cpu_read_handles.contains_with(0x100, |_| {
+            panic!("empty CPU_READ fast path must not lock mutex")
+        }));
+        assert_eq!(
+            small_handles.remove_with(0x100, |_| panic!("empty SMALL fast path must not lock mutex")),
+            None
+        );
+        assert_eq!(
+            cpu_read_handles.remove_with(0x100, |_| panic!("empty CPU_READ fast path must not lock mutex")),
+            None
+        );
+
+        small_handles.insert(0x101, 0x3000);
+        small_handles.insert(0x102, 0x5000);
+        cpu_read_handles.insert(0x201, ());
+        assert_eq!(small_handles.len(), 2);
+        assert_eq!(cpu_read_handles.len(), 1);
+
+        let small_locks = std::cell::Cell::new(0usize);
+        // Non-empty decoy miss locks and leaves count unchanged.
+        assert_eq!(
+            small_handles.remove_with(0x999, |m| {
+                small_locks.set(small_locks.get() + 1);
+                m.lock().unwrap_or_else(|e| e.into_inner())
+            }),
+            None
+        );
+        assert_eq!(small_locks.get(), 1);
+        assert_eq!(small_handles.len(), 2);
+
+        // Exact removals update count accurately down to 0.
+        assert_eq!(
+            small_handles.remove_with(0x101, |m| {
+                small_locks.set(small_locks.get() + 1);
+                m.lock().unwrap_or_else(|e| e.into_inner())
+            }),
+            Some(0x3000)
+        );
+        assert_eq!(small_locks.get(), 2);
+        assert_eq!(small_handles.len(), 1);
+        assert_eq!(
+            small_handles.remove_with(0x102, |m| {
+                small_locks.set(small_locks.get() + 1);
+                m.lock().unwrap_or_else(|e| e.into_inner())
+            }),
+            Some(0x5000)
+        );
+        assert_eq!(small_locks.get(), 3);
+        assert_eq!(small_handles.len(), 0);
+        assert!(small_handles.is_empty());
+
+        // Once drained back to 0, empty fast path skips locking again.
+        assert_eq!(
+            small_handles.remove_with(0x101, |_| panic!("drained SMALL fast path must not lock mutex")),
+            None
+        );
+
+        let mut cpu_locks = 0usize;
+        assert!(cpu_read_handles.contains_with(0x201, |m| {
+            cpu_locks += 1;
+            m.lock().unwrap_or_else(|e| e.into_inner())
+        }));
+        assert_eq!(cpu_locks, 1);
+        assert_eq!(
+            cpu_read_handles.remove_with(0x201, |m| {
+                cpu_locks += 1;
+                m.lock().unwrap_or_else(|e| e.into_inner())
+            }),
+            Some(())
+        );
+        assert_eq!(cpu_locks, 2);
+        assert_eq!(cpu_read_handles.len(), 0);
+        assert!(!cpu_read_handles.contains_with(0x201, |_| {
+            panic!("drained CPU_READ contains fast path must not lock mutex")
+        }));
+    }
+
+    #[test]
+    fn release_whole_and_in_place_remove_exact_entries_and_release_handles() {
+        let small_handles = TrackedHandles::<u32>::new();
+        let cpu_read_handles = TrackedHandles::<()>::new();
+
+        // Non-handle returns None without panicking or touching tables.
+        assert_eq!(release_whole_in(0, 0x3000, &small_handles, &cpu_read_handles), None);
+        release_in_place_in(0, &cpu_read_handles);
+
+        // Large whole range + CPU_READ=false: both tables remain empty (fast path).
+        let h_large = layer::hand_out(&test_range(Kind::Whole, 0x1_0000, false));
+        assert!(layer::is_handle(h_large));
+        assert_eq!(release_whole_in(h_large, 0x1_0000, &small_handles, &cpu_read_handles), None);
+        assert!(small_handles.is_empty());
+        assert!(cpu_read_handles.is_empty());
+
+        // Small whole range + CPU_READ=true: exact small bytes returned and both tables drained.
+        let h_small = layer::hand_out(&test_range(Kind::Whole, 0x4000, true));
+        small_handles.insert(h_small, 0x4000);
+        cpu_read_handles.insert(h_small, ());
+        assert_eq!(release_whole_in(h_small, 0x4000, &small_handles, &cpu_read_handles), Some(0x4000));
+        assert_eq!(small_handles.len(), 0);
+        assert_eq!(cpu_read_handles.len(), 0);
+
+        // Small whole range where counted size differs from requested size returns counted bytes.
+        let h_mismatch = layer::hand_out(&test_range(Kind::Whole, 0x4000, false));
+        small_handles.insert(h_mismatch, 0x3000);
+        assert_eq!(release_whole_in(h_mismatch, 0x4000, &small_handles, &cpu_read_handles), Some(0x3000));
+        assert_eq!(small_handles.len(), 0);
+
+        // In-place range with CPU_READ=true removes CPU_READ entry and releases handle.
+        let h_in_place = layer::hand_out(&test_range(Kind::InPlace, 0x2_0000, true));
+        cpu_read_handles.insert(h_in_place, ());
+        assert!(cpu_read_handles.contains(h_in_place));
+        release_in_place_in(h_in_place, &cpu_read_handles);
+        assert_eq!(cpu_read_handles.len(), 0);
+    }
+
+    #[test]
+    fn concurrent_insert_and_release_never_misses_published_entry() {
+        use std::sync::Arc;
+        let table = Arc::new(TrackedHandles::<u32>::new());
+        let (tx, rx) = mpsc::channel::<Option<(u64, u32)>>();
+        let prod_table = Arc::clone(&table);
+        let producer = std::thread::spawn(move || {
+            for i in 1..=2000u64 {
+                let size = ((i % 15) as u32 + 1) * 4096;
+                prod_table.insert(i, size);
+                tx.send(Some((i, size))).unwrap();
+            }
+            tx.send(None).unwrap();
+        });
+
+        let churn_table = Arc::clone(&table);
+        let churner = std::thread::spawn(move || {
+            for j in 10_000..12_000u64 {
+                churn_table.insert(j, 4096);
+                assert_eq!(churn_table.remove(j), Some(4096));
+            }
+        });
+
+        let mut removed = 0usize;
+        let mut decoy = 100_000u64;
+        while let Some((handle, expected_size)) = rx.recv().unwrap() {
+            // Interleave decoy removals alongside exact published handle removals.
+            assert_eq!(table.remove(decoy), None);
+            decoy += 1;
+            assert_eq!(
+                table.remove(handle),
+                Some(expected_size),
+                "published handle {handle} must never be skipped by empty fast path"
+            );
+            removed += 1;
+        }
+        producer.join().unwrap();
+        churner.join().unwrap();
+        assert_eq!(removed, 2000);
+        assert_eq!(table.len(), 0);
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn empty_to_nonempty_publication_and_drain_visibility() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        // Sequential 0 -> 1 -> 0 transitions and 1 -> 1 overwrite.
+        let seq = TrackedHandles::<u32>::new();
+        assert!(seq.is_empty());
+        seq.insert(11, 0x3000);
+        assert!(!seq.is_empty());
+        assert_eq!(seq.len(), 1);
+        seq.insert(11, 0x5000);
+        assert_eq!(seq.len(), 1);
+        let mut seq_locks = 0usize;
+        assert!(seq.contains_with(11, |m| {
+            seq_locks += 1;
+            m.lock().unwrap_or_else(|e| e.into_inner())
+        }));
+        assert_eq!(
+            seq.remove_with(11, |m| {
+                seq_locks += 1;
+                m.lock().unwrap_or_else(|e| e.into_inner())
+            }),
+            Some(0x5000)
+        );
+        assert_eq!(seq_locks, 2);
+        assert!(seq.is_empty());
+        assert_eq!(seq.len(), 0);
+        assert_eq!(
+            seq.remove_with(11, |_| panic!(
+                "drained table must skip mutex on later remove"
+            )),
+            None
+        );
+
+        // Strict lock-free 0 -> 1 -> 0 publication via Release/Acquire AtomicU64 handoff.
+        let table = Arc::new(TrackedHandles::<u32>::new());
+        let published = Arc::new(AtomicU64::new(0));
+        let prod_table = Arc::clone(&table);
+        let prod_slot = Arc::clone(&published);
+        let producer = std::thread::spawn(move || {
+            for i in 1..=2000u64 {
+                let deadline = Instant::now() + TIMEOUT;
+                while prod_slot.load(Ordering::Acquire) != 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for consumer drain"
+                    );
+                    std::hint::spin_loop();
+                }
+                let size = ((i % 15) as u32 + 1) * 4096;
+                prod_table.insert(i, size);
+                // Release: simulates returning the live handle to another thread after `insert`.
+                prod_slot.store(i, Ordering::Release);
+            }
+        });
+
+        for i in 1..=2000u64 {
+            let deadline = Instant::now() + TIMEOUT;
+            let handle = loop {
+                let h = published.load(Ordering::Acquire);
+                if h != 0 {
+                    break h;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for published handle {i}"
+                );
+                std::hint::spin_loop();
+            };
+            assert_eq!(handle, i);
+            assert!(
+                !table.is_empty(),
+                "0 -> 1 publication must be visible before handle return"
+            );
+            let mut took_lock = false;
+            let expected = ((i % 15) as u32 + 1) * 4096;
+            assert_eq!(
+                table.remove_with(handle, |m| {
+                    took_lock = true;
+                    m.lock().unwrap_or_else(|e| e.into_inner())
+                }),
+                Some(expected)
+            );
+            assert!(took_lock);
+            assert!(table.is_empty());
+            published.store(0, Ordering::Release);
+        }
+        producer.join().unwrap();
+        assert_eq!(table.len(), 0);
+
+        // Concurrent 0 -> 1 publication while another thread churns an independent handle (1 <-> 2).
+        let stop = Arc::new(AtomicBool::new(false));
+        let churn_table = Arc::clone(&table);
+        let churn_stop = Arc::clone(&stop);
+        let churner = std::thread::spawn(move || {
+            let mut key = 1_000_000u64;
+            while !churn_stop.load(Ordering::Acquire) {
+                churn_table.insert(key, 4096);
+                assert_eq!(churn_table.remove(key), Some(4096));
+                key += 1;
+            }
+        });
+
+        let prod_table = Arc::clone(&table);
+        let prod_slot = Arc::clone(&published);
+        let producer2 = std::thread::spawn(move || {
+            for i in 1..=1000u64 {
+                let deadline = Instant::now() + TIMEOUT;
+                while prod_slot.load(Ordering::Acquire) != 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for consumer under churn"
+                    );
+                    std::hint::spin_loop();
+                }
+                let size = ((i % 15) as u32 + 1) * 4096;
+                prod_table.insert(i, size);
+                prod_slot.store(i, Ordering::Release);
+            }
+        });
+
+        for i in 1..=1000u64 {
+            let deadline = Instant::now() + TIMEOUT;
+            let handle = loop {
+                let h = published.load(Ordering::Acquire);
+                if h != 0 {
+                    break h;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for churned handle {i}"
+                );
+                std::hint::spin_loop();
+            };
+            let mut took_lock = false;
+            let expected = ((i % 15) as u32 + 1) * 4096;
+            assert_eq!(
+                table.remove_with(handle, |m| {
+                    took_lock = true;
+                    m.lock().unwrap_or_else(|e| e.into_inner())
+                }),
+                Some(expected),
+                "concurrent unrelated drain must never cause empty fast-path skip for {handle}"
+            );
+            assert!(took_lock);
+            published.store(0, Ordering::Release);
+        }
+        producer2.join().unwrap();
+        stop.store(true, Ordering::Release);
+        churner.join().unwrap();
+        assert_eq!(table.len(), 0);
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn global_release_whole_and_in_place_leave_tables_empty() {
+        let _serial = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(SMALL.is_empty());
+        assert!(CPU_READ.is_empty());
+
+        let h1 = layer::hand_out(&test_range(Kind::Whole, 0x3000, true));
+        SMALL.insert(h1, 0x3000);
+        CPU_READ.insert(h1, ());
+        assert_eq!(SMALL.len(), 1);
+        assert_eq!(CPU_READ.len(), 1);
+        assert_eq!(release_whole(h1, 0x3000), Some(0x3000));
+        assert!(SMALL.is_empty());
+        assert!(CPU_READ.is_empty());
+
+        let h2 = layer::hand_out(&test_range(Kind::InPlace, 0x2_0000, true));
+        CPU_READ.insert(h2, ());
+        assert!(CPU_READ.contains(h2));
+        release_in_place(h2);
+        assert!(CPU_READ.is_empty());
+    }
+
+    /// Measures [`TrackedHandles`] empty fast path (`remove` / `contains` skipping the mutex
+    /// when `len == 0`) vs mutex-locked empty lookup latency (`ns/call`):
+    /// `cargo test --release --locked -p larp mips::handle_table_tests::tracked_handles_empty_fast_path_benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn tracked_handles_empty_fast_path_benchmark() {
+        const ROUNDS: usize = 5;
+        const ITERS: usize = 500_000;
+
+        let fast_small = TrackedHandles::<u32>::new();
+        let fast_cpu = TrackedHandles::<()>::new();
+        let locked_small: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(init_entries);
+        let locked_cpu: LazyLock<Mutex<HashMap<u64, ()>>> = LazyLock::new(init_entries);
+        assert!(fast_small.is_empty());
+        assert!(fast_cpu.is_empty());
+        assert!(
+            locked_small
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        assert!(
+            locked_cpu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        // Warm up instruction/data cache.
+        for step in 0..10_000u64 {
+            std::hint::black_box(fast_small.remove(std::hint::black_box(step)));
+            std::hint::black_box(
+                locked_small
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&std::hint::black_box(step)),
+            );
+            std::hint::black_box(fast_cpu.contains(std::hint::black_box(step)));
+            std::hint::black_box(
+                locked_cpu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&std::hint::black_box(step)),
+            );
+        }
+
+        fn measure(mut body: impl FnMut(u64)) -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..ROUNDS {
+                let started = std::time::Instant::now();
+                for step in 0..ITERS as u64 {
+                    body(step);
+                }
+                best = best.min(started.elapsed().as_secs_f64() * 1e9 / ITERS as f64);
+            }
+            best
+        }
+
+        let fast_remove_ns = measure(|h| {
+            std::hint::black_box(fast_small.remove(std::hint::black_box(h)));
+        });
+        let mutex_remove_ns = measure(|h| {
+            std::hint::black_box(
+                locked_small
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&std::hint::black_box(h)),
+            );
+        });
+        let fast_contains_ns = measure(|h| {
+            std::hint::black_box(fast_cpu.contains(std::hint::black_box(h)));
+        });
+        let mutex_contains_ns = measure(|h| {
+            std::hint::black_box(
+                locked_cpu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&std::hint::black_box(h)),
+            );
+        });
+
+        println!(
+            "mips TrackedHandles empty fast path ({ITERS} calls/round, best of {ROUNDS}): \
+             remove fast {fast_remove_ns:.2} ns/call vs mutex {mutex_remove_ns:.2} ns/call ({:.2}x) | \
+             contains fast {fast_contains_ns:.2} ns/call vs mutex {mutex_contains_ns:.2} ns/call ({:.2}x)",
+            mutex_remove_ns / fast_remove_ns,
+            mutex_contains_ns / fast_contains_ns,
+        );
+    }
+
+    static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 }

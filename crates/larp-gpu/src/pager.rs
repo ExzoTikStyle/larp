@@ -633,6 +633,13 @@ fn install_placed_fault_handler() -> bool {
     };
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
 
+    // Audit: keep single-page (`SMALL_PAGE`) VEH recommit here. `PlacedDecommitMap` intentionally
+    // carries only per-4 KiB atomic state without allocation/texture spans (taking `STATE` in
+    // VEH can deadlock), so pre-committing neighbor `PAGE_DECOMMITTED` pages cannot tell whether
+    // they belong to the faulting texture or an unrelated adjacent placed texture / small slot and
+    // would waste scarce commit headroom, risk batch `ERROR_COMMITMENT_LIMIT` failures where 4 KiB
+    // succeeds, and complicate the Loom-verified `PAGE_FREEING` / `PAGE_RECOMMITTING` protocol and
+    // `watch::on_write` `PAGE_READONLY` handoff.
     unsafe extern "system" fn placed_page_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: Windows passes valid exception/context pointers during VEH dispatch.
         unsafe {
@@ -920,6 +927,7 @@ fn wait_pending_decommits() {
 struct PendingBatch {
     base: usize,
     arena_gen: u64,
+    single_reservation: bool,
     items: Vec<PendingDecommit>,
     _guard: DecommitGuard,
 }
@@ -1295,22 +1303,224 @@ impl WarmPool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecommitRun {
+    page: u32,
+    pages: u32,
+}
+
+struct RunAccumulator {
+    runs: Vec<DecommitRun>,
+    cur_run: Option<DecommitRun>,
+    cur_res: Option<usize>,
+}
+
+impl RunAccumulator {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            runs: Vec::with_capacity(cap),
+            cur_run: None,
+            cur_res: None,
+        }
+    }
+
+    /// Appends `[page, page + pages)` and coalesces it with the active run when
+    /// both belong to the same known reservation (`res = Some(...)`), are exact
+    /// page-neighbors, and their merged byte length fits in `usize`.
+    fn push_contiguous(&mut self, page: u32, pages: u32, res: Option<usize>) {
+        if pages == 0 {
+            return;
+        }
+        if let Some(prev) = self.cur_run {
+            let same_res = matches!((self.cur_res, res), (Some(a), Some(b)) if a == b);
+            if same_res
+                && prev.page.checked_add(prev.pages) == Some(page)
+                && prev
+                    .pages
+                    .checked_add(pages)
+                    .and_then(|p| (p as usize).checked_mul(PAGE))
+                    .is_some()
+            {
+                self.cur_run = Some(DecommitRun {
+                    page: prev.page,
+                    pages: prev.pages + pages,
+                });
+                return;
+            }
+            self.runs.push(prev);
+        }
+        self.cur_run = Some(DecommitRun { page, pages });
+        self.cur_res = res;
+    }
+
+    fn finish(mut self) -> Vec<DecommitRun> {
+        if let Some(last) = self.cur_run {
+            self.runs.push(last);
+        }
+        self.runs
+    }
+}
+
+fn query_region(
+    addr: usize,
+) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+    // SAFETY: `mbi` is writable for `size_of::<MEMORY_BASIC_INFORMATION>()`.
+    let queried = unsafe {
+        VirtualQuery(
+            addr as *const _,
+            mbi.as_mut_ptr(),
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried < std::mem::size_of::<MEMORY_BASIC_INFORMATION>() {
+        return None;
+    }
+    // SAFETY: initialized by `VirtualQuery`.
+    let mbi = unsafe { mbi.assume_init() };
+    if mbi.State == MEM_FREE || mbi.AllocationBase.is_null() || mbi.RegionSize == 0 {
+        return None;
+    }
+    Some(mbi)
+}
+
+fn reservation_span(addr: usize) -> Option<(usize, usize)> {
+    query_region(addr).map(|mbi| {
+        (
+            mbi.AllocationBase as usize,
+            (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize),
+        )
+    })
+}
+
+fn is_single_reservation(base: usize, arena_len: usize) -> bool {
+    if arena_len == 0 {
+        return false;
+    }
+    let Some(end) = base.checked_add(arena_len) else {
+        return false;
+    };
+    let mut expected: Option<usize> = None;
+    let mut cursor = base;
+    while cursor < end {
+        let Some((alloc_base, next)) = reservation_span(cursor) else {
+            return false;
+        };
+        if *expected.get_or_insert(alloc_base) != alloc_base || next <= cursor {
+            return false;
+        }
+        cursor = next;
+    }
+    true
+}
+
+/// Sorts queued decommits by arena page and merges adjacent contiguous
+/// ranges belonging to the same `MEM_RESERVE` allocation so
+/// `VirtualFree(..., MEM_DECOMMIT)` never crosses a reservation boundary.
+///
+/// When `single_reservation` is `true`, the arena is proven to span a single
+/// `MEM_RESERVE`, so zero `VirtualQuery` calls are made. When `false`, every
+/// item's `[page, page + committed)` range is split across `AllocationBase`
+/// boundaries before adjacent compatible slices are coalesced.
+fn coalesce_decommits_with(
+    base: usize,
+    items: &mut [PendingDecommit],
+    single_reservation: bool,
+    mut region_of: impl FnMut(usize) -> Option<(usize, usize)>,
+) -> Vec<DecommitRun> {
+    if items.is_empty() || (items.len() == 1 && items[0].committed == 0) {
+        return Vec::new();
+    }
+    if items.len() > 1 {
+        items.sort_unstable_by_key(|item| item.page);
+    }
+    let mut acc = RunAccumulator::with_capacity(items.len());
+    if single_reservation {
+        for &item in items.iter() {
+            acc.push_contiguous(item.page, item.committed, Some(base));
+        }
+        return acc.finish();
+    }
+
+    let addr_of = |page: u32| {
+        (page as usize)
+            .checked_mul(PAGE)
+            .and_then(|off| base.checked_add(off))
+    };
+    for &item in items.iter() {
+        if item.committed == 0 {
+            continue;
+        }
+        let Some(end_page) = item.page.checked_add(item.committed) else {
+            acc.push_contiguous(item.page, item.committed, None);
+            continue;
+        };
+        let Some(item_end_addr) = addr_of(end_page) else {
+            acc.push_contiguous(item.page, item.committed, None);
+            continue;
+        };
+        let mut cursor_page = item.page;
+        while cursor_page < end_page {
+            let Some(cursor_addr) = addr_of(cursor_page) else {
+                acc.push_contiguous(cursor_page, 1, None);
+                cursor_page += 1;
+                continue;
+            };
+            let Some((alloc_base, mut region_end)) = region_of(cursor_addr) else {
+                acc.push_contiguous(cursor_page, 1, None);
+                cursor_page += 1;
+                continue;
+            };
+            if region_end <= cursor_addr {
+                acc.push_contiguous(cursor_page, 1, None);
+                cursor_page += 1;
+                continue;
+            }
+            while region_end < item_end_addr {
+                let Some((next_base, next_end)) = region_of(region_end) else {
+                    break;
+                };
+                if next_base != alloc_base || next_end <= region_end {
+                    break;
+                }
+                region_end = next_end;
+            }
+            let covered_bytes = region_end.min(item_end_addr).saturating_sub(cursor_addr);
+            let same_res_pages = u32::try_from(covered_bytes / PAGE).unwrap_or(u32::MAX);
+            if same_res_pages == 0 {
+                acc.push_contiguous(cursor_page, 1, None);
+                cursor_page += 1;
+            } else {
+                let chunk = same_res_pages.min(end_page - cursor_page);
+                acc.push_contiguous(cursor_page, chunk, Some(alloc_base));
+                cursor_page += chunk;
+            }
+        }
+    }
+    acc.finish()
+}
+
 /// Decommits pending blocks outside both `STATE` and `Locked`, then briefly locks `STATE` to
 /// return buddy-owned blocks if the same arena generation is still open. Keeping `_guard` alive
 /// until all `VirtualFree` calls finish blocks `clear_arena`/`open` from reusing the range.
 fn finish_decommits(batch: Option<PendingBatch>) {
-    let Some(batch) = batch else {
+    let Some(mut batch) = batch else {
         return;
     };
     if batch.items.is_empty() {
         return;
     }
-    let mut needs_buddy = false;
-    for item in &batch.items {
-        State::decommit_at(batch.base, item.page, item.committed);
-        needs_buddy |= item.order.is_some();
+    let runs = coalesce_decommits_with(
+        batch.base,
+        &mut batch.items,
+        batch.single_reservation,
+        reservation_span,
+    );
+    for run in runs {
+        State::decommit_at(batch.base, run.page, run.pages);
     }
-    if needs_buddy {
+    if batch.items.iter().any(|item| item.order.is_some()) {
         let mut g = state();
         if let Some(st) = g
             .as_mut()
@@ -2104,6 +2314,7 @@ struct State {
     arena_gen: u64,
     base: usize,
     pages: u32,
+    single_reservation: bool,
     buddy: Buddy,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
@@ -2153,8 +2364,15 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 impl Drop for State {
     fn drop(&mut self) {
         self.warm.drain_all(&mut self.pending_decommits);
-        for item in self.pending_decommits.drain(..) {
-            Self::decommit_at(self.base, item.page, item.committed);
+        let runs = coalesce_decommits_with(
+            self.base,
+            &mut self.pending_decommits,
+            self.single_reservation,
+            reservation_span,
+        );
+        self.pending_decommits.clear();
+        for run in runs {
+            Self::decommit_at(self.base, run.page, run.pages);
         }
     }
 }
@@ -2176,10 +2394,14 @@ enum AllocOutcome {
 impl State {
     fn new(base: usize, pages: u32) -> State {
         let arena_gen = ARENA_GEN.fetch_add(1, Relaxed).saturating_add(1);
+        let single_reservation = (pages as usize)
+            .checked_mul(PAGE)
+            .is_some_and(|len| is_single_reservation(base, len));
         State {
             arena_gen,
             base,
             pages,
+            single_reservation,
             buddy: Buddy::new(pages),
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
@@ -2198,6 +2420,7 @@ impl State {
         Some(PendingBatch {
             base: self.base,
             arena_gen: self.arena_gen,
+            single_reservation: self.single_reservation,
             items: std::mem::take(&mut self.pending_decommits),
             _guard: DecommitGuard::acquire(),
         })
@@ -2476,9 +2699,11 @@ impl State {
     }
 
     /// The `pages` committed pages from `page`, of a block that goes back
-    /// to the free ones, go back to the system. Refused (said): they stay
-    /// committed and counted, a later hand-out's commit finds them so, and
-    /// the count of committed bytes runs high by them from then on.
+    /// to the free ones, go back to the system via one `VirtualFree(..., MEM_DECOMMIT)`
+    /// syscall. Increments [`DECOMMITS`] by 1 (syscall count, not page or pre-coalesce
+    /// block count) while subtracting the newly freed bytes from [`COMMITTED`]. Refused
+    /// (said): they stay committed and counted, a later hand-out's commit finds them so,
+    /// and the count of committed bytes runs high by them from then on.
     fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
@@ -2489,7 +2714,10 @@ impl State {
         let Some(at) = (page as usize).checked_mul(PAGE).and_then(|off| base.checked_add(off)) else {
             return;
         };
-        let free_claim = begin_free_placed_range(at, at + len);
+        let Some(end) = at.checked_add(len) else {
+            return;
+        };
+        let free_claim = begin_free_placed_range(at, end);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`). Any in-flight
         // VEH recommit on these pages has been drained and blocked via PAGE_FREEING.
@@ -2511,7 +2739,7 @@ impl State {
         let cleared = if let Some((map, claim)) = free_claim {
             map.finish_free_range(claim, true, &PLACED_DECOMMITTED_NOW)
         } else {
-            clear_placed_range(at, at + len)
+            clear_placed_range(at, end)
         };
         COMMITTED.fetch_sub((len as u64).saturating_sub(cleared), Relaxed);
     }
@@ -3647,7 +3875,10 @@ const WARM_HITS: usize = 17;
 const WARM_MISSES: usize = 18;
 const WARM_EVICTED: usize = 19;
 const RESTED: usize = 21;
+/// Successful `VirtualAlloc(..., MEM_COMMIT)` calls (syscall count, not pages).
 const COMMITS: usize = 22;
+/// Successful `VirtualFree(..., MEM_DECOMMIT)` syscalls (syscall count, not blocks or pages;
+/// adjacent pending decommits coalesce into one syscall while [`COMMITTED`] tracks freed bytes).
 const DECOMMITS: usize = 23;
 /// Nanoseconds in the system's commits and decommits.
 const SYSTEM_NS: usize = 24;
@@ -3983,6 +4214,10 @@ fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
 
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
+///
+/// The `commits` and `decommits` fields report [`COMMITS`] and [`DECOMMITS`], which
+/// count `VirtualAlloc`/`VirtualFree` syscalls (coalesced runs), not individual pages
+/// or uncoalesced block counts.
 pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
         return;
@@ -7063,13 +7298,14 @@ mod tests {
         assert_eq!(state().as_ref().expect("open").warm.bytes(), 4 * PAGE as u64);
 
         // Allocating one 4-page block (order 2) stages warm reclaim and retries without refusal.
+        // The 4 contiguous 1-page warm blocks coalesce into a single VirtualFree(MEM_DECOMMIT).
         let decommits_before_drain = FRAME[DECOMMITS].load(Relaxed);
         let refused_room0 = FRAME[REFUSED_ROOM].load(Relaxed);
         let refused_total0 = REFUSED_TOTAL.load(Relaxed);
         let mut whole = map_of(&[4 * PAGE as u64]);
         // SAFETY: valid test map.
         assert!(unsafe { alloc_map(whole.as_mut_ptr()) });
-        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits_before_drain + 4);
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits_before_drain + 1);
         assert_eq!(FRAME[REFUSED_ROOM].load(Relaxed), refused_room0);
         assert_eq!(REFUSED_TOTAL.load(Relaxed), refused_total0);
         assert_eq!(state().as_ref().expect("open").warm.bytes(), 0);
@@ -8009,5 +8245,481 @@ mod tests {
             assert_eq!(committed_cnt.load(LoomOrd::Acquire), 0);
             assert_eq!(decommitted_cnt.load(LoomOrd::Acquire), 0);
         });
+    }
+
+    #[test]
+    fn coalesced_decommits_merge_contiguous_ranges_and_respect_reservation_boundaries() {
+        let pd = |page: u32, committed: u32, order: Option<usize>| PendingDecommit {
+            page,
+            order,
+            committed,
+        };
+
+        // Empty and single-reservation singleton inputs skip reservation queries.
+        assert!(coalesce_decommits_with(0x1_0000, &mut [], false, |_| panic!("must not query")).is_empty());
+        assert!(coalesce_decommits_with(0x1_0000, &mut [], true, |_| panic!("must not query")).is_empty());
+        let mut single = [pd(3, 2, Some(1))];
+        assert_eq!(
+            coalesce_decommits_with(0x1_0000, &mut single, true, |_| panic!("must not query")),
+            vec![DecommitRun { page: 3, pages: 2 }]
+        );
+
+        // Single-reservation batches sort by page and coalesce adjacent ranges without querying.
+        let mut single_res_items = [
+            pd(5, 2, Some(1)),
+            pd(1, 2, Some(1)),
+            pd(9, 1, None),
+            pd(0, 1, Some(0)),
+            pd(3, 2, Some(1)),
+        ];
+        assert_eq!(
+            coalesce_decommits_with(0x1_0000, &mut single_res_items, true, |_| panic!("must not query")),
+            vec![
+                DecommitRun { page: 0, pages: 7 },
+                DecommitRun { page: 9, pages: 1 },
+            ]
+        );
+
+        // Multi-reservation batches split even a single multi-page PendingDecommit straddling
+        // distinct AllocationBase regions, and coalesce adjacent pages inside the same reservation.
+        let base = 0x1000_0000usize;
+        let r1 = base;
+        let r2 = base + 4 * PAGE;
+        let r3 = base + 8 * PAGE;
+        let span_of = |addr: usize| {
+            if addr < r2 {
+                Some((r1, r2))
+            } else if addr < r3 {
+                Some((r2, r3))
+            } else {
+                None
+            }
+        };
+
+        let mut straddling_singleton = [pd(2, 4, Some(2))];
+        assert_eq!(
+            coalesce_decommits_with(base, &mut straddling_singleton, false, span_of),
+            vec![
+                DecommitRun { page: 2, pages: 2 },
+                DecommitRun { page: 4, pages: 2 },
+            ]
+        );
+
+        let mut multi_res_items = [
+            pd(5, 1, Some(0)),
+            pd(1, 4, None),
+            pd(0, 1, Some(0)),
+            pd(6, 1, Some(0)),
+            pd(9, 1, None),
+            pd(7, 2, Some(1)),
+        ];
+        let runs = coalesce_decommits_with(base, &mut multi_res_items, false, span_of);
+        assert_eq!(
+            runs,
+            vec![
+                DecommitRun { page: 0, pages: 4 },
+                DecommitRun { page: 4, pages: 4 },
+                DecommitRun { page: 8, pages: 1 },
+                DecommitRun { page: 9, pages: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn finish_decommits_coalesces_contiguous_pages_into_single_virtual_free_and_splits_across_reservations() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _headroom = with_headroom(Some(8 << 30));
+
+        // Part A: Single-reservation arena merges 4 adjacent 1-page decommits (including one with
+        // placed-decommitted 4 KiB pages) into 1 VirtualFree(MEM_DECOMMIT) syscall.
+        {
+            let arena = TestArena::open(8, 16 * PAGE as u64);
+            let committed0 = COMMITTED.load(Relaxed);
+
+            let mut maps = [
+                map_of(&[PAGE as u64]),
+                map_of(&[PAGE as u64]),
+                map_of(&[PAGE as u64]),
+                map_of(&[PAGE as u64]),
+            ];
+            for m in &mut maps {
+                // SAFETY: valid test map.
+                assert!(unsafe { alloc_map(m.as_mut_ptr()) });
+            }
+            let addr0 = u64::from_le_bytes(maps[0][24..32].try_into().unwrap()) as usize;
+            let (dec_placed, fb) = decommit_placed_pages(&[(addr0, addr0 + 2 * SMALL_PAGE)]);
+            assert_eq!(dec_placed, 2 * SMALL_PAGE as u64);
+            assert!(fb.is_empty());
+
+            // Stage out-of-order contiguous releases under critical headroom so all 4 enter pending_decommits.
+            TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+            let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+            let batch = {
+                let mut g = state();
+                let st = g.as_mut().expect("open");
+                assert!(st.single_reservation);
+                for idx in [3, 1, 2, 0] {
+                    let addr = u64::from_le_bytes(maps[idx][24..32].try_into().unwrap()) as usize;
+                    assert!(st.unblock_with_cap(addr, PAGE as u64, Kind::Cpu, "coalesce", 0).is_some());
+                }
+                TEST_USED.store(0, Relaxed);
+                st.take_pending()
+            };
+            finish_decommits(batch);
+            assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0 + 1);
+            assert_eq!(placed_decommit_stats().0, 0);
+            assert_eq!(COMMITTED.load(Relaxed), committed0);
+            for p in 0..4 {
+                assert_eq!(query_page_state(arena.base + p * PAGE), MEM_RESERVE);
+            }
+            // All 4 pages were returned to buddy and coalesce into a 4-page allocation.
+            let mut whole = map_of(&[4 * PAGE as u64]);
+            // SAFETY: valid test map.
+            assert!(unsafe { alloc_map(whole.as_mut_ptr()) });
+            assert_eq!(u64::from_le_bytes(whole[24..32].try_into().unwrap()) as usize, arena.base);
+            // SAFETY: live map.
+            unsafe { free_map(whole.as_mut_ptr()) };
+        }
+
+        // Part B: Two adjacent distinct MEM_RESERVE regions opened under one span must split
+        // coalesced decommits cleanly at the AllocationBase boundary.
+        let part_len = 2 * PAGE;
+        let mut pair: Option<(usize, usize)> = None;
+        let mut last_err: Option<std::io::Error> = None;
+        for _ in 0..8 {
+            // SAFETY: probe a contiguous 4-page VA span, then replace it with two adjacent reservations.
+            let probe = unsafe { VirtualAlloc(std::ptr::null(), 2 * part_len, MEM_RESERVE, PAGE_NOACCESS) };
+            if probe.is_null() {
+                last_err = Some(std::io::Error::last_os_error());
+                break;
+            }
+            let base = probe as usize;
+            // SAFETY: `probe` was just reserved above.
+            assert_ne!(unsafe { VirtualFree(probe, 0, MEM_RELEASE) }, 0);
+            // SAFETY: reserving first half at `base`.
+            let r1 = unsafe { VirtualAlloc(base as *const _, part_len, MEM_RESERVE, PAGE_NOACCESS) };
+            if r1.is_null() {
+                last_err = Some(std::io::Error::last_os_error());
+                continue;
+            }
+            // SAFETY: reserving second half immediately after `r1`.
+            let r2 = unsafe { VirtualAlloc((base + part_len) as *const _, part_len, MEM_RESERVE, PAGE_NOACCESS) };
+            if r2.is_null() {
+                last_err = Some(std::io::Error::last_os_error());
+                // SAFETY: `r1` was reserved above.
+                unsafe { VirtualFree(r1, 0, MEM_RELEASE) };
+                continue;
+            }
+            pair = Some((r1 as usize, r2 as usize));
+            break;
+        }
+        let Some((r1, r2)) = pair else {
+            eprintln!(
+                "skipping Part B (multi-reservation split check) in finish_decommits_coalesces_contiguous_pages_into_single_virtual_free_and_splits_across_reservations: failed to reserve two adjacent {} KiB MEM_RESERVE regions ({:?})",
+                part_len >> 10,
+                last_err,
+            );
+            return;
+        };
+
+        struct TwoReservations(usize, usize);
+        impl Drop for TwoReservations {
+            fn drop(&mut self) {
+                clear_arena();
+                // SAFETY: both reservations came from `VirtualAlloc(..., MEM_RESERVE, ...)` above.
+                unsafe {
+                    assert_ne!(VirtualFree(self.0 as *mut _, 0, MEM_RELEASE), 0);
+                    assert_ne!(VirtualFree(self.1 as *mut _, 0, MEM_RELEASE), 0);
+                }
+            }
+        }
+        let _two_guard = TwoReservations(r1, r2);
+        assert_eq!(r2, r1 + part_len);
+        assert_eq!(reservation_span(r1).map(|(b, _)| b), Some(r1));
+        assert_eq!(reservation_span(r2).map(|(b, _)| b), Some(r2));
+        assert_ne!(r1, r2);
+
+        TestArena::open(4, 16 * PAGE as u64);
+        clear_arena();
+        TEST_USED.store(0, Relaxed);
+        TEST_BUDGET.store(16 * PAGE as u64, Relaxed);
+        open(r1, 2 * part_len);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+        let batch = {
+            let mut g = state();
+            let st = g.as_mut().expect("open");
+            assert!(!st.single_reservation);
+            for p in 0..4u32 {
+                assert!(st.commit(p, 1).is_ok());
+                st.pending_decommits.push(PendingDecommit {
+                    page: p,
+                    order: None,
+                    committed: 1,
+                });
+            }
+            st.take_pending()
+        };
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
+        finish_decommits(batch);
+        // Must execute 2 VirtualFree calls (pages 0..2 in r1, pages 2..4 in r2), not 1 or 4.
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0 + 2);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        for p in 0..4 {
+            assert_eq!(query_page_state(r1 + p * PAGE), MEM_RESERVE);
+        }
+
+        // Also test a single multi-page PendingDecommit item straddling r1 | r2 through finish_decommits.
+        let decommits1 = FRAME[DECOMMITS].load(Relaxed);
+        let straddle_batch = {
+            let mut g = state();
+            let st = g.as_mut().expect("open");
+            assert!(st.commit(0, 2).is_ok());
+            assert!(st.commit(2, 2).is_ok());
+            st.pending_decommits.push(PendingDecommit {
+                page: 0,
+                order: None,
+                committed: 4,
+            });
+            st.take_pending()
+        };
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
+        finish_decommits(straddle_batch);
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits1 + 2);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        for p in 0..4 {
+            assert_eq!(query_page_state(r1 + p * PAGE), MEM_RESERVE);
+        }
+
+        // Also verify State::drop splits a multi-reservation straddling PendingDecommit safely.
+        let decommits2 = FRAME[DECOMMITS].load(Relaxed);
+        {
+            let mut g = state();
+            let st = g.as_mut().expect("open");
+            assert!(st.commit(0, 2).is_ok());
+            assert!(st.commit(2, 2).is_ok());
+            st.pending_decommits.push(PendingDecommit {
+                page: 0,
+                order: None,
+                committed: 4,
+            });
+        }
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
+        clear_arena();
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits2 + 2);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        for p in 0..4 {
+            assert_eq!(query_page_state(r1 + p * PAGE), MEM_RESERVE);
+        }
+
+        // Verify committing across the boundary individually still leaves both reservations usable.
+        // SAFETY: `r1` and `r2` are live `MEM_RESERVE` reservations.
+        unsafe {
+            assert!(!VirtualAlloc(r1 as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(!VirtualAlloc(r2 as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+        }
+    }
+
+    /// Measures `VirtualFree(MEM_DECOMMIT)` syscall count (`DECOMMITS`) and wall time
+    /// before (per-block `State::decommit_at`) vs after (`finish_decommits` coalescing)
+    /// on a multi-block decommit sequence, plus a live `State` `alloc_map`/`free_map` drain trace:
+    /// `cargo test --release --locked -p larp-gpu --lib pager::tests::bench_coalesced_decommits_syscalls_and_state_trace -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_coalesced_decommits_syscalls_and_state_trace() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _headroom = with_headroom(Some(8 << 30));
+        const GROUPS: usize = 16;
+        const GROUP_PAGES: usize = 16;
+        const ARENA_PAGES: usize = GROUPS * GROUP_PAGES;
+        const ROUNDS: usize = 20;
+
+        let _arena = TestArena::open(ARENA_PAGES, (2 * ARENA_PAGES) as u64 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        // Hold one live 1-page island at page 15 of every 16-page group so each round creates
+        // 16 contiguous 15-page runs (112 mixed-order blocks per round: 16x4p, 80x2p, 16x1p).
+        let islands: Vec<u32> = {
+            let mut g = state();
+            let st = g.as_mut().expect("open");
+            let mut all_pages = Vec::with_capacity(ARENA_PAGES);
+            for _ in 0..ARENA_PAGES {
+                all_pages.push(st.buddy.take(0).expect("page"));
+            }
+            let mut held = Vec::with_capacity(GROUPS);
+            for p in all_pages {
+                if (p as usize) % GROUP_PAGES == GROUP_PAGES - 1 {
+                    held.push(p);
+                } else {
+                    st.buddy.give(p, 0);
+                }
+            }
+            held
+        };
+        assert_eq!(islands.len(), GROUPS);
+
+        let stage_blocks = |st: &mut State| -> usize {
+            let mut taken = Vec::with_capacity(GROUPS * 7);
+            for _ in 0..GROUPS {
+                let p = st.buddy.take(2).expect("order 2");
+                assert!(st.commit(p, 4).is_ok());
+                taken.push((p, 2usize, 4u32));
+            }
+            for _ in 0..(GROUPS * 5) {
+                let p = st.buddy.take(1).expect("order 1");
+                assert!(st.commit(p, 2).is_ok());
+                taken.push((p, 1usize, 2u32));
+            }
+            for _ in 0..GROUPS {
+                let p = st.buddy.take(0).expect("order 0");
+                assert!(st.commit(p, 1).is_ok());
+                taken.push((p, 0usize, 1u32));
+            }
+            // Interleave release order to simulate LRU/LIFO warm eviction before sorting.
+            for idx in (0..taken.len()).rev() {
+                let (page, order, committed) = taken[(idx * 37) % taken.len()];
+                st.pending_decommits.push(PendingDecommit {
+                    page,
+                    order: Some(order),
+                    committed,
+                });
+            }
+            taken.len()
+        };
+
+        let mut blocks_per_round = 0usize;
+        let mut before_decommits = 0u64;
+        let mut before_elapsed = std::time::Duration::ZERO;
+        for _ in 0..ROUNDS {
+            let batch = {
+                let mut g = state();
+                let st = g.as_mut().expect("open");
+                blocks_per_round = stage_blocks(st);
+                st.take_pending().expect("non-empty batch")
+            };
+            let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+            let started = std::time::Instant::now();
+            for item in &batch.items {
+                State::decommit_at(batch.base, item.page, item.committed);
+            }
+            {
+                let mut g = state();
+                if let Some(st) = g
+                    .as_mut()
+                    .filter(|s| s.arena_gen == batch.arena_gen && s.base == batch.base)
+                {
+                    for item in &batch.items {
+                        if let Some(order) = item.order {
+                            st.buddy.give(item.page, order);
+                        }
+                    }
+                }
+            }
+            drop(batch);
+            before_elapsed += started.elapsed();
+            before_decommits += FRAME[DECOMMITS].load(Relaxed) - decommits0;
+            assert_eq!(COMMITTED.load(Relaxed), committed0);
+        }
+
+        let mut after_decommits = 0u64;
+        let mut after_elapsed = std::time::Duration::ZERO;
+        for _ in 0..ROUNDS {
+            let batch = {
+                let mut g = state();
+                let st = g.as_mut().expect("open");
+                let count = stage_blocks(st);
+                assert_eq!(count, blocks_per_round);
+                st.take_pending()
+            };
+            let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+            let started = std::time::Instant::now();
+            finish_decommits(batch);
+            after_elapsed += started.elapsed();
+            after_decommits += FRAME[DECOMMITS].load(Relaxed) - decommits0;
+            assert_eq!(COMMITTED.load(Relaxed), committed0);
+        }
+
+        {
+            let mut g = state();
+            let st = g.as_mut().expect("open");
+            for p in islands {
+                st.buddy.give(p, 0);
+            }
+        }
+        assert_eq!(before_decommits, (ROUNDS * blocks_per_round) as u64);
+        assert_eq!(after_decommits, (ROUNDS * GROUPS) as u64);
+
+        // Live `State` trace through `alloc_map` / `free_map`: accumulate warm blocks across 8 islands,
+        // then drop headroom below `HEADROOM_CRITICAL` so `alloc_map` evicts & coalesces via `finish_decommits`.
+        const LIVE_GROUPS: usize = 8;
+        const LIVE_PER_GROUP: usize = 8;
+        let mut live_maps: Vec<_> = (0..(LIVE_GROUPS * LIVE_PER_GROUP))
+            .map(|_| map_of(&[PAGE as u64]))
+            .collect();
+        for m in &mut live_maps {
+            // SAFETY: valid test map.
+            assert!(unsafe { alloc_map(m.as_mut_ptr()) });
+        }
+        let mut kept_islands = Vec::with_capacity(LIVE_GROUPS);
+        let warm_blocks_drained = {
+            let mut drained = 0usize;
+            for (idx, mut m) in live_maps.into_iter().enumerate() {
+                if idx % LIVE_PER_GROUP == LIVE_PER_GROUP - 1 {
+                    kept_islands.push(m);
+                } else {
+                    // SAFETY: live map.
+                    unsafe { free_map(m.as_mut_ptr()) };
+                    drained += 1;
+                }
+            }
+            drained
+        };
+        assert_eq!(
+            state().as_ref().expect("open").warm.bytes(),
+            warm_blocks_drained as u64 * PAGE as u64
+        );
+
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        let live_decommits0 = FRAME[DECOMMITS].load(Relaxed);
+        let mut drain_trigger = map_of(&[PAGE as u64]);
+        let live_started = std::time::Instant::now();
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(drain_trigger.as_mut_ptr()) });
+        let live_elapsed = live_started.elapsed();
+        let live_decommits = FRAME[DECOMMITS].load(Relaxed) - live_decommits0;
+        assert_eq!(state().as_ref().expect("open").warm.bytes(), 0);
+        assert!(
+            live_decommits <= LIVE_GROUPS as u64,
+            "expected coalesced drain across {LIVE_GROUPS} islands, got {live_decommits} VirtualFree calls"
+        );
+
+        // SAFETY: live maps.
+        unsafe {
+            free_map(drain_trigger.as_mut_ptr());
+            for mut m in kept_islands {
+                free_map(m.as_mut_ptr());
+            }
+        }
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+
+        let pages_per_round = GROUPS * (GROUP_PAGES - 1);
+        let before_ms = before_elapsed.as_secs_f64() * 1e3;
+        let after_ms = after_elapsed.as_secs_f64() * 1e3;
+        let live_ms = live_elapsed.as_secs_f64() * 1e3;
+        println!(
+            "pager decommit coalescing ({ROUNDS} rounds x {blocks_per_round} blocks, {pages_per_round} pages/round): \
+             before {before_decommits} VirtualFree calls ({before_ms:.3} ms, {:.1} us/round) -> \
+             after {after_decommits} VirtualFree calls ({after_ms:.3} ms, {:.1} us/round, {:.2}x calls, {:.2}x wall) | \
+             live State drain: {warm_blocks_drained} warm blocks -> {live_decommits} DECOMMITS ({live_ms:.3} ms)",
+            before_ms * 1e3 / ROUNDS as f64,
+            after_ms * 1e3 / ROUNDS as f64,
+            before_decommits as f64 / after_decommits as f64,
+            before_ms / after_ms,
+        );
     }
 }
