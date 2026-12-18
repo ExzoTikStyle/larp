@@ -2552,6 +2552,36 @@ mod host {
         SHARED_KEYS.key_states(held)
     }
 
+    // Set 1 scan codes of the numeric keypad, which sits in the same place
+    // on every layout. Wine's MapVirtualKeyW answers 0 for these VKs, so
+    // the title would read a keypad key with no scan code.
+    const fn keypad_scan(vk: u8) -> u32 {
+        match vk {
+            0x60 => 0x52, // VK_NUMPAD0
+            0x61 => 0x4F,
+            0x62 => 0x50,
+            0x63 => 0x51,
+            0x64 => 0x4B,
+            0x65 => 0x4C,
+            0x66 => 0x4D,
+            0x67 => 0x47,
+            0x68 => 0x48,
+            0x69 => 0x49, // VK_NUMPAD9
+            0x6A => 0x37, // VK_MULTIPLY
+            0x6B => 0x4E, // VK_ADD
+            0x6D => 0x4A, // VK_SUBTRACT
+            0x6E => 0x53, // VK_DECIMAL
+            0x6F => 0xE035, // VK_DIVIDE
+            _ => 0,
+        }
+    }
+
+    /// The keypad's fixed scan code, or the layout mapping for other keys.
+    const fn scan_for(vk: u8, mapped: u32) -> u32 {
+        let fixed = keypad_scan(vk);
+        if fixed != 0 { fixed } else { mapped }
+    }
+
     // Both Enter keys share VK_RETURN. With Num Lock off, the keypad also
     // shares VKs with the navigation cluster. Only the window message tells
     // us which physical key was pressed. GetAsyncKeyState still gates the VK.
@@ -2626,7 +2656,7 @@ mod host {
             let mut keys = Vec::new();
             for vk in held {
                 // SAFETY: plain layout query.
-                let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                let scan = scan_for(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) });
                 let key = |scan_code| KeyState {
                     scan_code,
                     virtual_key: vk,
@@ -2682,6 +2712,76 @@ mod host {
         }
 
         #[test]
+        fn keypad_keys_keep_a_scan_code_when_the_layout_gives_none() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+            // Set 1 make codes from the Win32 keyboard input table.
+            for (vk, scan) in [
+                (VK_NUMPAD0, 0x52),
+                (VK_NUMPAD1, 0x4F),
+                (VK_NUMPAD2, 0x50),
+                (VK_NUMPAD3, 0x51),
+                (VK_NUMPAD4, 0x4B),
+                (VK_NUMPAD5, 0x4C),
+                (VK_NUMPAD6, 0x4D),
+                (VK_NUMPAD7, 0x47),
+                (VK_NUMPAD8, 0x48),
+                (VK_NUMPAD9, 0x49),
+                (VK_MULTIPLY, 0x37),
+                (VK_ADD, 0x4E),
+                (VK_SUBTRACT, 0x4A),
+                (VK_DECIMAL, 0x53),
+                (VK_DIVIDE, 0xE035),
+            ] {
+                // Wine's MapVirtualKeyW answers 0 for keypad VKs.
+                assert_eq!(scan_for(vk as u8, 0), scan, "VK {vk:#x}");
+            }
+            // Keypad positions stay fixed even if the host returns a wrong mapping.
+            assert_eq!(scan_for(VK_NUMPAD8 as u8, 0x48), 0x48);
+            assert_eq!(scan_for(VK_DECIMAL as u8, 0x79), 0x53);
+            assert_eq!(scan_for(VK_NUMPAD1 as u8, 0x79), 0x4F);
+            assert_eq!(scan_for(b'A', 0x1E), 0x1E);
+            assert_eq!(scan_for(b'A', 0), 0);
+            assert_eq!(scan_for(VK_SEPARATOR as u8, 0), 0);
+        }
+
+        /// Wine answers the reverse lookup of E0 1D, E0 38 and E0 35 with
+        /// the key without E0 (left Ctrl, left Alt, the main `/`); the exact
+        /// extended scan codes are checked before it, so only these three
+        /// folds are let through.
+        fn host_folds_to_plain_key(extended: u16, plain: u16, vk: u32) -> bool {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+            matches!(extended, VK_RCONTROL | VK_RMENU | VK_DIVIDE) && vk == u32::from(plain)
+        }
+
+        #[test]
+        fn only_three_folds_to_the_plain_key_pass_the_reverse_lookup() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+            for (extended, plain) in [
+                (VK_RCONTROL, VK_LCONTROL),
+                (VK_RMENU, VK_LMENU),
+                (VK_DIVIDE, VK_OEM_2),
+            ] {
+                assert!(host_folds_to_plain_key(extended, plain, u32::from(plain)));
+            }
+            for (extended, plain, vk) in [
+                (VK_RMENU, VK_LMENU, VK_LCONTROL),
+                (VK_RCONTROL, VK_LCONTROL, VK_LMENU),
+                (VK_DIVIDE, VK_OEM_2, VK_OEM_MINUS),
+                (VK_RMENU, VK_LMENU, VK_RMENU),
+                (VK_UP, VK_NUMPAD8, VK_NUMPAD8),
+                (VK_DELETE, VK_DECIMAL, VK_DECIMAL),
+                (VK_RMENU, VK_LMENU, 0),
+            ] {
+                assert!(
+                    !host_folds_to_plain_key(extended, plain, u32::from(vk)),
+                    "{extended:#x} to {vk:#x}"
+                );
+            }
+        }
+
+        #[test]
         fn extended_scan_codes_survive_keyboard_readings() {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
             use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2690,6 +2790,7 @@ mod host {
             // at 0x35 prints different characters on different layouts.
             // SAFETY: plain layout query.
             let slash = unsafe { MapVirtualKeyW(0x35, MAPVK_VSC_TO_VK_EX) } as u16;
+            let mut wrong = Vec::new();
             for (extended, plain, scan) in [
                 (VK_UP, VK_NUMPAD8, 0x48),
                 (VK_DOWN, VK_NUMPAD2, 0x50),
@@ -2708,20 +2809,33 @@ mod host {
                 let pair = [extended as u8, plain as u8];
                 let keyboard = SharedKeys::new();
                 let out = read_pair(keyboard.key_states(pair.into_iter()));
-                assert_eq!(out, [(pair[0], 0xE000 | scan), (pair[1], scan)]);
+                let want = [(pair[0], 0xE000 | scan), (pair[1], scan)];
+                if out != want {
+                    wrong.push(format!(
+                        "{extended:#x}/{plain:#x}: read {out:x?}, want {want:x?}"
+                    ));
+                    continue;
+                }
                 keyboard.message(wm::WM_SETFOCUS, 0, 0);
                 keyboard.message(wm::WM_KEYDOWN, usize::from(extended), 1 << 24);
                 keyboard.message(wm::WM_KEYDOWN, usize::from(plain), 0);
-                assert_eq!(read_pair(keyboard.key_states(pair.into_iter())), out);
+                let held = read_pair(keyboard.key_states(pair.into_iter()));
+                if held != out {
+                    wrong.push(format!(
+                        "{extended:#x}/{plain:#x}: held {held:x?}, want {out:x?}"
+                    ));
+                }
                 // SAFETY: plain layout query. The non-extended keypad scan
                 // alone cannot recover Num Lock, so check its VK above.
                 let vk = unsafe { MapVirtualKeyW(out[0].1, MAPVK_VSC_TO_VK_EX) };
-                // Wine normalizes the E0 1D reverse lookup to left control;
-                // the exact right-control scan code is asserted above.
-                if extended != VK_RCONTROL || vk != u32::from(VK_LCONTROL) {
-                    assert_eq!(vk, u32::from(extended));
+                if vk != u32::from(extended) && !host_folds_to_plain_key(extended, plain, vk) {
+                    wrong.push(format!(
+                        "{extended:#x}: {:#x} maps back to {vk:#x}",
+                        out[0].1
+                    ));
                 }
             }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
 
         #[test]
