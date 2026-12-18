@@ -23,12 +23,12 @@ concurrency:
 jobs:
   group-related:
     if: >-
-      github.repository == 'larpcity/larp' &&
+      github.repository == 'larpcitybackup/larp' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'))
     runs-on: [self-hosted, larp-ops]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           sparse-checkout: tools/pr-groups
           persist-credentials: false
