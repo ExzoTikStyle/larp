@@ -471,6 +471,16 @@ impl State {
         found
     }
 
+    /// Making a piece only reports overlaps. Fills and releases always need
+    /// the full set, even when the report is off.
+    fn overlaps_for_report(&self, system: usize, len: usize) -> Vec<u64> {
+        if cfg!(feature = "diagnostics") {
+            self.meeting(system, system + len.max(1))
+        } else {
+            Vec::new()
+        }
+    }
+
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
@@ -789,9 +799,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.release(old);
             add(REMADE, 1);
         }
-        let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
+        let meeting = s.overlaps_for_report(system, len);
+        if !meeting.is_empty() {
             add(OVER_LIVE, 1);
             let twice: usize = meeting
                 .iter()
@@ -2120,6 +2129,63 @@ mod tests {
         cancel.join().unwrap();
         release_room(state(), 37);
         assert_eq!(state().as_ref().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn creation_only_queries_overlaps_for_diagnostics_but_release_always_finds_aliases() {
+        let bytes = [0u8; 64];
+        let range = PieceRange::new();
+        range.place_at(ADDRESS + UNIT, &bytes[8..24]);
+        range.place(&bytes[..16]);
+        range.place_at(ADDRESS + 2 * UNIT, &bytes[16..]);
+        let at = bytes.as_ptr() as usize + 15;
+        {
+            let g = state();
+            let table = g.as_ref().unwrap();
+            let aliases = [ADDRESS, ADDRESS + UNIT];
+            assert_eq!(table.meeting(at, at + 1), aliases);
+            for len in [0, 1] {
+                let reported = table.overlaps_for_report(at, len);
+                if cfg!(feature = "diagnostics") {
+                    assert_eq!(reported, aliases);
+                } else {
+                    assert!(reported.is_empty());
+                }
+            }
+        }
+        released(at, 1);
+        assert_eq!(system(ADDRESS), None);
+        assert_eq!(system(ADDRESS + UNIT), None);
+        assert_eq!(system(ADDRESS + 2 * UNIT), Some((at + 1) as u64));
+    }
+
+    /// cargo test --release -p larp-gpu --lib piece_creation_scan -- --ignored --nocapture
+    #[test]
+    #[ignore = "synthetic cost of overlap queries for adjacent pieces"]
+    fn piece_creation_scan() {
+        use std::hint::black_box;
+
+        let bytes = [0u8; 4096];
+        let range = PieceRange::new();
+        for (i, chunk) in bytes.chunks_exact(64).enumerate() {
+            range.place_at(ADDRESS + i as u64 * UNIT, &chunk[..32]);
+        }
+        let g = state();
+        let table = g.as_ref().unwrap();
+        let at = bytes.as_ptr() as usize;
+        for report_only in [false, true] {
+            let start = std::time::Instant::now();
+            for i in 0..4096 {
+                let system = black_box(at + (i % 64) * 64 + 32);
+                let found = if report_only {
+                    table.overlaps_for_report(system, 32)
+                } else {
+                    table.meeting(system, system + 32)
+                };
+                black_box(found);
+            }
+            eprintln!("4096 overlap queries, report_only={report_only}: {:?}", start.elapsed());
+        }
     }
 
     #[test]
